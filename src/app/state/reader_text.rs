@@ -3,7 +3,7 @@
 
 use super::READER_SCROLL_OFF;
 
-pub(super) fn url_at_cursor(line: &str, column: usize) -> Option<String> {
+pub(crate) fn url_at_cursor(line: &str, column: usize) -> Option<String> {
     let chars = line.chars().collect::<Vec<_>>();
     if chars.is_empty() {
         return None;

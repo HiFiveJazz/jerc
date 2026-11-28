@@ -491,7 +491,7 @@ impl App {
     pub(super) fn handle_composer_key(&mut self, key: KeyEvent) {
         let suggestions = self.contact_suggestions();
         if !suggestions.is_empty() {
-            if key.code == KeyCode::Enter {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
                 let selected = self
                     .composer
                     .as_ref()
@@ -557,6 +557,14 @@ impl App {
             return;
         };
         if composer.sending {
+            if self.send_grace.is_some() && matches!(key.code, KeyCode::Char('u') | KeyCode::Esc) {
+                self.send_grace = None;
+                if let Some(composer) = self.composer.as_mut() {
+                    composer.sending = false;
+                }
+                self.status = StatusLine::temporary("send cancelled", Duration::from_secs(2));
+                return;
+            }
             if key.code == KeyCode::Esc {
                 self.status =
                     StatusLine::temporary("send is already in progress", Duration::from_secs(2));
@@ -626,7 +634,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     composer.close_send_preview();
-                    self.send_composer();
+                    self.begin_send_grace();
                 }
                 KeyCode::Esc => {
                     composer.close_send_preview();
@@ -1383,6 +1391,33 @@ impl App {
                 self.status = StatusLine::error(format!("cannot resume draft: {error:#}"))
             }
         }
+    }
+
+    fn begin_send_grace(&mut self) {
+        if let Some(composer) = self.composer.as_mut() {
+            if composer.sending {
+                return;
+            }
+            composer.sending = true;
+            self.send_grace = Some(Instant::now() + Duration::from_secs(10));
+            self.status = StatusLine::info("sending message…");
+        }
+    }
+
+    pub fn send_grace_deadline(&self) -> Option<Instant> {
+        self.send_grace
+    }
+
+    pub fn commit_due_send(&mut self, now: Instant) -> bool {
+        if self.send_grace.is_none_or(|due| due > now) {
+            return false;
+        }
+        self.send_grace = None;
+        if let Some(composer) = self.composer.as_mut() {
+            composer.sending = false;
+        }
+        self.send_composer();
+        true
     }
 
     pub(super) fn send_composer(&mut self) {

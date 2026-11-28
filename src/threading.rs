@@ -143,6 +143,7 @@ pub struct LocalThreadIndex {
 struct InlineProjection {
     expanded: HashSet<MessageId>,
     extra: HashSet<MessageId>,
+    hidden: HashSet<MessageId>,
     rows: Arc<Vec<(usize, ThreadRow)>>,
     indices: Arc<Vec<usize>>,
 }
@@ -199,8 +200,9 @@ impl LocalThreadIndex {
         messages: &[MessageSummary],
         expanded: &HashSet<MessageId>,
         extra: &HashSet<MessageId>,
+        hidden: &HashSet<MessageId>,
     ) -> Arc<Vec<(usize, ThreadRow)>> {
-        self.ensure_inline(messages, expanded, extra);
+        self.ensure_inline(messages, expanded, extra, hidden);
         Arc::clone(&self.inline.as_ref().expect("inline projection").rows)
     }
 
@@ -209,8 +211,9 @@ impl LocalThreadIndex {
         messages: &[MessageSummary],
         expanded: &HashSet<MessageId>,
         extra: &HashSet<MessageId>,
+        hidden: &HashSet<MessageId>,
     ) -> Arc<Vec<usize>> {
-        self.ensure_inline(messages, expanded, extra);
+        self.ensure_inline(messages, expanded, extra, hidden);
         Arc::clone(&self.inline.as_ref().expect("inline projection").indices)
     }
 
@@ -219,25 +222,55 @@ impl LocalThreadIndex {
         messages: &[MessageSummary],
         expanded: &HashSet<MessageId>,
         extra: &HashSet<MessageId>,
+        hidden: &HashSet<MessageId>,
     ) {
         self.refresh(messages);
-        if self
-            .inline
-            .as_ref()
-            .is_some_and(|cached| &cached.expanded == expanded && &cached.extra == extra)
-        {
+        if self.inline.as_ref().is_some_and(|cached| {
+            &cached.expanded == expanded && &cached.extra == extra && &cached.hidden == hidden
+        }) {
             return;
         }
         let mut rows = Vec::with_capacity(messages.len());
-        for &representative in &self.collapsed {
+        // A pending removal must not hide unrelated replies in a collapsed
+        // conversation. Choose the first surviving canonical row, preserving
+        // canonical mailbox order. No cloned message headers are needed.
+        let surviving;
+        let representatives = if hidden.is_empty() {
+            self.collapsed.as_slice()
+        } else {
+            let mut rows = self
+                .groups
+                .iter()
+                .filter_map(|group| {
+                    group
+                        .iter()
+                        .copied()
+                        .filter(|&i| !hidden.contains(&messages[i].id))
+                        .min()
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            surviving = rows;
+            surviving.as_slice()
+        };
+        for &representative in representatives {
             // Supplemental server results may be older than the normal window.
             // They must not create unrelated top-level mailbox rows.
             if extra.contains(&messages[representative].id) {
                 continue;
             }
             let group = &self.groups[self.group_indices[representative]];
-            let count = self.member_counts[representative];
-            let open = group.iter().any(|&i| expanded.contains(&messages[i].id));
+            let count = if hidden.is_empty() {
+                self.member_counts[representative]
+            } else {
+                group
+                    .iter()
+                    .filter(|&&i| !hidden.contains(&messages[i].id))
+                    .count()
+            };
+            let open = group
+                .iter()
+                .any(|&i| expanded.contains(&messages[i].id) && !hidden.contains(&messages[i].id));
             let marker = if count <= 1 {
                 ThreadRow::Plain
             } else if open {
@@ -250,7 +283,7 @@ impl LocalThreadIndex {
                 let mut children = group
                     .iter()
                     .copied()
-                    .filter(|&i| i != representative)
+                    .filter(|&i| i != representative && !hidden.contains(&messages[i].id))
                     .peekable();
                 while let Some(index) = children.next() {
                     rows.push((
@@ -266,9 +299,27 @@ impl LocalThreadIndex {
         self.inline = Some(InlineProjection {
             expanded: expanded.clone(),
             extra: extra.clone(),
+            hidden: hidden.clone(),
             rows: Arc::new(rows),
             indices,
         });
+    }
+
+    /// Expand the supplied collapsed rows after a single index refresh.
+    pub fn expand_collapsed_rows(
+        &mut self,
+        messages: &[MessageSummary],
+        rows: &[(usize, ThreadRow)],
+        expanded: &mut HashSet<MessageId>,
+    ) {
+        self.refresh(messages);
+        for &(representative, row) in rows {
+            if matches!(row, ThreadRow::Collapsed(_))
+                && let Some(&group) = self.group_indices.get(representative)
+            {
+                expanded.extend(self.groups[group].iter().map(|&i| messages[i].id.clone()));
+            }
+        }
     }
 
     pub fn group_members(&mut self, messages: &[MessageSummary], index: usize) -> &[usize] {
@@ -345,25 +396,52 @@ mod tests {
         let mut index = LocalThreadIndex::default();
         let mut expanded = HashSet::new();
         let extra = HashSet::new();
-        let first = index.inline_rows(&messages, &expanded, &extra);
-        let indices = index.inline_indices(&messages, &expanded, &extra);
+        let first = index.inline_rows(&messages, &expanded, &extra, &HashSet::new());
+        let indices = index.inline_indices(&messages, &expanded, &extra, &HashSet::new());
         assert!(Arc::ptr_eq(
             &first,
-            &index.inline_rows(&messages, &expanded, &extra)
+            &index.inline_rows(&messages, &expanded, &extra, &HashSet::new())
         ));
         assert!(Arc::ptr_eq(
             &indices,
-            &index.inline_indices(&messages, &expanded, &extra)
+            &index.inline_indices(&messages, &expanded, &extra, &HashSet::new())
         ));
         assert_eq!(first.len(), 1);
         expanded.insert(messages[0].id.clone());
-        let opened = index.inline_rows(&messages, &expanded, &extra);
+        let opened = index.inline_rows(&messages, &expanded, &extra, &HashSet::new());
         assert_eq!(opened.len(), 2);
         assert!(!Arc::ptr_eq(&first, &opened));
         messages.push(msg("c", "c", "", None, 3));
-        let changed = index.inline_rows(&messages, &expanded, &extra);
+        let changed = index.inline_rows(&messages, &expanded, &extra, &HashSet::new());
         assert_eq!(changed.len(), 3);
         assert!(!Arc::ptr_eq(&opened, &changed));
+    }
+
+    #[test]
+    fn hidden_thread_representative_promotes_surviving_message() {
+        let messages = vec![msg("a", "a", "", None, 1), msg("b", "b", "<a>", None, 2)];
+        let mut index = LocalThreadIndex::default();
+        let expanded = HashSet::new();
+        let extra = HashSet::new();
+        let hidden = HashSet::from([messages[0].id.clone()]);
+        assert_eq!(
+            index
+                .inline_rows(&messages, &expanded, &extra, &hidden)
+                .as_slice(),
+            &[(1, ThreadRow::Plain)]
+        );
+        assert_eq!(
+            index
+                .inline_indices(&messages, &expanded, &extra, &hidden)
+                .as_slice(),
+            &[1]
+        );
+        assert_eq!(
+            index
+                .inline_rows(&messages, &expanded, &extra, &HashSet::new())
+                .as_slice(),
+            &[(0, ThreadRow::Collapsed(2))]
+        );
     }
 
     #[test]

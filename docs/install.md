@@ -168,7 +168,6 @@ If you prefer compiling from source, the following option also works.
 
 ```sh
 cargo install jerc --locked
-jerc --version
 ```
 
 ## First run

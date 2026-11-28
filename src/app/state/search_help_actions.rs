@@ -360,6 +360,52 @@ impl App {
         });
     }
 
+    pub(super) fn toggle_all_inline_threads(&mut self) {
+        use crate::threading::{LocalThreadView, ThreadRow};
+
+        if self.message_open {
+            return;
+        }
+        let preview = self.preview_split;
+        let Some(account) = self.account_mut() else {
+            return;
+        };
+        if !matches!(
+            account.effective_local_thread_view(),
+            Some(LocalThreadView::Collapsed)
+        ) {
+            return;
+        }
+        let rows = account.inline_thread_rows_shared();
+        if rows
+            .iter()
+            .any(|(_, row)| matches!(row, ThreadRow::Collapsed(_)))
+        {
+            // Expand known members only. Do not issue a discovery request for
+            // every conversation or advance the canonical mailbox cursor.
+            account
+                .local_thread_index
+                .borrow_mut()
+                .expand_collapsed_rows(&account.messages, &rows, &mut account.expanded_threads);
+        } else if !account.expanded_threads.is_empty() || !account.inline_thread_requests.is_empty()
+        {
+            account.expanded_threads.clear();
+            // Ignore discovery results arriving after the user collapses all.
+            // Supplemental rows already fetched remain available to reopen.
+            account.inline_thread_requests.clear();
+        } else {
+            return;
+        }
+        account.last_prefetch_anchor = None;
+        account.smooth_message_target = None;
+        account.normalize_search_selection();
+        if preview {
+            account.request_selected_body();
+        }
+        self.visual_anchor = None;
+        self.message_marked.clear();
+    }
+
     pub(super) fn open_native_thread(&mut self) {
         if self.message_open {
             return;

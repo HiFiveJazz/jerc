@@ -169,6 +169,14 @@ impl AccountState {
     pub fn selected_message(&self) -> Option<&MessageSummary> {
         // Unverified cached rows are safe to READ. Only UID-bearing server
         // requests must wait for SELECT to verify UIDVALIDITY.
+        // During a staged mutation the filtered projection may promote a
+        // different representative. Only an actually visible row is selectable.
+        if !self.hidden_mail_ids().is_empty() {
+            return self.messages.get(self.message_index).filter(|_| {
+                self.visible_message_indices_shared()
+                    .contains(&self.message_index)
+            });
+        }
         if matches!(
             self.effective_local_thread_view(),
             Some(crate::threading::LocalThreadView::Conversation(_))
@@ -270,6 +278,7 @@ impl AccountState {
             &self.messages,
             &self.expanded_threads,
             &self.inline_thread_extra,
+            &self.hidden_mail_ids(),
         )
     }
 
@@ -348,6 +357,35 @@ impl AccountState {
 
     /// A snapshot of cached search/thread rows, without copying them on redraw.
     pub(crate) fn visible_message_indices_shared(&self) -> Arc<Vec<usize>> {
+        let hidden = self.hidden_mail_ids();
+        let rows = self.project_message_indices(&hidden);
+        // The collapsed thread projection already excludes pending IDs.
+        if hidden.is_empty()
+            || matches!(
+                self.effective_local_thread_view(),
+                Some(crate::threading::LocalThreadView::Collapsed)
+            )
+        {
+            rows
+        } else {
+            Arc::new(
+                rows.iter()
+                    .copied()
+                    .filter(|&index| !hidden.contains(&self.messages[index].id))
+                    .collect(),
+            )
+        }
+    }
+
+    fn flat_rows(&self, len: usize) -> Arc<Vec<usize>> {
+        let mut rows = self.flat_row_cache.borrow_mut();
+        if rows.len() != len {
+            *rows = Arc::new((0..len).collect());
+        }
+        Arc::clone(&rows)
+    }
+
+    fn project_message_indices(&self, hidden: &HashSet<MessageId>) -> Arc<Vec<usize>> {
         if self.search_query.trim().is_empty() {
             let mut cache = self.local_search_index.borrow_mut();
             if !cache.query.is_empty() {
@@ -357,7 +395,7 @@ impl AccountState {
         // Cached rows stay navigable while IMAP reconciliation runs. They are
         // provisional, so all server-facing UID actions check verification.
         if self.native_view.is_some() || self.native_search_editing {
-            return Arc::new((0..self.messages.len()).collect());
+            return self.flat_rows(self.messages.len());
         }
         if let Some(view) = self.effective_local_thread_view() {
             if matches!(view, crate::threading::LocalThreadView::Collapsed) {
@@ -365,6 +403,7 @@ impl AccountState {
                     &self.messages,
                     &self.expanded_threads,
                     &self.inline_thread_extra,
+                    hidden,
                 );
             }
             return Arc::new(
@@ -375,7 +414,7 @@ impl AccountState {
         }
         let query = self.search_query.trim().to_lowercase();
         if query.is_empty() {
-            return Arc::new((0..self.canonical_messages().len()).collect());
+            return self.flat_rows(self.canonical_messages().len());
         }
         // Explicit body search examines already-loaded readable text only;
         // do not fetch bodies merely because a local filter is being typed.
@@ -595,7 +634,7 @@ impl AccountState {
         let Some(mailbox) = self.current_mailbox.clone() else {
             return;
         };
-        let Some(id) = self.selected_message().map(|m| m.id.clone()) else {
+        let Some((id, size)) = self.selected_message().map(|m| (m.id.clone(), m.size)) else {
             return;
         };
         if self.bodies.contains_key(&id) {
@@ -620,6 +659,7 @@ impl AccountState {
         if let Ok(request_id) = self.worker.post(ActionKind::FetchBody {
             mailbox,
             id: id.clone(),
+            size_hint: (size > 0).then_some(size),
             html_width: self.reader_html_width.filter(|_| self.prefer_html),
         }) {
             crate::perf::record("ui_preview_cache_miss", None, Duration::ZERO, true);
@@ -730,14 +770,17 @@ impl AccountState {
                     true
                 }
             })
-            .map(|message| message.id.clone())
+            .map(|message| (message.id.clone(), message.size))
             .collect::<Vec<_>>();
         if ids.is_empty() {
             self.last_prefetch_window = None;
             self.last_prefetch_anchor = None;
             return;
         }
-        let window = (mailbox.clone(), ids.clone());
+        let window = (
+            mailbox.clone(),
+            ids.iter().map(|(id, _)| id.clone()).collect(),
+        );
         if self.last_prefetch_window.as_ref() == Some(&window) {
             return;
         }
@@ -794,66 +837,116 @@ impl AccountState {
     /// later, but only after SELECT confirms UIDVALIDITY and the UID is still
     /// present. The on-disk journal is coalesced and bounded.
     pub(super) fn request_seen(&mut self, id: MessageId, seen: bool) -> bool {
+        self.request_seen_many(std::iter::once(id), seen).is_empty()
+    }
+
+    /// Queue a uniform Seen preference for the selected messages. Persist
+    /// the journal and mailbox snapshot once per action rather than once per
+    /// message. Return identities that could not be queued for safe retry.
+    pub(super) fn request_seen_many(
+        &mut self,
+        ids: impl IntoIterator<Item = MessageId>,
+        seen: bool,
+    ) -> Vec<MessageId> {
         let Some(mailbox) = self.current_mailbox.clone() else {
-            return false;
+            return ids.into_iter().collect();
         };
         let verified = !self.unverified_mailboxes.contains(&mailbox);
         let validity = self.imap_uid_validity(&mailbox);
-        if !self.messages.iter().any(|message| message.id == id) {
-            return false;
-        }
-        // Maildir and IMAP accounts without persistent caching retain the
-        // original immediate-worker behavior. Never send an unverified UID.
-        if validity.is_none() && verified {
-            if self.pending_seen.contains_key(&id) {
-                return false;
+        let ids: Vec<_> = ids.into_iter().collect();
+        let positions = (ids.len() >= 8).then(|| {
+            let selected: HashSet<_> = ids.iter().collect();
+            self.messages
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, message)| selected.contains(&message.id))
+                .map(|(i, message)| (message.id.clone(), i))
+                .collect::<HashMap<_, _>>()
+        });
+        let mut failed = Vec::new();
+        let mut journal_changed = false;
+        for id in ids {
+            let position = match &positions {
+                Some(positions) => positions.get(&id).copied(),
+                None => self.messages.iter().position(|message| message.id == id),
+            };
+            let Some(position) = position else {
+                failed.push(id);
+                continue;
+            };
+            // Maildir, JMAP and IMAP without persistent caching keep the
+            // immediate-worker path. Never send an unverified UID.
+            if validity.is_none() && verified {
+                if !self.pending_seen.contains_key(&id)
+                    && !self
+                        .pending_seen_counts
+                        .values()
+                        .any(|(name, pending, _)| name == &mailbox && pending == &id)
+                    && let Ok(request_id) = self.worker.post(ActionKind::SetSeen {
+                        mailbox: mailbox.clone(),
+                        id: id.clone(),
+                        seen,
+                    })
+                {
+                    self.pending_seen.insert(id.clone(), request_id);
+                    self.pending_seen_counts
+                        .insert(request_id, (mailbox.clone(), id.clone(), seen));
+                    if positions.is_some() {
+                        self.apply_seen_flag_at(&id, seen, position);
+                    } else {
+                        self.apply_seen_flag(&id, seen);
+                    }
+                } else {
+                    failed.push(id);
+                }
+                continue;
             }
-            if let Ok(request_id) = self.worker.post(ActionKind::SetSeen {
-                mailbox,
+            let Some(validity) = validity else {
+                failed.push(id);
+                continue;
+            };
+            let entry = cache::DeferredSeen {
+                mailbox: mailbox.clone(),
+                validity,
                 id: id.clone(),
                 seen,
-            }) {
-                self.pending_seen.insert(id.clone(), request_id);
+            };
+            if !entry.has_valid_identity() {
+                failed.push(id);
+                continue;
+            }
+            if let Some(previous) = self
+                .deferred_seen
+                .iter_mut()
+                .find(|previous| previous.mailbox == entry.mailbox && previous.id == entry.id)
+            {
+                previous.seen = seen;
+            } else {
+                if self.deferred_seen.len() >= cache::MAX_DEFERRED_SEEN {
+                    failed.push(id);
+                    continue;
+                }
+                self.deferred_seen.push(entry);
+            }
+            if positions.is_some() {
+                self.apply_seen_flag_at(&id, seen, position);
+            } else {
                 self.apply_seen_flag(&id, seen);
-                return true;
             }
-            return false;
+            journal_changed = true;
         }
-        let Some(validity) = validity else {
-            return false;
-        };
-        let entry = cache::DeferredSeen {
-            mailbox,
-            validity,
-            id: id.clone(),
-            seen,
-        };
-        if !entry.has_valid_identity() {
-            return false;
-        }
-        if let Some(previous) = self
-            .deferred_seen
-            .iter_mut()
-            .find(|previous| previous.mailbox == entry.mailbox && previous.id == entry.id)
-        {
-            previous.seen = seen;
-        } else {
-            if self.deferred_seen.len() >= cache::MAX_DEFERRED_SEEN {
-                return false;
+        if journal_changed {
+            self.persist_deferred_seen();
+            // Offline preferences live in the journal; keep the cached
+            // mailbox count server-derived to avoid double-applying on boot.
+            self.persist_current_cache();
+            if verified {
+                self.persist_mailboxes();
             }
-            self.deferred_seen.push(entry);
+            self.pump_deferred_seen();
         }
-        self.apply_seen_flag(&id, seen);
-        self.persist_deferred_seen();
-        // Offline flag changes are stored in the journal, but the cached
-        // mailbox count stays at its last server-derived value. Persisting an
-        // optimistic count would double-apply this change on next startup.
-        self.persist_current_cache();
-        if verified {
-            self.persist_mailboxes();
-        }
-        self.pump_deferred_seen();
-        true
+        failed
     }
 
     pub(super) fn persist_deferred_seen(&self) {
@@ -868,17 +961,36 @@ impl AccountState {
         let Some(mailbox) = self.current_mailbox.clone() else {
             return;
         };
-        let Some(validity) = self.imap_uid_validity(&mailbox) else {
-            return;
-        };
+        let validity = self.imap_uid_validity(&mailbox);
         let updates = self
             .deferred_seen
             .iter()
-            .filter(|entry| entry.mailbox == mailbox && entry.validity == validity)
+            .filter(|entry| entry.mailbox == mailbox && Some(entry.validity) == validity)
             .map(|entry| (entry.id.clone(), entry.seen))
+            .chain(
+                self.pending_seen_counts
+                    .values()
+                    .filter(|(name, _, _)| name == &mailbox)
+                    .map(|(_, id, seen)| (id.clone(), *seen)),
+            )
             .collect::<Vec<_>>();
-        for (id, seen) in updates {
-            self.apply_seen_flag(&id, seen);
+        if updates.len() >= 8 {
+            let selected: HashSet<_> = updates.iter().map(|(id, _)| id).collect();
+            let positions = self
+                .messages
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, message)| selected.contains(&message.id))
+                .map(|(i, message)| (message.id.clone(), i))
+                .collect::<HashMap<_, _>>();
+            for (id, seen) in updates {
+                self.overlay_seen_flag_at(&id, seen, positions.get(&id).copied());
+            }
+        } else {
+            for (id, seen) in updates {
+                self.overlay_seen_flag(&id, seen);
+            }
         }
     }
 
@@ -895,11 +1007,22 @@ impl AccountState {
         let Some(validity) = self.imap_uid_validity(&mailbox) else {
             return;
         };
+        let loaded = (self.deferred_seen.len() >= 8).then(|| {
+            self.messages
+                .iter()
+                .map(|message| &message.id)
+                .collect::<HashSet<_>>()
+        });
         let ready =
             self.deferred_seen
                 .iter()
                 .filter(|entry| entry.mailbox == mailbox && entry.validity == validity)
-                .filter(|entry| self.messages.iter().any(|message| message.id == entry.id))
+                .filter(|entry| {
+                    loaded.as_ref().map_or_else(
+                        || self.messages.iter().any(|message| message.id == entry.id),
+                        |loaded| loaded.contains(&entry.id),
+                    )
+                })
                 .filter(|entry| !self.pending_seen.contains_key(&entry.id))
                 .filter(|entry| {
                     !self.inflight_deferred_seen.values().any(|inflight| {
@@ -915,6 +1038,7 @@ impl AccountState {
                 seen: entry.seen,
             }) {
                 self.pending_seen.insert(entry.id.clone(), request_id);
+                self.queue_count_reconciliation(&entry.mailbox);
                 self.inflight_deferred_seen.insert(request_id, entry);
             } else {
                 break;

@@ -4,6 +4,14 @@ use super::*;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.text_mouse_drag = None;
+        if self.text_mouse_menu.take().is_some() && key.code == KeyCode::Esc {
+            return;
+        }
+        if self.patch_dialog.is_some() {
+            self.handle_patch_key(key);
+            return;
+        }
         if self.setup.is_some() {
             self.handle_setup_key(key);
             return;
@@ -102,7 +110,11 @@ impl App {
         }
         if self.composer.is_none()
             && !self.message_open
-            && self.sidebar_visible
+            && self.confirmation.is_none()
+            && self.remove_account_confirmation.is_none()
+            && !self.help_visible
+            && !self.theme_picker_visible
+            && !self.account().is_some_and(|account| account.search_editing)
             && key.modifiers.contains(KeyModifiers::ALT)
             && !key.modifiers.contains(KeyModifiers::SHIFT)
         {
@@ -112,9 +124,18 @@ impl App {
                 _ => None,
             };
             if let Some(adjustment) = adjustment {
-                self.mailbox_width_percent =
-                    (i32::from(self.mailbox_width_percent) + adjustment).clamp(12, 50) as u16;
-                self.save_panel_width(crate::config::PanelWidth::Mailbox);
+                if !self.sidebar_visible {
+                    if adjustment > 0 {
+                        self.set_mailbox_sidebar_width(self.mailbox_restore_width_percent);
+                    }
+                    return;
+                }
+                let width = if adjustment < 0 && self.mailbox_width_percent <= 12 {
+                    0
+                } else {
+                    (i32::from(self.mailbox_width_percent) + adjustment).clamp(12, 50) as u16
+                };
+                self.set_mailbox_sidebar_width(width);
                 return;
             }
         }
@@ -174,7 +195,7 @@ impl App {
             return;
         }
         // Browser shortcuts take precedence even with split preview enabled.
-        // The full reader retains o (link) and t (HTML/plain text).
+        // The full reader retains o (link), O (original HTML) and t (HTML/plain text).
         if !self.message_open && key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Char('o') => {
@@ -190,14 +211,13 @@ impl App {
                 _ => {}
             }
         }
-        if self.preview_split {
-            match key.code {
-                KeyCode::Char('O') if key.modifiers.is_empty() => {
-                    self.open_original_html();
-                    return;
-                }
-                _ => {}
-            }
+        if !self.message_open
+            && key.code == KeyCode::Char('O')
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        {
+            self.count_prefix = None;
+            self.toggle_all_inline_threads();
+            return;
         }
         self.handle_command(command_for_key(key));
     }
@@ -213,17 +233,24 @@ impl App {
                 // accepted DATA, or cut short a queued move/delete. Wait for
                 // these tracked write operations, not for read-only fetching.
                 if self.pending_send.is_some() {
-                    self.status =
-                        StatusLine::info("message still sending; press q again after it finishes");
-                } else if self
-                    .accounts
-                    .iter()
-                    .any(|account| !account.pending_mutation_labels.is_empty())
-                {
-                    self.status =
-                        StatusLine::info("mailbox change still running; press q again when done");
+                    self.status = StatusLine::info("message still sending");
+                } else if self.accounts.iter().any(|account| {
+                    !account.pending_mutation_labels.is_empty()
+                        || account.worker.has_unacknowledged_writes()
+                }) {
+                    self.status = StatusLine::info("mailbox change still running");
                 } else {
-                    self.should_quit = true;
+                    self.flush_contacts(true);
+                    if self.contacts_dirty && self.contacts_writable {
+                        return;
+                    }
+                    match self.save_undo_checkpoint() {
+                        Ok(()) => self.should_quit = true,
+                        Err(error) => {
+                            self.status =
+                                StatusLine::error(format!("cannot save undo history: {error}"))
+                        }
+                    }
                 }
             }
             Command::NextAccount => self.change_account(1),
@@ -310,9 +337,21 @@ impl App {
                 self.count_prefix = None;
                 self.archive_selected();
             }
-            Command::Unarchive => {
-                self.count_prefix = None;
-                self.unarchive_selected();
+            Command::UndoMail => {
+                let count = self.take_count(1);
+                for _ in 0..count {
+                    if !self.undo_mail_action() {
+                        break;
+                    }
+                }
+            }
+            Command::RedoMail => {
+                let count = self.take_count(1);
+                for _ in 0..count {
+                    if !self.redo_mail_action() {
+                        break;
+                    }
+                }
             }
             Command::ToggleSpam => {
                 self.count_prefix = None;
@@ -331,7 +370,12 @@ impl App {
             Command::OpenThread => self.open_native_thread(),
             Command::ToggleSidebar => {
                 self.count_prefix = None;
-                self.sidebar_visible = !self.sidebar_visible;
+                let width = if self.sidebar_visible {
+                    0
+                } else {
+                    self.mailbox_restore_width_percent
+                };
+                self.set_mailbox_sidebar_width(width);
             }
             Command::TogglePreviewSplit => {
                 self.count_prefix = None;
@@ -353,6 +397,10 @@ impl App {
             Command::ToggleThemePicker => {
                 self.count_prefix = None;
                 self.open_theme_picker();
+            }
+            Command::ApplyPatch => {
+                self.count_prefix = None;
+                self.open_patch_dialog();
             }
             Command::ExportRaw => {
                 self.count_prefix = None;

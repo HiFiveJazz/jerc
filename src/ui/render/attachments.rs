@@ -127,11 +127,15 @@ pub(super) fn draw_attachments(frame: &mut Frame<'_>, app: &mut App) {
     // happens at most once per selection and viewport size, not every frame.
     let preview_w = preview_area.width.saturating_sub(3);
     let preview_h = preview_area.height.saturating_sub(6);
-    // Kitty graphics are terminal-side resources. Do not draw the image
-    // underneath a help popup whose Clear can erase it without invalidating
-    // ratatui-image's cached protocol. Rebuild when help closes instead.
-    if !app.help_visible {
+    // Do not upload an image beneath a covering modal. Kitty may mark the
+    // first transmission as consumed before the modal's Clear overwrites it.
+    let graphics_visible = !app.help_visible && app.attachment_destination_picker.is_none();
+    if graphics_visible {
         app.ensure_attachment_preview(preview_w, preview_h);
+    } else if app.attachment_preview().is_some() {
+        // The covering picker/help may erase terminal graphics. Recreate the
+        // protocol only on reveal, retaining the decoded thumbnail in its LRU.
+        app.invalidate_attachment_preview_layout();
     }
     let pleft = preview_area.x.saturating_add(2);
     let pwidth = preview_area.width.saturating_sub(3);
@@ -159,10 +163,19 @@ pub(super) fn draw_attachments(frame: &mut Frame<'_>, app: &mut App) {
             pwidth,
             preview_area.height.saturating_sub(4),
         );
-        if let Some(protocol) = (!app.help_visible)
-            .then(|| app.attachment_preview())
-            .flatten()
+        if !graphics_visible
+            && (file.content_type.starts_with("image/")
+                || file.content_type == "application/pdf"
+                || file
+                    .filename
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")))
         {
+            // Leave the covered preview blank rather than showing a false
+            // "terminal cannot display" message while its protocol is paused.
+            frame.render_widget(Clear, content);
+        } else if let Some(protocol) = app.attachment_preview() {
             let size = protocol.size();
             if size.width <= content.width && size.height <= content.height {
                 let rect = Rect::new(
@@ -244,8 +257,13 @@ pub(super) fn draw_attachment_destination_picker(frame: &mut Frame<'_>, app: &Ap
     let theme = app.theme();
     frame.render_widget(Clear, area);
     let count = app.selected_attachment_indices().len();
+    let title = if app.patch_dialog.is_some() {
+        " Choose Git repository ".to_owned()
+    } else {
+        format!(" Save {count} attachment(s) ")
+    };
     let block = Block::default()
-        .title(format!(" Save {count} attachment(s) · choose destination "))
+        .title(title)
         .borders(Borders::ALL)
         .border_type(theme.border_type)
         .border_style(theme.accent());
@@ -287,6 +305,7 @@ pub(super) fn draw_attachment_destination_picker(frame: &mut Frame<'_>, app: &Ap
             ComposePickerOptions {
                 selected: Some(picker.parent_selected),
                 show_numbers: false,
+                show_gutter: false,
                 visual: None,
                 mode: app.visual_selection_style,
             },
@@ -313,6 +332,7 @@ pub(super) fn draw_attachment_destination_picker(frame: &mut Frame<'_>, app: &Ap
             ComposePickerOptions {
                 selected: Some(picker.selected),
                 show_numbers: true,
+                show_gutter: false,
                 visual: None,
                 mode: app.visual_selection_style,
             },
@@ -371,12 +391,21 @@ pub(super) fn draw_attachment_destination_picker(frame: &mut Frame<'_>, app: &Ap
     // The destination explorer keeps the footer clear. Use ? for its searchable
     // keybindings popup, styled like the rest of Jerc's command palettes.
     if picker.help_visible {
-        let matches = ranked_help_matches(DESTINATION_HELP_ENTRIES, &picker.help_query);
+        let entries = if app.patch_dialog.is_some() {
+            crate::app::PATCH_DIRECTORY_HELP
+        } else {
+            DESTINATION_HELP_ENTRIES
+        };
+        let matches = ranked_help_matches(entries, &picker.help_query);
         draw_help_palette(
             frame,
             theme,
-            " Save destination keybindings ",
-            DESTINATION_HELP_ENTRIES,
+            if app.patch_dialog.is_some() {
+                " Repository browser keybindings "
+            } else {
+                " Save destination keybindings "
+            },
+            entries,
             &picker.help_query,
             &matches,
             (picker.help_selected, picker.help_scroll),

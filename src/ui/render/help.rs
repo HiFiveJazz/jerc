@@ -39,6 +39,36 @@ pub(super) fn help_columns(inner_width: u16) -> (u16, u16, u16) {
     (category, key, description)
 }
 
+/// Resolve exactly the same filtered rows as the rendered help table.
+pub(crate) fn help_mouse_entry(
+    viewport: Rect,
+    entries: &[HelpEntry],
+    query: &str,
+    selected: usize,
+    scroll: usize,
+    x: u16,
+    y: u16,
+) -> Option<HelpEntry> {
+    let area = centered_rect(viewport, 86, 70);
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let chunks = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    let list = chunks[1];
+    if x < list.x || x >= list.right() || y < list.y || y >= list.bottom() {
+        return None;
+    }
+    let matches = ranked_help_matches(entries, query);
+    let shown = visible_filtered(&matches, selected, scroll, usize::from(list.height));
+    shown
+        .get(usize::from(y - list.y))
+        .and_then(|&i| entries.get(i))
+        .copied()
+}
+
 /// Identical help table, search field, highlighting and footer for mail and contacts.
 pub(super) fn draw_help_palette(
     frame: &mut Frame<'_>,
@@ -93,7 +123,10 @@ pub(super) fn draw_help_palette(
                     entry.category,
                     usize::from(category_width),
                 )),
-                Cell::from(truncate_display_width(entry.key, usize::from(key_width))),
+                Cell::from(truncate_display_width(
+                    &crate::app::platform_shortcut(entry.key),
+                    usize::from(key_width),
+                )),
                 Cell::from(truncate_display_width(
                     entry.description,
                     usize::from(description_width),

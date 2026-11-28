@@ -6,6 +6,13 @@ impl App {
     /// conversions less often to avoid redrawing the whole TUI 100 times/sec.
     #[must_use]
     pub fn animation_frame_interval(&self) -> Duration {
+        if self
+            .patch_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy())
+        {
+            return Duration::from_millis(100);
+        }
         if self.attachment_picker_visible
             && self.attachment_smooth_target.is_none()
             && self
@@ -34,6 +41,13 @@ impl App {
 
     #[must_use]
     pub fn animation_active(&self) -> bool {
+        if let Some(dialog) = &self.patch_dialog {
+            return dialog.busy()
+                || self
+                    .attachment_destination_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.smooth_target.is_some());
+        }
         if let Some(confirmation) = &self.detach_confirmation {
             return confirmation.review.active();
         }
@@ -85,6 +99,13 @@ impl App {
     /// are positions inside the filtered list; mailbox targets deliberately do
     /// not open intermediate folders, so Ctrl-Shift-j/k stays responsive.
     pub fn advance_animation(&mut self) {
+        if self.patch_dialog.is_some() {
+            self.advance_patch_dialog();
+            if let Some(picker) = &mut self.attachment_destination_picker {
+                picker.advance_smooth_scroll();
+            }
+            return;
+        }
         if let Some(confirmation) = self.detach_confirmation.as_mut() {
             confirmation.review.advance();
             return;

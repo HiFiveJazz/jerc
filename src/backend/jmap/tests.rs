@@ -928,6 +928,7 @@ fn partial_mutations_fail_instead_of_reporting_success() {
     )
     .unwrap();
     assert_eq!((report.confirmed, report.rejected), (1, 1));
+    assert_eq!(report.rejected_updates, HashSet::from(["two".to_owned()]));
     let error = report.finish().unwrap_err();
     assert_eq!(super::super::classify(&error), ErrorKind::PartialMutation);
     assert!(!error.to_string().contains("secret"));
@@ -956,6 +957,7 @@ fn mutation_batches_report_progress_without_replaying_uncertain_writes() {
             Ok(MutationReport {
                 confirmed: 1,
                 rejected: 0,
+                ..Default::default()
             })
         } else {
             Err(BackendError::new(ErrorKind::Timeout, "JMAP timed out").into())
@@ -971,6 +973,7 @@ fn mutation_batches_report_progress_without_replaying_uncertain_writes() {
         Ok(MutationReport {
             confirmed: 0,
             rejected: 1,
+            ..Default::default()
         })
     })
     .unwrap_err();

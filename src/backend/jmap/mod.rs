@@ -27,7 +27,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{BackendError, ErrorKind, MailBackend, MailboxSyncHint, imap::run_credential_command};
+use super::{
+    BackendError, ErrorKind, MailBackend, MailboxSyncHint, MoveUndo, imap::run_credential_command,
+};
 use crate::config::AccountConfig;
 use crate::mail::{MAX_BODY_MESSAGE_BYTES, MAX_RAW_MESSAGE_BYTES, parse_body_compact};
 use crate::model::{
@@ -1587,6 +1589,44 @@ impl MailBackend for JmapBackend {
             .finish()
     }
 
+    fn set_seen_batch(
+        &mut self,
+        mailbox: &str,
+        ids: &[MessageId],
+        seen: bool,
+    ) -> Option<Result<Vec<bool>>> {
+        Some((|| {
+            let _ = self.mailbox_id(mailbox)?;
+            let max_set = self.session()?.max_set;
+            ensure!(max_set > 0, "invalid JMAP mutation batch limit");
+            ensure!(
+                unique_message_ids(ids)?.len() == ids.len(),
+                "duplicate Seen IDs"
+            );
+            let mut confirmed = Vec::with_capacity(ids.len());
+            for chunk in ids.chunks(max_set) {
+                let updates = chunk
+                    .iter()
+                    .map(|id| {
+                        (
+                            id.0.clone(),
+                            json!({
+                                "keywords/$seen": if seen { Value::Bool(true) } else { Value::Null }
+                            }),
+                        )
+                    })
+                    .collect();
+                let report = self.set_emails(Value::Object(updates), Vec::new())?;
+                confirmed.extend(
+                    chunk
+                        .iter()
+                        .map(|id| !report.rejected_updates.contains(&id.0)),
+                );
+            }
+            Ok(confirmed)
+        })())
+    }
+
     fn delete(&mut self, mailbox: &str, id: &MessageId) -> Result<()> {
         self.delete_many(mailbox, std::slice::from_ref(id))
     }
@@ -1638,6 +1678,147 @@ impl MailBackend for JmapBackend {
             }
             self.set_emails(Value::Object(updates), Vec::new())
         })
+    }
+    fn archive_many_with_undo(
+        &mut self,
+        source: &str,
+        destination: &str,
+        ids: &[MessageId],
+    ) -> Result<Option<MoveUndo>> {
+        self.move_many_with_undo(source, destination, ids)
+    }
+
+    fn move_many_with_undo(
+        &mut self,
+        source: &str,
+        destination: &str,
+        ids: &[MessageId],
+    ) -> Result<Option<MoveUndo>> {
+        if source == destination || ids.is_empty() {
+            return Ok(None);
+        }
+        let source_id = self.mailbox_id(source)?;
+        let account_id = self.session()?.account_id.clone();
+        let destination_id = self.mailbox_id(destination)?;
+        if source_id == destination_id {
+            return Ok(None);
+        }
+        ensure!(
+            self.session()?.account_id == account_id,
+            "JMAP account changed during move"
+        );
+        let ids = unique_message_ids(ids)?;
+        let max_set = self.session()?.max_set;
+        let add = format!("mailboxIds/{}", pointer_segment(&destination_id));
+        let remove = format!("mailboxIds/{}", pointer_segment(&source_id));
+        let mut messages = Vec::with_capacity(ids.len());
+        run_mutation_batches(&ids, max_set, |chunk| {
+            let (state, memberships) = self.memberships_for(chunk)?;
+            let mut updates = serde_json::Map::new();
+            for id in chunk {
+                let membership = memberships
+                    .get(&id.0)
+                    .ok_or_else(|| anyhow!("missing JMAP membership"))?;
+                ensure!(
+                    membership.contains(&source_id),
+                    "JMAP message no longer in source mailbox"
+                );
+                messages.push((id.clone(), membership.contains(&destination_id)));
+                updates.insert(
+                    id.0.clone(),
+                    json!({ (add.clone()): true, (remove.clone()): null }),
+                );
+            }
+            self.set_emails_at_state(Value::Object(updates), Vec::new(), Some(&state))
+        })?;
+        Ok(Some(MoveUndo::Jmap {
+            account_id,
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            source_id,
+            destination_id,
+            messages,
+            undone: false,
+        }))
+    }
+
+    fn undo_move(&mut self, receipt: &MoveUndo) -> Result<Option<MoveUndo>> {
+        let MoveUndo::Jmap {
+            account_id,
+            source,
+            destination,
+            source_id,
+            destination_id,
+            messages,
+            undone,
+        } = receipt
+        else {
+            bail!("undo receipt is not for this JMAP backend");
+        };
+        // Revalidate names against their stable IDs; never restore to a
+        // mailbox newly created under a previously used name.
+        self.connect()?;
+        self.load_mailboxes()?;
+        ensure!(
+            &self.session()?.account_id == account_id,
+            "JMAP account changed; refusing undo"
+        );
+        ensure!(
+            self.mailbox_id(source)? == *source_id
+                && self.mailbox_id(destination)? == *destination_id,
+            "JMAP mailbox identity changed; refusing undo"
+        );
+        let ids = messages
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let previous = messages
+            .iter()
+            .map(|(id, existed)| (id.clone(), *existed))
+            .collect::<HashMap<_, _>>();
+        let source_path = format!("mailboxIds/{}", pointer_segment(source_id));
+        let destination_path = format!("mailboxIds/{}", pointer_segment(destination_id));
+        let max_set = self.session()?.max_set;
+        run_mutation_batches(&ids, max_set, |chunk| {
+            let (state, memberships) = self.memberships_for(chunk)?;
+            let mut updates = serde_json::Map::new();
+            for id in chunk {
+                let membership = memberships
+                    .get(&id.0)
+                    .ok_or_else(|| anyhow!("missing JMAP membership"))?;
+                let originally_in_destination = previous.get(id).copied().unwrap_or(false);
+                let mut patch = serde_json::Map::new();
+                if *undone {
+                    ensure!(
+                        membership.contains(source_id)
+                            && membership.contains(destination_id) == originally_in_destination,
+                        "JMAP message membership changed; refusing redo"
+                    );
+                    patch.insert(source_path.clone(), Value::Null);
+                    patch.insert(destination_path.clone(), Value::Bool(true));
+                } else {
+                    ensure!(
+                        membership.contains(destination_id) && !membership.contains(source_id),
+                        "JMAP message membership changed; refusing undo"
+                    );
+                    patch.insert(source_path.clone(), Value::Bool(true));
+                    if !originally_in_destination {
+                        patch.insert(destination_path.clone(), Value::Null);
+                    }
+                }
+                updates.insert(id.0.clone(), Value::Object(patch));
+            }
+            self.set_emails_at_state(Value::Object(updates), Vec::new(), Some(&state))
+        })?;
+        Ok(Some(MoveUndo::Jmap {
+            account_id: account_id.clone(),
+            source: source.clone(),
+            destination: destination.clone(),
+            source_id: source_id.clone(),
+            destination_id: destination_id.clone(),
+            messages: messages.clone(),
+            undone: !*undone,
+        }))
     }
 }
 
@@ -2285,6 +2466,7 @@ struct SetFailure {
 struct MutationReport {
     confirmed: usize,
     rejected: usize,
+    rejected_updates: HashSet<String>,
 }
 
 impl MutationReport {
@@ -2322,6 +2504,7 @@ fn validate_set_result(
     Ok(MutationReport {
         confirmed: updated.len() + destroyed.len(),
         rejected: not_updated.len() + not_destroyed.len(),
+        rejected_updates: not_updated.into_keys().collect(),
     })
 }
 

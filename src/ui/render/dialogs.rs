@@ -13,15 +13,7 @@ pub(super) fn draw_short_confirmation(
     border: Style,
     destructive: bool,
 ) {
-    let viewport = frame.area();
-    let width = viewport.width.min(width);
-    let height = viewport.height.min(7);
-    let area = Rect::new(
-        viewport.x + viewport.width.saturating_sub(width) / 2,
-        viewport.y + viewport.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
+    let area = short_confirmation_area(frame.area(), width);
     let inner = popup_inner(frame, theme, area, title, border);
     if inner.width < 10 || inner.height < 3 {
         return;
@@ -45,6 +37,17 @@ pub(super) fn draw_short_confirmation(
         yes_style,
         no_style,
     );
+}
+
+fn short_confirmation_area(viewport: Rect, width: u16) -> Rect {
+    let width = viewport.width.min(width);
+    let height = viewport.height.min(7);
+    Rect::new(
+        viewport.x + viewport.width.saturating_sub(width) / 2,
+        viewport.y + viewport.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
 }
 
 /// Yes saves the draft; No discards it. Esc returns to editing.
@@ -90,6 +93,154 @@ fn draw_delete_account_confirmation(frame: &mut Frame<'_>, theme: &Theme, name: 
         theme.error(),
         true,
     );
+}
+
+// The rendered button rectangles are also the mouse hit targets.
+fn action_button_regions(area: Rect, labels: (&str, &str)) -> Option<[Rect; 2]> {
+    if area.height < 2 || area.width == 0 {
+        return None;
+    }
+    let gap = 3u16.min(area.width.saturating_sub(2));
+    let button_width = (UnicodeWidthStr::width(labels.0).max(UnicodeWidthStr::width(labels.1))
+        as u16)
+        .max(11)
+        .min(area.width.saturating_sub(gap) / 2);
+    if button_width == 0 {
+        return None;
+    }
+    let total = button_width * 2 + gap;
+    let x = area.x + area.width.saturating_sub(total) / 2;
+    let y = area.y.saturating_add(1);
+    Some([
+        Rect::new(x, y, button_width, 1),
+        Rect::new(x + button_width + gap, y, button_width, 1),
+    ])
+}
+
+fn popup_button_footer(area: Rect, min_width: u16, min_height: u16) -> Option<Rect> {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    if inner.width < min_width || inner.height < min_height {
+        return None;
+    }
+    Some(Rect::new(
+        inner.x,
+        inner.bottom().saturating_sub(2),
+        inner.width,
+        2,
+    ))
+}
+
+fn review_layout() -> Layout {
+    Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+}
+
+fn mail_review_layout() -> Layout {
+    Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+}
+
+/// Translate a click on the topmost supported confirmation into its existing
+/// keyboard action. Never accept clicks on the separator, gap, or background.
+pub(crate) fn confirmation_mouse_key(
+    app: &App,
+    viewport: Rect,
+    x: u16,
+    y: u16,
+) -> Option<crossterm::event::KeyCode> {
+    use crossterm::event::KeyCode;
+    let yes_no = (" [Y]es ", " [N]o ");
+    let yes_no_keys = [KeyCode::Char('y'), KeyCode::Char('n')];
+    let short = |width| popup_button_footer(short_confirmation_area(viewport, width), 10, 3);
+    let review = || {
+        let inner = Block::default()
+            .borders(Borders::ALL)
+            .inner(centered_rect(viewport, 86, 72));
+        if inner.width < 10 || inner.height < 5 {
+            return None;
+        }
+        Some(review_layout().split(inner)[3])
+    };
+    let (footer, labels, keys) = if let Some(dialog) = app.patch_dialog.as_ref() {
+        if app.attachment_destination_picker.is_some()
+            || dialog.stage != crate::app::Stage::ConfirmQuit
+        {
+            return None;
+        }
+        let area = super::patches::patch_quit_area(viewport, app.theme());
+        (popup_button_footer(area, 1, 2)?, yes_no, yes_no_keys)
+    } else if app.setup.is_some() {
+        return None;
+    } else if app.draft_resume_prompt_open() {
+        (short(68)?, yes_no, yes_no_keys)
+    } else if app.detach_confirmation.is_some() && app.contacts_modal.is_none() {
+        (review()?, yes_no, yes_no_keys)
+    } else if let Some(modal) = app.contacts_modal.as_ref() {
+        if modal.help || modal.edit.is_some() || !modal.confirm_delete {
+            return None;
+        }
+        (review()?, yes_no, yes_no_keys)
+    } else if let Some(composer) = app.composer.as_ref() {
+        if composer.sending {
+            return None;
+        }
+        if composer.exit_prompt {
+            (short(62)?, yes_no, yes_no_keys)
+        } else if composer.confirm_send && !composer.help_visible {
+            let area = super::send_review::send_review_area(
+                viewport,
+                composer.send_preview.layout.headers.len(),
+            );
+            // An unrendered or resized review must not accept a stale click.
+            if area.width < 8
+                || area.height < 5
+                || composer.send_preview.layout.width != area.width.saturating_sub(2)
+            {
+                return None;
+            }
+            (
+                popup_button_footer(area, 6, 3)?,
+                (" Send (Enter) ", " Edit (Esc) "),
+                [KeyCode::Enter, KeyCode::Esc],
+            )
+        } else {
+            return None;
+        }
+    } else if app.remove_account_confirmation.is_some() {
+        (short(68)?, yes_no, yes_no_keys)
+    } else if app.confirmation.is_some() {
+        let area = centered_rect(viewport, viewport.width.saturating_sub(4).min(118), 76);
+        let inner = Block::default().borders(Borders::ALL).inner(area);
+        if inner.width < 10 || inner.height < 6 {
+            return None;
+        }
+        (mail_review_layout().split(inner)[4], yes_no, yes_no_keys)
+    } else if app.help_visible
+        || app.theme_picker_visible
+        || app.attachment_picker_visible
+        || app.manual_review_visible
+    {
+        return None;
+    } else if app.show_startup_warnings && !app.notices.confirming.is_empty() && !app.notices.help {
+        (short(68)?, yes_no, yes_no_keys)
+    } else {
+        return None;
+    };
+    action_button_regions(footer, labels)?
+        .iter()
+        .zip(keys)
+        .find_map(|(rect, key)| {
+            (x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()).then_some(key)
+        })
 }
 
 /// Shared Yazi-style review: simple, aligned item numbers without a visual
@@ -143,28 +294,20 @@ pub(super) fn draw_action_buttons(
         Paragraph::new("─".repeat(usize::from(area.width))).style(theme.border()),
         Rect::new(area.x, area.y, area.width, 1),
     );
-    let gap = 3u16.min(area.width.saturating_sub(2));
-    let button_width = (UnicodeWidthStr::width(labels.0).max(UnicodeWidthStr::width(labels.1))
-        as u16)
-        .max(11)
-        .min(area.width.saturating_sub(gap) / 2);
-    if button_width == 0 {
+    let Some([yes, no]) = action_button_regions(area, labels) else {
         return;
-    }
-    let total = button_width * 2 + gap;
-    let x = area.x + area.width.saturating_sub(total) / 2;
-    let y = area.y.saturating_add(1);
+    };
     frame.render_widget(
         Paragraph::new(labels.0)
             .alignment(Alignment::Center)
             .style(yes_style),
-        Rect::new(x, y, button_width, 1),
+        yes,
     );
     frame.render_widget(
         Paragraph::new(labels.1)
             .alignment(Alignment::Center)
             .style(no_style),
-        Rect::new(x + button_width + gap, y, button_width, 1),
+        no,
     );
 }
 
@@ -183,13 +326,7 @@ pub(super) fn draw_review_dialog(
     if inner.width < 10 || inner.height < 5 {
         return;
     }
-    let chunks = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(2),
-    ])
-    .split(inner);
+    let chunks = review_layout().split(inner);
     frame.render_widget(
         Paragraph::new(truncate_display_width(
             explanation,
@@ -316,14 +453,7 @@ fn draw_mail_review_dialog(
     if inner.width < 10 || inner.height < 6 {
         return;
     }
-    let chunks = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Length(1),
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(2),
-    ])
-    .split(inner);
+    let chunks = mail_review_layout().split(inner);
     frame.render_widget(
         Paragraph::new(truncate_display_width(
             explanation,

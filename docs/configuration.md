@@ -47,24 +47,6 @@ source_cred_cmd = "pass show mail/personal"
 outgoing = "jmap"
 ```
 
-`outgoing = "jmap"` requires the server to advertise JMAP submission for the
-primary mail account. It uses the incoming account credentials, discovers the
-matching sending identity and submits through HTTPS; SMTP configuration is not
-necessary. The setup wizard also supports this mode: select JMAP and clear the
-SMTP hostname to disable the fallback.
-
-Existing JMAP accounts with a configured SMTP URI prefer native submission when
-advertised, using SMTP only if the capability is absent. A failed or uncertain
-native submission is **never** retried through SMTP. As before, `outgoing = "none"`
-or omitting `outgoing` disables sending; an explicit sendmail path keeps using
-sendmail. The configured `from` (or `email`) must match a server identity.
-
-The default copy policy moves the imported message from Drafts to Sent after
-submission. `copy_to = "Archive, Sent"` files the same message in both folders;
-`copy_to = "none"` removes the temporary imported draft after acceptance. If
-filing fails, Jerc reports a warning without resending. Queued offline messages
-use the same submission path, and ambiguous delivery results require manual review.
-
 ### OAuth accounts
 
 ```toml
@@ -113,7 +95,6 @@ new_mail_bell = false
 - **Borders:** `square` is the default; `rounded` changes window corners without altering layout.
 - **Remote images:** Disabled initially to avoid unsolicited network requests triggered by opening email. Press `i` in the reader to toggle for the session.
 - **Panel widths:** The mailbox and split-preview percentages are persisted directly in this `[ui]` section when resized. Jerc no longer writes separate `mailbox-width` or `preview-width` files. Existing sidecar files are ignored; set the desired values here when upgrading.
-- **Outgoing mail privacy:** Jerc does not announce its name/version through `User-Agent` or `X-Mailer` and uses random message identifiers. Standard `MIME-Version: 1.0` and UTF-8 `Content-Type` headers describe the format, not the client. Composing emails is plain-text does not create an HTML alternative, to keep Jerc in line with Mailing List Plain-Text workflows expectations from aerc. Providers can still add SMTP routing headers.
 
 The [example config](../config.example.toml) documents preview widths, notification styling, contact learning, and other optional settings.
 

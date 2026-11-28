@@ -81,6 +81,11 @@ pub(super) fn mailbox_row_text(name: &str, count: &str, width: usize) -> String 
         return String::new();
     }
 
+    // Gmail's namespace is a protocol path, not a useful display label.
+    let name = name
+        .strip_prefix("[Gmail]/")
+        .or_else(|| name.strip_prefix("[Google Mail]/"))
+        .unwrap_or(name);
     let count_width = count.chars().count();
     if count.is_empty() {
         let name = truncate_chars(name, width);

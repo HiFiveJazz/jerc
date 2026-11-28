@@ -155,6 +155,9 @@ impl App {
                     bodies: HashMap::new(),
                     pending_bodies: HashSet::new(),
                     pending_seen: HashMap::new(),
+                    pending_seen_counts: HashMap::new(),
+                    count_baselines: HashMap::new(),
+                    mutation_count_adjustments: HashMap::new(),
                     deferred_seen,
                     deferred_mutations,
                     inflight_deferred_mutations: HashMap::new(),
@@ -173,6 +176,12 @@ impl App {
                     pending_account_refresh: false,
                     push_list_inflight: false,
                     pending_mutation_labels: HashMap::new(),
+                    mail_undo: VecDeque::new(),
+                    waiting_mail_cache: Default::default(),
+                    flat_row_cache: Default::default(),
+                    mail_redo: VecDeque::new(),
+                    undo_key: cache::account_cache_stem(config),
+                    pending_undo_refresh: HashMap::new(),
                     pending_destination_refresh: HashMap::new(),
                     connecting: false,
                     connect_request_id: None,
@@ -224,7 +233,7 @@ impl App {
         let startup_warnings = contacts_warning.into_iter().collect::<Vec<_>>();
         let (notice_ack_store, acknowledged_warning_keys, notice_first_seen) =
             NoticeAcknowledgments::open(config.config_path.as_deref());
-        Self {
+        let mut app = Self {
             accounts,
             account_index: 0,
             focus: Focus::Messages,
@@ -258,14 +267,22 @@ impl App {
             new_mail_sound_name: config.ui.new_mail_sound_name.clone(),
             new_mail_sound_file: config.ui.new_mail_sound_file.clone(),
             new_mail_notices: VecDeque::new(),
-            mailbox_width_percent: config.ui.mailbox_width_percent.clamp(12, 50),
+            mailbox_width_percent: crate::config::normalize_mailbox_width(
+                config.ui.mailbox_width_percent,
+            ),
+            mailbox_restore_width_percent: config.ui.mailbox_width_percent.clamp(12, 50),
             mailbox_resizing: false,
             preview_width_percent: config.ui.preview_width_percent.clamp(25, 75),
             preview_resizing: false,
-            sidebar_visible: true,
+            panel_width_save_due: None,
+            dirty_panel_widths: [false; 2],
+            sidebar_visible: config.ui.mailbox_width_percent != 0,
             preview_split: false,
             message_open: false,
             reader_navigation: ReaderNavigation::default(),
+            reader_mouse_links: crate::ui::ReaderMouseLinks::default(),
+            text_mouse_drag: None,
+            text_mouse_menu: None,
             reader_pending_inner_object: false,
             reader_line_count: 0,
             reader_view_height: 1,
@@ -282,6 +299,8 @@ impl App {
             quoted_diff_highlighting: false,
             show_header_details: false,
             theme_config_path: config.config_path.clone(),
+            patch_dialog: None,
+            patch_config: config.patches.clone(),
             attachment_picker_visible: false,
             attachment_selection: 0,
             attachment_files: Arc::new(Vec::new()),
@@ -294,7 +313,7 @@ impl App {
             attachment_cache: VecDeque::new(),
             attachment_marked: HashSet::new(),
             attachment_visual_anchor: None,
-            attachment_save_directory: None,
+            attachment_save_directory: config.ui.attachment_save_directory.clone(),
             attachment_destination_picker: None,
             attachment_new_folder: None,
             attachment_pending_count: 0,
@@ -343,7 +362,13 @@ impl App {
             pending_draft: None,
             pending_draft_replacements: HashMap::new(),
             pending_send: None,
+            send_grace: None,
+            undo_checkpoint_path: mail_undo::checkpoint_path(config),
+            contact_undo: VecDeque::new(),
+            contact_redo: VecDeque::new(),
             resumed_draft_account: None,
-        }
+        };
+        app.restore_undo_checkpoint();
+        app
     }
 }

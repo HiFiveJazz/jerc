@@ -13,10 +13,35 @@ pub struct Config {
     pub ui: UiConfig,
     #[serde(default)]
     pub contacts: ContactsConfig,
+    #[serde(default)]
+    pub patches: PatchesConfig,
     /// Source config file, used to persist user-selected UI settings without
     /// overriding the value with an unrelated state file.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
+}
+
+/// Optional local Git repositories for applying received mail.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PatchesConfig {
+    pub repositories: Vec<PatchRepository>,
+    pub three_way: bool,
+}
+
+impl Default for PatchesConfig {
+    fn default() -> Self {
+        Self {
+            repositories: Vec::new(),
+            three_way: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PatchRepository {
+    pub name: String,
+    pub path: PathBuf,
 }
 
 /// Optional native contacts policy. No network scopes or provider APIs.
@@ -258,6 +283,9 @@ pub struct UiConfig {
     /// Selected theme, authoritative on startup and updated by the picker.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Last successful received-attachment save directory.
+    #[serde(default)]
+    pub attachment_save_directory: Option<PathBuf>,
     /// Fetch remote HTML images automatically. Disabled by default because a
     /// direct image request can disclose the user's IP address and read time.
     /// Press `I` in the reader to opt in/out for the current session.
@@ -306,6 +334,7 @@ impl Default for UiConfig {
             mailbox_width_percent: default_mailbox_width_percent(),
             preview_width_percent: default_preview_width_percent(),
             theme: default_theme(),
+            attachment_save_directory: None,
             remote_images: false,
             inbox_poll_seconds: default_inbox_poll_seconds(),
             new_mail_bell: false,
@@ -394,6 +423,7 @@ impl Config {
                 accounts: Vec::new(),
                 ui: UiConfig::default(),
                 contacts: ContactsConfig::default(),
+                patches: PatchesConfig::default(),
                 config_path: Some(path),
             }),
             Err(err) => Err(err).with_context(|| format!("reading config {}", path.display())),
@@ -410,6 +440,8 @@ impl Config {
             ui: UiConfig,
             #[serde(default)]
             contacts: ContactsConfig,
+            #[serde(default)]
+            patches: PatchesConfig,
         }
 
         let path = path.map_or_else(default_config_path, Path::to_path_buf);
@@ -417,6 +449,7 @@ impl Config {
             accounts: Vec::new(),
             ui: UiConfig::default(),
             contacts: ContactsConfig::default(),
+            patches: PatchesConfig::default(),
             config_path: Some(path.clone()),
         };
         match fs::read_to_string(&path) {
@@ -425,6 +458,7 @@ impl Config {
                     .with_context(|| format!("parsing config {}", path.display()))?;
                 config.ui = preferences.ui;
                 config.contacts = preferences.contacts;
+                config.patches = preferences.patches;
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -472,6 +506,7 @@ impl Config {
             }],
             ui: UiConfig::default(),
             contacts: ContactsConfig::default(),
+            patches: PatchesConfig::default(),
             config_path: None,
         }
     }
@@ -700,11 +735,16 @@ pub enum PanelWidth {
     Preview,
 }
 
+/// Zero hides the mailbox sidebar; nonzero widths retain the usual bounds.
+pub(crate) fn normalize_mailbox_width(width: u16) -> u16 {
+    if width == 0 { 0 } else { width.clamp(12, 50) }
+}
+
 /// Persist a resized panel in the same config used for theme selection.
 /// Existing account settings and comments outside the edited line survive.
 pub fn save_ui_panel_width(path: &Path, panel: PanelWidth, width: u16) -> Result<()> {
     let (key, value) = match panel {
-        PanelWidth::Mailbox => ("mailbox_width_percent", width.clamp(12, 50)),
+        PanelWidth::Mailbox => ("mailbox_width_percent", normalize_mailbox_width(width)),
         PanelWidth::Preview => ("preview_width_percent", width.clamp(25, 75)),
     };
     save_ui_setting(path, key, &value.to_string())
@@ -715,6 +755,15 @@ pub fn save_ui_panel_width(path: &Path, panel: PanelWidth, width: u16) -> Result
 pub fn save_ui_theme(path: &Path, theme: &str) -> Result<()> {
     let quoted = toml::Value::String(theme.to_owned()).to_string();
     save_ui_setting(path, "theme", &quoted)
+}
+
+/// Persist the attachment destination in the active config file.
+pub fn save_ui_attachment_directory(path: &Path, directory: &Path) -> Result<()> {
+    let directory = directory
+        .to_str()
+        .ok_or_else(|| anyhow!("attachment directory is not valid Unicode"))?;
+    let quoted = toml::Value::String(directory.to_owned()).to_string();
+    save_ui_setting(path, "attachment_save_directory", &quoted)
 }
 
 /// Shared atomic writer for trusted [ui] settings. Prevent partial writes and
@@ -759,6 +808,9 @@ fn save_ui_setting(path: &Path, key: &str, value: &str) -> Result<()> {
     } else if !found_ui {
         updated.push_str("\n[ui]\n");
         updated.push_str(&setting_line);
+    }
+    if updated == original {
+        return Ok(());
     }
     toml::from_str::<Config>(&updated).context("validating updated UI config")?;
     let parent = file_path
@@ -1306,6 +1358,22 @@ mod tests {
         let config = super::Config::load(Some(&path)).unwrap();
         assert_eq!(config.ui.mailbox_width_percent, 50);
         assert_eq!(config.ui.preview_width_percent, 25);
+        super::save_ui_panel_width(&path, super::PanelWidth::Mailbox, 0).unwrap();
+        assert_eq!(
+            super::Config::load(Some(&path))
+                .unwrap()
+                .ui
+                .mailbox_width_percent,
+            0
+        );
+        super::save_ui_panel_width(&path, super::PanelWidth::Mailbox, 1).unwrap();
+        assert_eq!(
+            super::Config::load(Some(&path))
+                .unwrap()
+                .ui
+                .mailbox_width_percent,
+            12
+        );
     }
 
     #[test]

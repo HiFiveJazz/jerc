@@ -84,12 +84,16 @@ mod file_picker;
 mod initialization;
 mod input_dispatch;
 mod mail_actions;
+mod mail_undo;
 mod manual_review;
 mod mouse;
+mod mouse_text;
+mod patches;
+pub(crate) use patches::{PatchDialog, Stage};
 mod notice_ack;
 mod notices;
 mod reader_actions;
-mod reader_text;
+pub(crate) mod reader_text;
 mod search_help_actions;
 mod send_preview;
 mod worker_events;
@@ -715,7 +719,7 @@ pub struct Composer {
     #[serde(skip)]
     pub body_scroll: usize,
     #[serde(skip)]
-    body_saved_cursor: Option<usize>,
+    pub(crate) body_saved_cursor: Option<usize>,
     #[serde(skip)]
     pub body_smooth_target: Option<usize>,
     #[serde(skip)]
@@ -950,6 +954,13 @@ pub struct AccountState {
     pub bodies: HashMap<MessageId, MessageBody>,
     pub pending_bodies: HashSet<MessageId>,
     pub pending_seen: HashMap<MessageId, u64>,
+    // Non-journaled Seen writes survive navigation for count reconciliation.
+    pending_seen_counts: HashMap<u64, (String, MessageId, bool)>,
+    // Only dirty folders need a separate server snapshot. The mailbox fields
+    // contain the optimistic display counts until the next accepted STATUS.
+    count_baselines: HashMap<String, (usize, usize)>,
+    // One small record per queued move/delete, used only for local cancellation.
+    mutation_count_adjustments: HashMap<(String, MessageId), MutationCountAdjustment>,
     deferred_seen: Vec<cache::DeferredSeen>,
     // Crash-durable destructive operations. NeedsReview entries must never
     // be automatically retried after an ambiguous IMAP response.
@@ -975,6 +986,12 @@ pub struct AccountState {
     pending_account_refresh: bool,
     push_list_inflight: bool,
     pending_mutation_labels: HashMap<u64, &'static str>,
+    mail_undo: VecDeque<mail_undo::MailUndo>,
+    waiting_mail_cache: std::cell::RefCell<HashMap<String, mail_undo::WaitingMailProjection>>,
+    flat_row_cache: std::cell::RefCell<Arc<Vec<usize>>>,
+    mail_redo: VecDeque<mail_undo::MailUndo>,
+    undo_key: String,
+    pending_undo_refresh: HashMap<u64, (String, String, bool, mail_undo::MailUndo)>,
     pending_destination_refresh: HashMap<u64, String>,
     pub connecting: bool,
     connect_request_id: Option<u64>,
@@ -990,6 +1007,12 @@ pub struct AccountState {
     pub restore_message_index: Option<usize>,
     pub worker: WorkerHandle,
     foreground_generation: u64,
+}
+
+#[derive(Default)]
+struct MutationCountAdjustment {
+    source: (usize, usize),
+    destination: (usize, usize),
 }
 
 // Ignore journal state: Queued -> NeedsReview is a normal in-flight
@@ -1013,12 +1036,11 @@ struct WarningNotice {
     message: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum MutationKind {
     Delete,
     Move { destination: String },
     Archive { destination: String },
-    Unarchive { destination: String },
 }
 
 /// One-row-per-frame smooth cursor movement shared by review dialogs.
@@ -1189,6 +1211,8 @@ pub struct NewMailNotice {
 
 pub struct App {
     pub accounts: Vec<AccountState>,
+    pub(crate) patch_dialog: Option<Box<PatchDialog>>,
+    patch_config: crate::config::PatchesConfig,
     pub account_index: usize,
     pub focus: Focus,
     pub status: StatusLine,
@@ -1222,13 +1246,19 @@ pub struct App {
     new_mail_sound_file: Option<String>,
     new_mail_notices: VecDeque<NewMailNotice>,
     pub mailbox_width_percent: u16,
+    mailbox_restore_width_percent: u16,
     pub mailbox_resizing: bool,
     pub preview_width_percent: u16,
     pub preview_resizing: bool,
+    panel_width_save_due: Option<Instant>,
+    dirty_panel_widths: [bool; 2],
     pub sidebar_visible: bool,
     pub preview_split: bool,
     pub message_open: bool,
     pub(crate) reader_navigation: ReaderNavigation,
+    pub(crate) reader_mouse_links: crate::ui::ReaderMouseLinks,
+    text_mouse_drag: Option<mouse_text::TextMouseDrag>,
+    text_mouse_menu: Option<mouse_text::TextMouseMenu>,
     reader_pending_inner_object: bool,
     reader_line_count: usize,
     reader_view_height: usize,
@@ -1265,7 +1295,7 @@ pub struct App {
     attachment_cache: VecDeque<AttachmentCacheEntry>,
     pub attachment_marked: HashSet<usize>,
     pub attachment_visual_anchor: Option<usize>,
-    pub attachment_save_directory: Option<String>, // legacy path field, no longer used by save UI
+    pub attachment_save_directory: Option<PathBuf>, // persisted received-attachment destination
     /// Reuse the exact three-column local picker from compose for save destinations.
     pub attachment_destination_picker: Option<ComposeFilePicker>,
     pub attachment_new_folder: Option<String>,
@@ -1321,6 +1351,10 @@ pub struct App {
     pending_draft_replacements: HashMap<(usize, u64), DraftSource>,
     /// Only the corresponding SMTP worker response may close the composer.
     pending_send: Option<(usize, u64)>,
+    send_grace: Option<Instant>,
+    undo_checkpoint_path: Option<PathBuf>,
+    contact_undo: VecDeque<contacts::ContactChange>,
+    contact_redo: VecDeque<contacts::ContactChange>,
     resumed_draft_account: Option<usize>,
 }
 

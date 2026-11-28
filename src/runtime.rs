@@ -1,4 +1,4 @@
-use std::io::{self, Stdout, Write};
+use std::io::{self, BufWriter, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::Arc;
@@ -14,8 +14,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use ratatui_image::picker::Picker;
 
 use crate::app::{App, NewMailNotice};
@@ -29,6 +30,10 @@ use crate::worker::{RuntimeEvent, WorkerHandle};
 // both the runtime and per-epoch relay channels wastes ~10 MiB on 64-bit Linux.
 // A bounded queue still absorbs bursts while the UI renders.
 const RUNTIME_EVENT_QUEUE_CAPACITY: usize = 512;
+const TERMINAL_OUTPUT_CAPACITY: usize = 64 * 1024;
+// Resize events are the normal path; a slow fallback repairs a missed event.
+const TERMINAL_SIZE_RECHECK: Duration = Duration::from_secs(2);
+type AppTerminal = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
 
 /// CLI-only startup actions. The default remains identical to `run_tui`.
 #[derive(Debug, Default)]
@@ -103,9 +108,15 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
     }
 
     let _terminal_guard = TerminalGuard::enter()?;
-    let stdout = io::stdout();
+    let stdout = BufWriter::with_capacity(TERMINAL_OUTPUT_CAPACITY, io::stdout());
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let (width, height) = crossterm::terminal::size()?;
+    let mut terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, width, height)),
+        },
+    )?;
     terminal.clear()?;
 
     // Paint the application shell immediately. Terminal image capability
@@ -119,10 +130,13 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
     // the alternate screen but before the input thread starts consuming escape
     // sequence responses. Fall back to portable half-block rendering when the
     // terminal does not answer the protocol query.
+    terminal.backend_mut().flush()?;
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     app.configure_mail_images(picker, runtime_tx.clone());
     spawn_input_thread(runtime_tx.clone());
 
+    // The capability probe may have taken long enough for a resize.
+    refresh_terminal_size(&mut terminal, &mut app)?;
     // Redraw once with the resolved image protocol before entering the event loop.
     render(&mut terminal, &mut app)?;
     // Quit must not wait for a busy IMAP SELECT/FETCH or for a full worker
@@ -144,12 +158,13 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
         },
     );
     app.detach_network_workers_for_exit();
+    let flush_result = terminal.backend_mut().flush();
     drop(terminal);
     drop(_terminal_guard);
     for job in oauth_cleanup_jobs {
         let _ = job.join();
     }
-    result
+    result.and_then(|()| flush_result.map_err(Into::into))
 }
 
 /// Invalid account URIs must not keep correctly configured accounts from
@@ -511,7 +526,7 @@ impl ResumeGapDetector {
 }
 
 fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut AppTerminal,
     app: &mut App,
     runtime_rx: Receiver<RuntimeEvent>,
     runtime_tx: SyncSender<RuntimeEvent>,
@@ -533,6 +548,7 @@ fn event_loop(
     let mut next_inbox_poll = Instant::now() + app.inbox_poll_interval();
     let mut next_reconnect = Instant::now() + Duration::from_secs(10);
     let mut next_recovery_check = Instant::now() + Duration::from_secs(2);
+    let mut next_size_check = Instant::now() + TERMINAL_SIZE_RECHECK;
     let mut resume_detector = ResumeGapDetector::new();
     let mut notification_children = Vec::new();
 
@@ -540,6 +556,9 @@ fn event_loop(
         reap_notification_children(&mut notification_children);
         sync_selected_idle_watchers(app);
         app.flush_contacts(false);
+        if app.flush_panel_widths(false) {
+            render(terminal, app)?;
+        }
         if !offline && resume_detector.check(SystemTime::now(), Instant::now()) {
             // Resume can leave IMAP sockets unusable while monotonic timers
             // still think they have plenty of time. Reconnect read-only
@@ -550,6 +569,18 @@ fn event_loop(
             next_inbox_poll = Instant::now() + app.inbox_poll_interval();
         }
         let now = Instant::now();
+        if now >= next_size_check {
+            next_size_check = now + TERMINAL_SIZE_RECHECK;
+            if refresh_terminal_size(terminal, app)? {
+                render(terminal, app)?;
+            }
+        }
+        if app.commit_due_send(now) {
+            render(terminal, app)?;
+        }
+        if app.commit_due_mail_actions(now) {
+            render(terminal, app)?;
+        }
         if app.expire_status() {
             render(terminal, app)?;
         }
@@ -605,19 +636,33 @@ fn event_loop(
             next_spinner_frame = Instant::now();
         }
 
-        let deadline = if app.animation_active() {
-            next_animation_frame
-                .min(next_inbox_poll)
-                .min(next_reconnect)
+        let deadline = if offline {
+            next_size_check
         } else {
-            next_inbox_poll.min(next_reconnect)
+            next_inbox_poll
+                .min(next_reconnect)
+                .min(next_recovery_check)
+                .min(next_size_check)
+        };
+        let deadline = if app.animation_active() {
+            deadline.min(next_animation_frame)
+        } else {
+            deadline
         };
         let deadline = if setup_busy || mail_sync_busy {
             deadline.min(next_spinner_frame)
         } else {
             deadline
         };
-        let deadline = deadline.min(next_recovery_check);
+        let deadline = app
+            .mail_undo_deadline()
+            .map_or(deadline, |due| deadline.min(due));
+        let deadline = app
+            .send_grace_deadline()
+            .map_or(deadline, |due| deadline.min(due));
+        let deadline = app
+            .panel_width_save_deadline()
+            .map_or(deadline, |due| deadline.min(due));
         let deadline = app
             .contact_save_deadline()
             .map_or(deadline, |due| deadline.min(due));
@@ -656,6 +701,7 @@ fn event_loop(
                 | RuntimeEvent::ForegroundWorker { .. }
                 | RuntimeEvent::MailImage(_)
         );
+        let mut redraw = true;
         match event {
             RuntimeEvent::Input(event::Event::Key(key))
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -664,19 +710,27 @@ fn event_loop(
             }
             RuntimeEvent::Input(event::Event::Key(_)) => continue,
             RuntimeEvent::Input(event::Event::Resize(_, _)) => {
-                app.invalidate_attachment_preview_layout();
+                // Query once rather than applying a potentially stale queued
+                // resize event. Mouse hit-testing uses the last painted area.
+                next_size_check = Instant::now() + TERMINAL_SIZE_RECHECK;
+                redraw = refresh_terminal_size(terminal, app)?;
             }
             RuntimeEvent::Input(event::Event::Mouse(mouse)) => {
-                let size = terminal.size()?;
-                app.handle_mouse(mouse, size.width, size.height);
+                if matches!(mouse.kind, event::MouseEventKind::Moved) && !app.mouse_hover_active() {
+                    continue;
+                }
+                let size = terminal.get_frame().area();
+                if !app.handle_mouse_redraw(mouse, size.width, size.height) {
+                    continue;
+                }
             }
             RuntimeEvent::Input(_) => continue,
-            RuntimeEvent::Worker(event) => app.handle_worker_event(event),
+            RuntimeEvent::Worker(event) => redraw = app.handle_worker_event_redraw(event),
             RuntimeEvent::ScopedWorker { .. } => unreachable!("nested worker epoch"),
             RuntimeEvent::ForegroundWorker { generation, event } => {
-                app.handle_foreground_worker_event(generation, event);
+                redraw = app.handle_foreground_worker_event(generation, event);
             }
-            RuntimeEvent::MailImage(event) => app.handle_mail_image_event(event),
+            RuntimeEvent::MailImage(event) => redraw = app.handle_mail_image_event(event),
             RuntimeEvent::SetupDiscovered { email, result } => app.setup_discovered(email, result),
             RuntimeEvent::SetupLoginFinished { request_id, result } => {
                 app.setup_login_finished(request_id, result);
@@ -694,18 +748,25 @@ fn event_loop(
             RuntimeEvent::InputStopped => break,
         }
 
+        if app.should_quit {
+            break;
+        }
+
         if open_first_message && app.open_cli_first_message() {
             open_first_message = false;
+            redraw = true;
         }
 
         if std::mem::take(&mut app.setup_reload_requested) {
             // A write may have reached the remote server even if its ACK is
             // still queued. Keep processing events until every write is
             // acknowledged; never re-run or silently discard it on reload.
-            if app
-                .accounts
-                .iter()
-                .any(|account| account.worker.has_unacknowledged_writes())
+            if app.has_waiting_mail_actions()
+                || app.send_grace_deadline().is_some()
+                || app
+                    .accounts
+                    .iter()
+                    .any(|account| account.worker.has_unacknowledged_writes())
             {
                 app.setup_reload_requested = true;
                 continue;
@@ -713,6 +774,7 @@ fn event_loop(
             let next_epoch = active_epoch.load(Ordering::Acquire) + 1;
             let worker_tx =
                 scoped_worker_sender(runtime_tx.clone(), Arc::clone(&active_epoch), next_epoch);
+            app.flush_panel_widths(true);
             let result = Config::load_or_empty(Some(&app.setup_config_path))
                 .and_then(validate_account_configuration)
                 .and_then(|(config, warnings)| {
@@ -838,8 +900,8 @@ fn event_loop(
         if app.take_new_mail_bell() || fallback_bell {
             // Terminal bell: honors the user's terminal bell settings and
             // requires no external audio process or extra dependencies.
-            io::stdout().write_all(b"\x07")?;
-            io::stdout().flush()?;
+            terminal.backend_mut().write_all(b"\x07")?;
+            terminal.backend_mut().flush()?;
         }
 
         // A key can start or reverse an animation. Draw its state immediately,
@@ -847,6 +909,7 @@ fn event_loop(
         if app.animation_active() && next_animation_frame <= Instant::now() {
             app.advance_animation();
             next_animation_frame = Instant::now() + app.animation_frame_interval();
+            redraw = true;
         }
         // Worker completions may arrive in bursts while preloading bodies.
         // The animation deadline will paint them on the next ~100 Hz frame;
@@ -855,8 +918,11 @@ fn event_loop(
         if background_update && app.animation_active() {
             continue;
         }
-        render(terminal, app)?;
+        if redraw {
+            render(terminal, app)?;
+        }
     }
+    app.flush_panel_widths(true);
     app.flush_contacts(true);
     Ok(())
 }
@@ -1006,7 +1072,18 @@ fn notify_new_mail(
     !playing_file && (sound.trim().is_empty() || !desktop_started)
 }
 
-fn render(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<()> {
+fn refresh_terminal_size(terminal: &mut AppTerminal, app: &mut App) -> Result<bool> {
+    let size = terminal.size()?;
+    let area = Rect::new(0, 0, size.width, size.height);
+    if area == terminal.get_frame().area() {
+        return Ok(false);
+    }
+    terminal.resize(area)?;
+    app.invalidate_attachment_preview_layout();
+    Ok(true)
+}
+
+fn render(terminal: &mut AppTerminal, app: &mut App) -> Result<()> {
     let started = Instant::now();
     let result = terminal.draw(|frame| ui::draw(frame, app));
     // Opt-in frame timing distinguishes terminal paint/layout jank from slow

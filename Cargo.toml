@@ -1,6 +1,6 @@
 [package]
 name = "jerc"
-version = "0.6.70"
+version = "0.6.75"
 edition = "2024"
 rust-version = "1.98"
 description = "A keyboard-driven terminal email client written in Rust"
@@ -37,7 +37,7 @@ image = { version = "0.25.10", default-features = false, features = ["gif", "jpe
 anyhow = "1.0.105"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
 dirs = "7.0.0"
 io-imap = { version = "0.12.0", default-features = false, features = ["rustls-ring"] }
@@ -56,7 +56,7 @@ tempfile = "3.27.0"
 tree-sitter = { version = "0.27.2", optional = true }
 tree-sitter-c = { version = "0.24.2", optional = true }
 tree-sitter-rust = { version = "0.24.2", optional = true }
-toml = "1.2.2"
+toml = "1.2.3"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
 ureq = { version = "=3.5.2", features = ["json"] }

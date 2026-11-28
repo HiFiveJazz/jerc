@@ -212,15 +212,35 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .saturating_sub(gutter_width)
         .max(20);
     app.ensure_reader_html_layout(body_width);
-    app.ensure_reader_image(
-        content_area
-            .width
-            .saturating_sub(u16::try_from(gutter_width).unwrap_or(0)),
-        // Leave the header/divider visible but otherwise let images use the real
-        // reader viewport. The old fixed 12-row cap made banners/photos much
-        // smaller than the same message in a browser.
-        content_area.height.saturating_sub(6).max(1),
-    );
+    // An obscured image cannot be composited like text: a graphics escape
+    // sequence is indivisible. In particular, Kitty marks its first upload
+    // as consumed during widget rendering, even if a later popup clears it.
+    // Keep the cached protocol/layout, but do not draw underneath a modal.
+    let graphics_visible = !app.attachment_picker_visible
+        && !app.help_visible
+        && !app.theme_picker_visible
+        && !app.show_startup_warnings
+        && !app.manual_review_visible
+        && app.composer.is_none()
+        && app.setup.is_none()
+        && app.contacts_modal.is_none()
+        && app.confirmation.is_none()
+        && app.remove_account_confirmation.is_none()
+        && app.detach_confirmation.is_none()
+        && app.patch_dialog.is_none()
+        && !app.draft_resume_prompt_open()
+        && app.text_mouse_menu_view(frame.area()).is_none();
+    if graphics_visible {
+        app.ensure_reader_image(
+            content_area
+                .width
+                .saturating_sub(u16::try_from(gutter_width).unwrap_or(0)),
+            // Leave the header/divider visible but otherwise let images use the real
+            // reader viewport. The old fixed 12-row cap made banners/photos much
+            // smaller than the same message in a browser.
+            content_area.height.saturating_sub(6).max(1),
+        );
+    }
     let reader_image_size = app.reader_image_protocol().map(|image| image.size());
 
     let reader_cursor = app.reader_navigation.row;
@@ -433,10 +453,12 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             None
         };
     let diff_rows = diff_background_rows(&lines, content_area.width, true);
-    let paragraph = Paragraph::new(Text::from(lines))
-        .style(theme.text())
-        .wrap(Wrap { trim: false });
-    let visual_lines = paragraph.line_count(content_area.width.max(1));
+    // Preserve the exact wrapped row layout for the mouse. A plain short
+    // logical line occupies one row; only long lines require the wrapper.
+    let visual_lines = lines
+        .iter()
+        .map(|line| reader_mouse_line_height(line, content_area.width))
+        .sum::<usize>();
     let viewport_height = usize::from(content_area.height.max(1));
     let max_scroll =
         u16::try_from(visual_lines.saturating_sub(viewport_height)).unwrap_or(u16::MAX);
@@ -447,10 +469,17 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         visual_cursor_row,
     );
     let scroll = app.account().map_or(0, |account| account.preview_scroll);
+    if reader_active {
+        refresh_reader_mouse_links(app, &lines, body_start, content_area, scroll);
+    }
+    let paragraph = Paragraph::new(Text::from(lines))
+        .style(theme.text())
+        .wrap(Wrap { trim: false });
     frame.render_widget(paragraph.scroll((scroll, 0)), content_area);
     paint_diff_background_rows(frame, content_area, usize::from(scroll), &diff_rows);
 
-    if let (Some(protocol), Some(start)) = (app.reader_image_protocol(), image_visual_start)
+    if graphics_visible
+        && let (Some(protocol), Some(start)) = (app.reader_image_protocol(), image_visual_start)
         && start >= usize::from(scroll)
     {
         let size = protocol.size();
@@ -464,11 +493,402 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let y = content_area
             .y
             .saturating_add(u16::try_from(visible_start).unwrap_or(u16::MAX));
-        if y.saturating_add(size.height) <= content_area.bottom() {
+        if size.width.min(available) > 0
+            && size.height > 0
+            && y.saturating_add(size.height) <= content_area.bottom()
+        {
             frame.render_widget(
                 TerminalImage::new(protocol),
                 Rect::new(x, y, size.width.min(available), size.height),
             );
+        }
+    }
+}
+
+fn reader_mouse_line_height(line: &Line<'_>, width: u16) -> usize {
+    if line.width() <= usize::from(width.max(1)) {
+        1
+    } else {
+        Paragraph::new(line.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width.max(1))
+            .max(1)
+    }
+}
+
+fn mouse_link_scheme(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+}
+
+/// Cache only the displayed cell mapping, not the body. The fingerprint
+/// includes span boundaries because wrapping can depend on grapheme layout.
+/// Relative gutter digits have fixed ASCII width and never affect hit positions.
+fn refresh_reader_mouse_links(
+    app: &mut App,
+    lines: &[Line<'_>],
+    body_start: usize,
+    area: Rect,
+    scroll: u16,
+) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Some(account) = app.account() else {
+        return;
+    };
+    let Some(message) = account.selected_message() else {
+        return;
+    };
+    let Some(body) = account.selected_body() else {
+        return;
+    };
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let html = body.has_html_alternative() && account.prefer_html;
+    let mut hash = DefaultHasher::new();
+    body_start.hash(&mut hash);
+    lines.len().hash(&mut hash);
+    for (i, line) in lines.iter().enumerate() {
+        line.spans.len().hash(&mut hash);
+        for (j, span) in line.spans.iter().enumerate() {
+            if i >= body_start && j == 0 {
+                span.content.len().hash(&mut hash);
+            } else {
+                span.content.hash(&mut hash);
+            }
+        }
+    }
+    body.display_text(html).hash(&mut hash);
+    if html && let Some(rich) = &body.html_lines {
+        for line in rich.iter() {
+            line.spans.len().hash(&mut hash);
+            for span in &line.spans {
+                span.text.len().hash(&mut hash);
+                span.style.link.hash(&mut hash);
+            }
+        }
+    }
+    let fingerprint = hash.finish();
+    let context = (app.account_index, message.id.clone(), html, scroll, area);
+    if app.reader_mouse_links.context.as_ref() != Some(&context)
+        || app.reader_mouse_links.layout_fingerprint != fingerprint
+    {
+        app.reader_mouse_links = reader_mouse_links(app, lines, body_start, area, scroll);
+        app.reader_mouse_links.layout_fingerprint = fingerprint;
+    }
+    app.reader_mouse_links.active = true;
+}
+
+fn reader_mouse_links(
+    app: &App,
+    lines: &[Line<'_>],
+    body_start: usize,
+    area: Rect,
+    scroll: u16,
+) -> crate::ui::ReaderMouseLinks {
+    use ratatui::{buffer::Buffer, widgets::Widget};
+    let mut result = crate::ui::ReaderMouseLinks::default();
+    let Some(account) = app.account() else {
+        return result;
+    };
+    let Some(message) = account.selected_message() else {
+        return result;
+    };
+    let Some(body) = account.selected_body() else {
+        return result;
+    };
+    if area.width == 0 || area.height == 0 {
+        return result;
+    }
+    let html = body.has_html_alternative() && account.prefer_html;
+    result.context = Some((app.account_index, message.id.clone(), html, scroll, area));
+    let rich = if html { body.html_lines.as_ref() } else { None };
+    let text = body.display_text(html);
+    let mut source_lines = text.lines();
+    let mut visual_row = 0usize;
+    let scroll = usize::from(scroll);
+    let end = scroll.saturating_add(usize::from(area.height));
+    for (i, line) in lines.iter().enumerate() {
+        if visual_row >= end {
+            break;
+        }
+        let height = reader_mouse_line_height(line, area.width);
+        let next = visual_row.saturating_add(height);
+        let source = if i >= body_start {
+            source_lines.next()
+        } else {
+            None
+        };
+        if i >= body_start && next > scroll {
+            let logical = i - body_start;
+            if let Some(source) = source {
+                reader_text_mouse_hits(
+                    &mut result.text_hits,
+                    line,
+                    source,
+                    logical,
+                    area,
+                    visual_row,
+                    next,
+                    scroll,
+                );
+            }
+            let mut ranges = Vec::<(usize, usize)>::new();
+            if let Some(rich_line) = rich.and_then(|rich| rich.get(logical)) {
+                let mut start = 0;
+                for span in &rich_line.spans {
+                    let end = start + span.text.chars().count();
+                    if end > start && span.style.link.as_deref().is_some_and(mouse_link_scheme) {
+                        ranges.push((start, end));
+                    }
+                    start = end;
+                }
+            }
+            // The existing reader also recognizes literal HTTP(S) URLs.
+            if let Some(source) = source
+                && (source.contains("http://") || source.contains("https://"))
+            {
+                let mut start = 0;
+                for token in source.split_inclusive(char::is_whitespace) {
+                    let len = token.chars().count();
+                    let trimmed = token.trim_end();
+                    let token_end = start + trimmed.chars().count();
+                    if token_end > start
+                        && trimmed.len() <= 8192
+                        && (trimmed.contains("http://") || trimmed.contains("https://"))
+                        && crate::app::url_at_cursor(trimmed, 0).is_some()
+                        && !ranges.iter().any(|&(a, b)| a < token_end && b > start)
+                    {
+                        ranges.push((start, token_end));
+                    }
+                    start += len;
+                }
+            }
+            if !ranges.is_empty() {
+                // Use the exact displayed text (including the number gutter
+                // and padding) with temporary link-ID colors, then let the
+                // same Paragraph wrapper place those IDs on screen. The
+                // scratch buffer is limited to the visible part of one line.
+                ranges.sort_unstable();
+                ranges.truncate(256);
+                let gutter = line
+                    .spans
+                    .first()
+                    .map_or(0, |span| span.content.chars().count());
+                let mut spans = Vec::new();
+                let mut offset = 0usize;
+                let mut range_index = 0usize;
+                for span in &line.spans {
+                    let text = span.content.as_ref();
+                    let count = text.chars().count();
+                    let end = offset + count;
+                    let mut local_chars = 0usize;
+                    let mut local_byte = 0usize;
+                    while local_chars < count {
+                        let global = offset + local_chars;
+                        while range_index < ranges.len() && gutter + ranges[range_index].1 <= global
+                        {
+                            range_index += 1;
+                        }
+                        let (stop, style) = if let Some(&(start, finish)) = ranges.get(range_index)
+                        {
+                            if global < gutter + start {
+                                (end.min(gutter + start), Style::default())
+                            } else {
+                                let id = range_index + 1;
+                                (
+                                    end.min(gutter + finish),
+                                    Style::default().fg(Color::Rgb(
+                                        (id >> 16) as u8,
+                                        (id >> 8) as u8,
+                                        id as u8,
+                                    )),
+                                )
+                            }
+                        } else {
+                            (end, Style::default())
+                        };
+                        let n = stop - global;
+                        let next_byte = text[local_byte..]
+                            .char_indices()
+                            .nth(n)
+                            .map_or(text.len(), |(i, _)| local_byte + i);
+                        spans.push(Span::styled(&text[local_byte..next_byte], style));
+                        local_chars += n;
+                        local_byte = next_byte;
+                    }
+                    offset = end;
+                }
+                let top = visual_row.max(scroll);
+                let bottom = next.min(end);
+                let scratch = Rect::new(0, 0, area.width, (bottom - top) as u16);
+                let mut buffer = Buffer::empty(scratch);
+                let tagged = Line::from(spans);
+                Paragraph::new(tagged)
+                    .wrap(Wrap { trim: false })
+                    .scroll(((top - visual_row).min(usize::from(u16::MAX)) as u16, 0))
+                    .render(scratch, &mut buffer);
+                for y in 0..scratch.height {
+                    let mut x = 0;
+                    while x < scratch.width {
+                        let cell = &buffer[(x, y)];
+                        let width = UnicodeWidthStr::width(cell.symbol())
+                            .max(1)
+                            .min(usize::from(scratch.width - x))
+                            as u16;
+                        if let Color::Rgb(r, g, b) = cell.fg {
+                            let id =
+                                (usize::from(r) << 16) | (usize::from(g) << 8) | usize::from(b);
+                            if let Some(&(column, _)) =
+                                id.checked_sub(1).and_then(|id| ranges.get(id))
+                            {
+                                let rect = Rect::new(
+                                    area.x + x,
+                                    area.y + (top - scroll) as u16 + y,
+                                    width,
+                                    1,
+                                );
+                                if let Some((previous, previous_row, previous_column)) =
+                                    result.hits.last_mut()
+                                    && *previous_row == logical
+                                    && *previous_column == column
+                                    && previous.y == rect.y
+                                    && previous.right() == rect.x
+                                {
+                                    previous.width += width;
+                                } else {
+                                    result.hits.push((rect, logical, column));
+                                }
+                            }
+                        }
+                        x += width;
+                    }
+                }
+            }
+        }
+        visual_row = next;
+    }
+    result
+}
+
+/// Map visible terminal cells to logical body character offsets. Use the same
+/// Paragraph wrapper for long lines; short lines require no scratch buffer.
+#[allow(clippy::too_many_arguments)]
+fn reader_text_mouse_hits(
+    hits: &mut Vec<(Rect, crate::app::ReaderPosition)>,
+    line: &Line<'_>,
+    source: &str,
+    logical: usize,
+    area: Rect,
+    visual_row: usize,
+    next: usize,
+    scroll: usize,
+) {
+    use crate::app::ReaderPosition;
+    use ratatui::{buffer::Buffer, widgets::Widget};
+    let last = source.chars().count().saturating_sub(1);
+    let gutter = line.spans.first().map_or(0, Span::width);
+    let position = |column| ReaderPosition {
+        line: logical,
+        column,
+    };
+    let top = visual_row.max(scroll);
+    let bottom = next.min(scroll.saturating_add(usize::from(area.height)));
+    if top >= bottom {
+        return;
+    }
+    // Common case: a logical row fits without wrapping. Map wide glyphs to
+    // their first character and trailing cells to the end of the text.
+    if next == visual_row + 1 {
+        let y = area.y + (top - scroll) as u16;
+        let mut x = gutter.min(usize::from(area.width));
+        let mut column = 0;
+        for glyph in source.graphemes(true) {
+            let width =
+                UnicodeWidthStr::width(glyph).min(usize::from(area.width).saturating_sub(x));
+            if width > 0 {
+                hits.push((
+                    Rect::new(area.x + x as u16, y, width as u16, 1),
+                    position(column),
+                ));
+                x += width;
+            }
+            column += glyph.chars().count();
+            if x >= usize::from(area.width) {
+                break;
+            }
+        }
+        if x < usize::from(area.width) {
+            hits.push((
+                Rect::new(area.x + x as u16, y, area.width - x as u16, 1),
+                position(last),
+            ));
+        }
+        return;
+    }
+    // A pathological unbroken MIME line should not allocate one Span per
+    // byte on every frame. The existing keyboard reader remains available.
+    if source.len() > 64 * 1024 {
+        return;
+    }
+    // Tag the actual rendered spans (including cursor/visual boundaries) with
+    // character offsets, letting Ratatui do exactly the same word wrapping.
+    let gutter_chars = line
+        .spans
+        .first()
+        .map_or(0, |span| span.content.chars().count());
+    let mut offset = 0usize;
+    let mut spans = Vec::new();
+    for span in &line.spans {
+        for glyph in span.content.graphemes(true) {
+            let style = if offset < gutter_chars {
+                Style::default()
+            } else {
+                let id = (offset - gutter_chars).min(last) + 1;
+                Style::default().fg(Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8))
+            };
+            spans.push(Span::styled(glyph, style));
+            offset += glyph.chars().count();
+        }
+    }
+    let scratch = Rect::new(0, 0, area.width, (bottom - top) as u16);
+    let mut buffer = Buffer::empty(scratch);
+    Paragraph::new(Line::from(spans))
+        .wrap(Wrap { trim: false })
+        .scroll(((top - visual_row).min(usize::from(u16::MAX)) as u16, 0))
+        .render(scratch, &mut buffer);
+    for y in 0..scratch.height {
+        let mut x = 0;
+        let mut end = None;
+        while x < scratch.width {
+            let cell = &buffer[(x, y)];
+            let width = UnicodeWidthStr::width(cell.symbol())
+                .max(1)
+                .min(usize::from(scratch.width - x)) as u16;
+            if let Color::Rgb(r, g, b) = cell.fg {
+                let id = (usize::from(r) << 16) | (usize::from(g) << 8) | usize::from(b);
+                if id > 0 {
+                    let column = id - 1;
+                    hits.push((
+                        Rect::new(area.x + x, area.y + (top - scroll) as u16 + y, width, 1),
+                        position(column),
+                    ));
+                    end = Some((x + width, column));
+                }
+            }
+            x += width;
+        }
+        if let Some((x, column)) = end
+            && x < scratch.width
+        {
+            hits.push((
+                Rect::new(
+                    area.x + x,
+                    area.y + (top - scroll) as u16 + y,
+                    scratch.width - x,
+                    1,
+                ),
+                position(column),
+            ));
         }
     }
 }

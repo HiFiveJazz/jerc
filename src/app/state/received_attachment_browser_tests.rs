@@ -227,3 +227,176 @@ fn revisiting_attachment_promotes_decoded_preview_without_redecoding() {
     assert_eq!(app.attachment_preview_cache.len(), 8);
     assert!(app.attachment_preview_decoded());
 }
+
+#[test]
+fn received_save_remembers_directory_when_reopening_attachment_browser() {
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    let mut app = App::new(&config, vec![]);
+    let root = tempfile::tempdir().unwrap();
+    let saved = root.path().join("saved");
+    let other = root.path().join("other");
+    std::fs::create_dir(&saved).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    app.attachment_files = Arc::new(vec![attachment("one.txt", b"one")]);
+    app.save_selected_attachments_to(saved.clone());
+    assert_eq!(app.attachment_save_directory.as_ref(), Some(&saved));
+    app.dismiss_attachment_picker();
+    app.attachment_files = Arc::new(vec![attachment("two.txt", b"two")]);
+    app.prompt_attachment_save();
+    assert_eq!(
+        app.attachment_destination_picker
+            .as_ref()
+            .unwrap()
+            .directory,
+        saved
+    );
+    app.attachment_destination_picker =
+        Some(ComposeFilePicker::open_directory_only(other).unwrap());
+    // Browsing somewhere else, then cancelling, must not change the default.
+    app.dismiss_attachment_picker();
+    app.attachment_files = Arc::new(vec![attachment("three.txt", b"three")]);
+    app.prompt_attachment_save();
+    assert_eq!(
+        app.attachment_destination_picker
+            .as_ref()
+            .unwrap()
+            .directory,
+        saved
+    );
+}
+
+#[test]
+fn received_save_directory_persists_in_active_config_across_launches() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("custom.toml");
+    let saved = root.path().join("saved files");
+    let other = root.path().join("other");
+    std::fs::create_dir(&saved).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(&path, "# keep this comment\n[ui]\ntheme = \"default\"\n").unwrap();
+    let config = crate::config::Config::load_or_empty(Some(&path)).unwrap();
+    assert!(config.ui.attachment_save_directory.is_none());
+    let mut app = App::new(&config, vec![]);
+    app.attachment_files = Arc::new(vec![attachment("one.txt", b"one")]);
+    app.save_selected_attachments_to(saved.clone());
+    assert_eq!(std::fs::read(saved.join("one.txt")).unwrap(), b"one");
+    let contents = std::fs::read_to_string(&path).unwrap();
+    assert!(contents.contains("# keep this comment"));
+    assert!(contents.contains("theme = \"default\""));
+    drop(app);
+
+    let config = crate::config::Config::load_or_empty(Some(&path)).unwrap();
+    assert_eq!(config.ui.attachment_save_directory.as_ref(), Some(&saved));
+    let mut app = App::new(&config, vec![]);
+    app.attachment_files = Arc::new(vec![attachment("two.txt", b"two")]);
+    app.prompt_attachment_save();
+    assert_eq!(
+        app.attachment_destination_picker
+            .as_ref()
+            .unwrap()
+            .directory,
+        saved
+    );
+    app.attachment_destination_picker =
+        Some(ComposeFilePicker::open_directory_only(other.clone()).unwrap());
+    app.dismiss_attachment_picker();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+
+    app.attachment_files = Arc::new(vec![attachment("two.txt", b"two")]);
+    app.save_selected_attachments_to(root.path().join("missing"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    app.save_selected_attachments_to(other.clone());
+    let config = crate::config::Config::load_or_empty(Some(&path)).unwrap();
+    assert_eq!(config.ui.attachment_save_directory.as_ref(), Some(&other));
+    assert_eq!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .matches("attachment_save_directory =")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn remote_save_persists_directory_even_after_attachment_view_closes() {
+    use crate::worker::{RemoteAttachmentResult, WorkerEvent, WorkerEventKind, WorkerHandle};
+    use std::sync::mpsc::sync_channel;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let saved = root.path().join("saved");
+    let other = root.path().join("other");
+    std::fs::create_dir(&saved).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(&path, "[ui]\n").unwrap();
+    let mut config = crate::config::Config::single_maildir("Local".into(), root.path().into());
+    config.config_path = Some(path.clone());
+    let (tx, _rx) = sync_channel(8);
+    let worker = WorkerHandle::spawn(
+        0,
+        Box::new(crate::backend::MaildirBackend::new(root.path().into())),
+        None,
+        None,
+        tx,
+    );
+    let mut app = App::new(&config, vec![worker]);
+    assert!(!app.attachment_picker_visible);
+    let completion = |count, directory, error| WorkerEvent {
+        account: 0,
+        request_id: 42,
+        kind: WorkerEventKind::RemoteAttachmentCompleted(Ok(RemoteAttachmentResult::Saved {
+            count,
+            directory,
+            error,
+        })),
+    };
+    app.handle_worker_event(completion(1, saved.clone(), None));
+    app.handle_worker_event(completion(0, other, Some("failed".into())));
+    let config = crate::config::Config::load_or_empty(Some(&path)).unwrap();
+    assert_eq!(config.ui.attachment_save_directory.as_ref(), Some(&saved));
+    assert_eq!(app.attachment_save_directory.as_ref(), Some(&saved));
+}
+
+#[test]
+fn missing_saved_attachment_directory_falls_back_without_overwriting_config() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let missing = root.path().join("missing");
+    std::fs::write(&path, "[ui]\n").unwrap();
+    crate::config::save_ui_attachment_directory(&path, &missing).unwrap();
+    let contents = std::fs::read_to_string(&path).unwrap();
+    let config = crate::config::Config::load_or_empty(Some(&path)).unwrap();
+    let mut app = App::new(&config, vec![]);
+    app.attachment_files = Arc::new(vec![attachment("one.txt", b"one")]);
+    app.prompt_attachment_save();
+    let directory = &app
+        .attachment_destination_picker
+        .as_ref()
+        .unwrap()
+        .directory;
+    assert!(directory.is_dir());
+    assert_ne!(directory, &missing);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+}
+
+#[test]
+fn covered_or_intermediate_attachment_does_not_encode_graphics() {
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    let mut app = App::new(&config, vec![]);
+    app.attachment_picker_visible = true;
+    app.image_picker = Some(ratatui_image::picker::Picker::halfblocks());
+    app.attachment_preview_cache
+        .push_back((0, Ok(image::DynamicImage::new_rgba8(16, 16))));
+    app.attachment_smooth_target = Some(2);
+    app.ensure_attachment_preview(40, 20);
+    assert!(app.attachment_preview_identity.is_none());
+    assert!(app.attachment_preview().is_none());
+    app.attachment_smooth_target = None;
+    app.help_visible = true;
+    app.ensure_attachment_preview(40, 20);
+    assert!(app.attachment_preview_identity.is_none());
+    app.help_visible = false;
+    app.ensure_attachment_preview(40, 20);
+    assert_eq!(app.attachment_preview_identity, Some((0, 40, 20)));
+    assert!(app.attachment_preview().is_some());
+}

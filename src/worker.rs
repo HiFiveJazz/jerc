@@ -76,12 +76,13 @@ pub enum ActionKind {
     FetchBody {
         mailbox: String,
         id: MessageId,
+        size_hint: Option<u64>,
         html_width: Option<usize>,
     },
     /// Read-only, opportunistic preview fetches on the background session.
     PrefetchBodies {
         mailbox: String,
-        ids: Vec<MessageId>,
+        ids: Vec<(MessageId, u64)>,
         /// Warm only the first fetched body, not every speculative neighbor.
         html_width: Option<usize>,
     },
@@ -124,6 +125,10 @@ pub enum ActionKind {
         mailbox: String,
         id: MessageId,
         path: PathBuf,
+        cache: Option<(PathBuf, CacheIdentity)>,
+        cache_only: bool,
+        /// Retain a private patch export directory until the worker is finished.
+        keepalive: Option<Arc<tempfile::TempDir>>,
     },
     SetSeen {
         mailbox: String,
@@ -157,6 +162,9 @@ pub enum ActionKind {
         source: String,
         destination: String,
         ids: Vec<MessageId>,
+    },
+    UndoMove {
+        receipt: crate::backend::MoveUndo,
     },
     Send {
         message: OutgoingMessage,
@@ -357,6 +365,9 @@ pub enum WorkerEventKind {
         seen: bool,
     },
     MutationComplete,
+    MutationMoved {
+        receipt: Option<crate::backend::MoveUndo>,
+    },
     DraftSaved {
         mailbox: String,
     },
@@ -559,6 +570,7 @@ fn is_foreground_write(kind: &ActionKind) -> bool {
             | ActionKind::MoveMany { .. }
             | ActionKind::ArchiveMany { .. }
             | ActionKind::UnarchiveMany { .. }
+            | ActionKind::UndoMove { .. }
             | ActionKind::Send { .. }
             | ActionKind::SaveDraft { .. }
             | ActionKind::ExportRaw { .. }

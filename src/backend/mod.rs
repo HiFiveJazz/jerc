@@ -23,6 +23,75 @@ pub use jmap::{JmapBackend, JmapSource};
 pub use maildir::MaildirBackend;
 pub use pop3::{Pop3Backend, Pop3Source};
 
+/// Server-confirmed identities needed to reverse a move. No body copies or
+/// Message-ID/header matching: duplicate Message-IDs are legal.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum MoveUndo {
+    Imap {
+        source: String,
+        destination: String,
+        source_validity: u32,
+        destination_ids: Vec<MessageId>,
+    },
+    GmailArchive {
+        source: String,
+        destination: String,
+        source_validity: u32,
+        global_ids: Vec<u64>,
+        #[serde(default)]
+        undone: bool,
+    },
+    /// Gmail special-folder moves need global message IDs plus the actual
+    /// labels before and after the server operation.
+    GmailSpecial {
+        source: String,
+        destination: String,
+        source_validity: u32,
+        destination_validity: u32,
+        before: Vec<(u64, Vec<String>)>,
+        after: Vec<(u64, Vec<String>)>,
+        undone: bool,
+    },
+    Jmap {
+        account_id: String,
+        source: String,
+        destination: String,
+        source_id: String,
+        destination_id: String,
+        // True if destination membership existed before the move.
+        messages: Vec<(MessageId, bool)>,
+        #[serde(default)]
+        undone: bool,
+    },
+}
+
+impl MoveUndo {
+    pub fn folders(&self) -> (&str, &str) {
+        match self {
+            Self::Imap {
+                source,
+                destination,
+                ..
+            }
+            | Self::GmailArchive {
+                source,
+                destination,
+                ..
+            }
+            | Self::GmailSpecial {
+                source,
+                destination,
+                ..
+            }
+            | Self::Jmap {
+                source,
+                destination,
+                ..
+            } => (source, destination),
+        }
+    }
+}
+
 /// One scheme classifier for factories, cache policy and worker selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -217,6 +286,7 @@ pub struct RemoteAttachment {
     pub blob_id: String,
     pub filename: String,
     pub content_type: String,
+    /// Decoded size when known; IMAP may report a transfer-encoded upper bound.
     pub size: usize,
 }
 
@@ -326,6 +396,15 @@ pub trait MailBackend: Send {
         self.open_mailbox(name, offset, limit)
     }
     fn fetch_body(&mut self, mailbox: &str, id: &MessageId) -> Result<MessageBody>;
+    /// The size is a hint from a UIDVALIDITY-scoped summary, not a memory limit.
+    fn fetch_body_sized(
+        &mut self,
+        mailbox: &str,
+        id: &MessageId,
+        _size: Option<u64>,
+    ) -> Result<MessageBody> {
+        self.fetch_body(mailbox, id)
+    }
     fn fetch_raw(&mut self, mailbox: &str, id: &MessageId) -> Result<Vec<u8>>;
     /// Stream a raw .eml export directly into a private temporary file, rather
     /// than retaining an arbitrarily large message in the process heap.
@@ -351,6 +430,17 @@ pub trait MailBackend: Send {
         self.append_message(mailbox, raw, true)
     }
     fn set_seen(&mut self, mailbox: &str, id: &MessageId, seen: bool) -> Result<()>;
+    /// Optional native batch. None means the caller must keep single writes.
+    /// A successful reply contains one confirmation flag per requested ID.
+    /// On error no individual success is assumed; Seen is idempotent.
+    fn set_seen_batch(
+        &mut self,
+        _mailbox: &str,
+        _ids: &[MessageId],
+        _seen: bool,
+    ) -> Option<Result<Vec<bool>>> {
+        None
+    }
     fn delete(&mut self, mailbox: &str, id: &MessageId) -> Result<()>;
     fn delete_many(&mut self, mailbox: &str, ids: &[MessageId]) -> Result<()> {
         for id in ids {
@@ -363,6 +453,28 @@ pub trait MailBackend: Send {
     }
     fn unarchive_many(&mut self, source: &str, destination: &str, ids: &[MessageId]) -> Result<()> {
         self.move_many(source, destination, ids)
+    }
+    /// A backend may complete a move without being able to prove a safe inverse.
+    fn move_many_with_undo(
+        &mut self,
+        source: &str,
+        destination: &str,
+        ids: &[MessageId],
+    ) -> Result<Option<MoveUndo>> {
+        self.move_many(source, destination, ids)?;
+        Ok(None)
+    }
+    fn archive_many_with_undo(
+        &mut self,
+        source: &str,
+        destination: &str,
+        ids: &[MessageId],
+    ) -> Result<Option<MoveUndo>> {
+        self.archive_many(source, destination, ids)?;
+        Ok(None)
+    }
+    fn undo_move(&mut self, _receipt: &MoveUndo) -> Result<Option<MoveUndo>> {
+        Err(anyhow!("this backend cannot safely undo a completed move"))
     }
     fn move_to(&mut self, source: &str, destination: &str, id: &MessageId) -> Result<()>;
     fn move_many(&mut self, source: &str, destination: &str, ids: &[MessageId]) -> Result<()> {

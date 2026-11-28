@@ -49,6 +49,7 @@ pub(super) fn run_status_worker(
             ActionKind::FetchBody {
                 mailbox,
                 id,
+                size_hint,
                 html_width,
             } => {
                 // This connection can read a selected message while the
@@ -58,7 +59,7 @@ pub(super) fn run_status_worker(
                         backend.connect()?;
                         connected = true;
                     }
-                    backend.fetch_body(&mailbox, &id)
+                    backend.fetch_body_sized(&mailbox, &id, size_hint)
                 })();
                 if result.is_err() {
                     connected = false;
@@ -376,7 +377,7 @@ pub(super) fn run_status_worker(
                     connected = true;
                 }
                 let mut remaining = ids.into_iter();
-                while let Some(id) = remaining.next() {
+                while let Some((id, size)) = remaining.next() {
                     let key = (mailbox.clone(), id.clone());
                     if recent
                         .get(&key)
@@ -386,7 +387,8 @@ pub(super) fn run_status_worker(
                     }
                     // An IMAP body fetch uses PEEK and must not mark mail seen.
                     let fetched_at = Instant::now();
-                    let result = backend.fetch_body(&mailbox, &id);
+                    let result =
+                        backend.fetch_body_sized(&mailbox, &id, (size > 0).then_some(size));
                     bodies_since_status = bodies_since_status.saturating_add(1);
                     crate::perf::record(
                         "prefetch_body",

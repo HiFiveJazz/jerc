@@ -386,3 +386,16 @@ fn io_imap_connection_error_is_distinguished_from_uid_validity_change() {
         "mailbox UIDVALIDITY changed"
     );
 }
+
+#[test]
+fn status_counts_require_both_fields_and_allow_real_zero() {
+    use super::validate_status_counts;
+    assert_eq!(validate_status_counts(Some(0), Some(0)).unwrap(), (0, 0));
+    assert_eq!(
+        validate_status_counts(Some(5000), Some(350)).unwrap(),
+        (5000, 350)
+    );
+    assert!(validate_status_counts(Some(5000), None).is_err());
+    assert!(validate_status_counts(None, Some(0)).is_err());
+    assert!(validate_status_counts(Some(2), Some(3)).is_err());
+}

@@ -28,23 +28,107 @@ enum EventGroup {
 }
 
 impl App {
-    pub fn handle_foreground_worker_event(&mut self, generation: u64, event: WorkerEvent) {
+    pub fn handle_foreground_worker_event(&mut self, generation: u64, event: WorkerEvent) -> bool {
         if self
             .accounts
             .get(event.account)
             .is_none_or(|account| account.foreground_generation != generation)
         {
-            return;
+            return false;
         }
         if let Some(account) = self.accounts.get(event.account) {
             account
                 .worker
                 .acknowledge_foreground_event(event.request_id);
         }
-        self.handle_worker_event(event);
+        self.handle_worker_event_redraw(event)
+    }
+
+    /// Apply every event, even those that only populate caches. Only omit a
+    /// frame for narrowly identified background work: never infer that an
+    /// arbitrary worker completion is invisible from its account alone.
+    pub(crate) fn handle_worker_event_redraw(&mut self, event: WorkerEvent) -> bool {
+        let Some(account) = self.accounts.get(event.account) else {
+            self.handle_worker_event(event);
+            return true;
+        };
+        // A completion can unblock an original MIME fetch or update a notice.
+        // Keep these paths conservative, as well as all mutation/error events.
+        if self.pending_compose.is_some()
+            || self.show_startup_warnings
+            || self.manual_review_visible
+            || !account.deferred_mutations.is_empty()
+            || !account.outbox.is_empty()
+        {
+            self.handle_worker_event(event);
+            return true;
+        }
+        match &event.kind {
+            WorkerEventKind::MailboxStatus { name, .. } => {
+                // STATUS may start LIST/SELECT, change the sidebar or announce
+                // mail. Capture just the affected count and visible indicators.
+                let name = name.clone();
+                let owner = event.account;
+                let counts = |app: &App| {
+                    app.accounts[owner]
+                        .mailboxes
+                        .iter()
+                        .find(|m| m.name == name)
+                        .map(|m| (m.total, m.unread, m.counts_known))
+                };
+                let indicators = |app: &App| {
+                    let active = app.account().map(|account| {
+                        (
+                            account.connecting,
+                            account.mailboxes_loading,
+                            account.messages_loading,
+                            account.page_inflight.is_some(),
+                            account.is_loading_body(),
+                        )
+                    });
+                    (active, app.new_mail_count(), app.new_mail_bell_pending)
+                };
+                let before = counts(self);
+                let before_indicators = indicators(self);
+                let status = (self.status.text.clone(), self.status.is_error);
+                self.handle_worker_event(event);
+                before != counts(self)
+                    || before_indicators != indicators(self)
+                    || status.0 != self.status.text
+                    || status.1 != self.status.is_error
+            }
+            WorkerEventKind::MailboxWarmed { .. }
+            | WorkerEventKind::MailboxWarmFailed { .. }
+            | WorkerEventKind::NewMailPreview { .. } => {
+                self.handle_worker_event(event);
+                false
+            }
+            WorkerEventKind::BodyPrefetched { mailbox, body } => {
+                // The list may show attachment subtitles from *any* cached
+                // body. A newly inserted/evicted body can change row heights,
+                // not just the selected preview. Keep that path conservative.
+                let duplicate_or_stale = account.current_mailbox.as_deref()
+                    != Some(mailbox.as_str())
+                    || account.unverified_mailboxes.contains(mailbox)
+                    || !account.messages.iter().any(|m| m.id == body.id)
+                    || account.bodies.contains_key(&body.id);
+                let active = event.account == self.account_index;
+                let before_loading = self.account().is_some_and(AccountState::is_loading_body);
+                self.handle_worker_event(event);
+                (active && !duplicate_or_stale)
+                    || before_loading != self.account().is_some_and(AccountState::is_loading_body)
+            }
+            _ => {
+                self.handle_worker_event(event);
+                true
+            }
+        }
     }
 
     pub fn handle_worker_event(&mut self, event: WorkerEvent) {
+        if self.handle_patch_export_event(&event) {
+            return;
+        }
         let group = match &event.kind {
             WorkerEventKind::Connected { .. }
             | WorkerEventKind::Mailboxes(..)
@@ -70,6 +154,7 @@ impl App {
             | WorkerEventKind::MessageExported { .. } => EventGroup::Content,
             WorkerEventKind::SeenChanged { .. }
             | WorkerEventKind::MutationComplete
+            | WorkerEventKind::MutationMoved { .. }
             | WorkerEventKind::DraftSaveFailed { .. }
             | WorkerEventKind::DraftSaved { .. }
             | WorkerEventKind::MessageSent { .. } => EventGroup::Outgoing,

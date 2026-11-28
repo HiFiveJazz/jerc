@@ -318,6 +318,7 @@ impl App {
                 unread,
                 inbox,
             } => {
+                let invalidated = account.status_requests.invalidated(event.request_id);
                 let Some(request) = account.status_requests.finish(event.request_id) else {
                     // Never apply an old/out-of-order count result to the UI.
                     return;
@@ -326,6 +327,19 @@ impl App {
                     Self::pump_mailbox_status(account);
                     return;
                 }
+                if invalidated || account.has_inflight_count_writes() {
+                    account.queue_count_reconciliation(&name);
+                    Self::pump_mailbox_status(account);
+                    return;
+                }
+                // A never-submitted local change cannot be reflected in a live
+                // server count. Keep the optimistic display until its ACK or
+                // cancellation schedules another STATUS; don't spin on it.
+                if account.has_queued_count_changes(&name) {
+                    Self::pump_mailbox_status(account);
+                    return;
+                }
+                account.count_baselines.remove(&name);
                 let from_poll = request.reason == StatusReason::Refresh;
                 let mut arrival = None;
                 let mut changed = false;
@@ -635,6 +649,7 @@ impl App {
                                 == identity.as_ref().and_then(CacheIdentity::uid_validity)
                     });
                     if account.deferred_seen.len() != before {
+                        account.queue_count_reconciliation(&name);
                         account.persist_deferred_seen();
                     }
                 }

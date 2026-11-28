@@ -64,6 +64,10 @@ impl App {
                 self.toggle_header_details();
                 true
             }
+            KeyCode::Char('P') => {
+                self.open_patch_dialog();
+                true
+            }
             KeyCode::Char('e') => {
                 self.count_prefix = None;
                 self.export_selected_raw();

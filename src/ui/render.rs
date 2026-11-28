@@ -46,6 +46,8 @@ mod dialogs;
 mod help;
 mod mail_list;
 mod notices;
+mod patches;
+use self::patches::draw_patch_dialog;
 mod quote;
 mod reader;
 mod send_review;
@@ -54,19 +56,26 @@ mod status;
 
 use self::attachments::*;
 use self::common::*;
+pub(crate) use self::compose::compose_mouse_field;
 use self::compose::*;
+pub(crate) use self::contacts::contact_suggestion_mouse;
 use self::contacts::*;
+pub(crate) use self::dialogs::confirmation_mouse_key;
 use self::dialogs::*;
+pub(crate) use self::help::help_mouse_entry;
 use self::help::*;
 use self::mail_list::*;
+pub(crate) use self::mail_list::{message_mouse_delta, thread_arrow_at};
 use self::notices::*;
 use self::quote::*;
 use self::reader::*;
+pub(crate) use self::send_review::send_review_mouse_position;
 use self::send_review::*;
 use self::setup::*;
 use self::status::*;
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
+    app.reader_mouse_links.active = false;
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -163,8 +172,39 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     if app.detach_confirmation.is_some() {
         draw_detach_confirmation(frame, app);
     }
+    if app.patch_dialog.is_some() {
+        if app.attachment_destination_picker.is_some() {
+            draw_attachment_destination_picker(frame, app);
+        } else {
+            draw_patch_dialog(frame, app);
+        }
+    }
     if app.draft_resume_prompt_open() {
         draw_draft_resume_confirmation(frame, app.theme());
+    }
+    if let Some((area, can_copy)) = app.text_mouse_menu_view(frame.area()) {
+        let theme = app.theme();
+        let inner = popup_inner(frame, theme, area, "", theme.border());
+        let hovered = app.text_mouse_menu_hover(frame.area());
+        for (row, (label, enabled)) in [(" Copy", can_copy), (" Select All", true)]
+            .into_iter()
+            .enumerate()
+        {
+            let row = row as u16;
+            let mut style = theme.popup();
+            if !enabled {
+                // Muted, but without DIM (some terminals darken it twice).
+                style = style.fg(theme.muted);
+            } else if hovered == Some(row) {
+                // Only the background changes: keep the normal text color.
+                style = theme.visual_selection(style);
+            }
+            let area = Rect::new(inner.x, inner.y + row, inner.width, 1);
+            frame.render_widget(Paragraph::new(label).style(style), area);
+        }
+    }
+    if !app.reader_mouse_links.active {
+        app.reader_mouse_links = crate::ui::ReaderMouseLinks::default();
     }
 }
 

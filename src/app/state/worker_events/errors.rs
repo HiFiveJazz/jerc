@@ -75,6 +75,7 @@ impl App {
                 }
                 // Correlate errors by request ID: a failed background action
                 // must not silently unlock every other pending mail mutation.
+                account.finish_mail_undo(event.request_id, None);
                 let mutation_failed = account
                     .pending_mutation_labels
                     .remove(&event.request_id)
@@ -109,11 +110,15 @@ impl App {
                 if let Some(id) = &failed_seen {
                     account.pending_seen.remove(id);
                 }
-                if account
-                    .inflight_deferred_seen
-                    .remove(&event.request_id)
-                    .is_some()
+                if let Some((mailbox, _, _)) = account.pending_seen_counts.remove(&event.request_id)
                 {
+                    account.queue_count_reconciliation(&mailbox);
+                    if account.current_mailbox.as_deref() == Some(mailbox.as_str()) {
+                        let _ = account.request_mailbox_page(mailbox, 0);
+                    }
+                }
+                if let Some(entry) = account.inflight_deferred_seen.remove(&event.request_id) {
+                    account.queue_count_reconciliation(&entry.mailbox);
                     // SetSeen is idempotent; keep the desired value in the
                     // durable journal for a later verified connection.
                     account.persist_deferred_seen();

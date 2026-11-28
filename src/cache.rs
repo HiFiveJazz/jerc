@@ -332,9 +332,22 @@ fn eligible_body_ids_near(
 ) -> Vec<MessageId> {
     let mut selected = Vec::with_capacity(MAX_BODIES_PER_FOLDER.min(bodies.len()));
     let limit = messages.len().min(MAX_MESSAGES_PER_FOLDER);
-    let mut positions = (0..limit).collect::<Vec<_>>();
-    positions.sort_by_key(|index| index.abs_diff(selected_index));
-    for index in positions {
+    // The old stable sort broke ties in favor of the lower index.
+    // Merge the two already-ordered ranges instead, without allocating.
+    let pivot = selected_index.min(limit);
+    let mut left = pivot.checked_sub(1);
+    let mut right = pivot;
+    while left.is_some() || right < limit {
+        let index = if let Some(lo) = left
+            && (right >= limit || lo.abs_diff(selected_index) <= right.abs_diff(selected_index))
+        {
+            left = lo.checked_sub(1);
+            lo
+        } else {
+            let index = right;
+            right += 1;
+            index
+        };
         if selected.len() >= MAX_BODIES_PER_FOLDER {
             break;
         }

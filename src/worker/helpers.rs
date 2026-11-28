@@ -130,8 +130,11 @@ pub(super) fn download_attachment_job(
                 .prefix("jerc-attachment-")
                 .suffix(&format!(".{suffix}"))
                 .tempfile()?;
-            backend.download_native_attachment_into(mailbox, &file, &mut temp)?;
-            temp.flush()?;
+            {
+                let mut output = std::io::BufWriter::with_capacity(64 * 1024, &mut temp);
+                backend.download_native_attachment_into(mailbox, &file, &mut output)?;
+                output.flush()?;
+            }
             Ok(RemoteAttachmentResult::Open(Arc::new(
                 temp.into_temp_path(),
             )))
@@ -142,8 +145,11 @@ pub(super) fn download_attachment_job(
             for (index, file) in files {
                 let result = (|| -> anyhow::Result<()> {
                     let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
-                    backend.download_native_attachment_into(mailbox, &file, &mut temp)?;
-                    temp.flush()?;
+                    {
+                        let mut output = std::io::BufWriter::with_capacity(64 * 1024, &mut temp);
+                        backend.download_native_attachment_into(mailbox, &file, &mut output)?;
+                        output.flush()?;
+                    }
                     // Download into a private file and publish only complete bytes.
                     // persist_noclobber never replaces an existing file/symlink.
                     let name = crate::app::attachment_safe_name(&file.filename, index);

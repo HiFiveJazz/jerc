@@ -47,24 +47,7 @@ pub(crate) fn record(stage: &'static str, queued: Option<Duration>, elapsed: Dur
     let Some(output) = output() else {
         return;
     };
-    let Ok(mut file) = output.lock() else {
-        return;
-    };
-    let epoch_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let queue_ms = queued
-        .map(|duration| format!("{:.3}", duration.as_secs_f64() * 1000.0))
-        .unwrap_or_else(|| "-".to_owned());
-    let thread = std::thread::current();
-    let thread_name = thread.name().unwrap_or("main");
-    let _ = writeln!(
-        file,
-        "ts_ms={epoch_ms} run_id={} worker={thread_name} stage={stage} queue_ms={queue_ms} duration_ms={:.3} ok={ok}",
-        run_id(),
-        elapsed.as_secs_f64() * 1000.0,
-    );
+    write_record(output, stage, None, queued, elapsed, ok);
 }
 
 /// Correlate UI enqueue/commit and worker execution without logging mailbox
@@ -79,22 +62,46 @@ pub(crate) fn record_request(
     let Some(output) = output() else {
         return;
     };
-    let Ok(mut file) = output.lock() else {
-        return;
-    };
+    write_record(output, stage, Some(request_id), queued, elapsed, ok);
+}
+
+// Format outside the mutex and issue one write for the complete line. A
+// per-call buffer avoids retaining a logging allocation on every worker.
+fn write_record(
+    output: &Mutex<File>,
+    stage: &'static str,
+    request_id: Option<u64>,
+    queued: Option<Duration>,
+    elapsed: Duration,
+    ok: bool,
+) {
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let queue_ms = queued
-        .map(|d| format!("{:.3}", d.as_secs_f64() * 1000.0))
-        .unwrap_or_else(|| "-".to_owned());
     let current = std::thread::current();
     let worker = current.name().unwrap_or("main");
-    let _ = writeln!(
-        file,
-        "ts_ms={ts_ms} run_id={} worker={worker} stage={stage} request_id={request_id} queue_ms={queue_ms} duration_ms={:.3} ok={ok}",
-        run_id(),
-        elapsed.as_secs_f64() * 1000.0,
+    let mut line = Vec::with_capacity(256);
+    let _ = write!(
+        line,
+        "ts_ms={ts_ms} run_id={} worker={worker} stage={stage}",
+        run_id()
     );
+    if let Some(id) = request_id {
+        let _ = write!(line, " request_id={id}");
+    }
+    line.extend_from_slice(b" queue_ms=");
+    if let Some(duration) = queued {
+        let _ = write!(line, "{:.3}", duration.as_secs_f64() * 1000.0);
+    } else {
+        line.push(b'-');
+    }
+    let _ = writeln!(
+        line,
+        " duration_ms={:.3} ok={ok}",
+        elapsed.as_secs_f64() * 1000.0
+    );
+    if let Ok(mut file) = output.lock() {
+        let _ = file.write_all(&line);
+    }
 }

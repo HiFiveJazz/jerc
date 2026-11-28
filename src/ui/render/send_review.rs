@@ -196,6 +196,67 @@ fn build_send_review_rows(
 }
 
 // Headers stay pinned; only the body participates in reader navigation.
+pub(super) fn send_review_area(viewport: Rect, header_count: usize) -> Rect {
+    let mut area = centered_rect(viewport, viewport.width.saturating_sub(4).min(100), 88);
+    let minimum_height = header_count.saturating_add(6);
+    if area.height >= 5 && area.width >= 8 && usize::from(area.height) < minimum_height {
+        let height = u16::try_from(minimum_height)
+            .unwrap_or(u16::MAX)
+            .min(viewport.height);
+        area.y = viewport.y + viewport.height.saturating_sub(height) / 2;
+        area.height = height;
+    }
+    area
+}
+
+pub(crate) fn send_review_mouse_position(
+    app: &App,
+    viewport: Rect,
+    x: u16,
+    y: u16,
+) -> Option<crate::app::ReaderPosition> {
+    let composer = app
+        .composer
+        .as_ref()
+        .filter(|composer| composer.confirm_send)?;
+    let layout = &composer.send_preview.layout;
+    let area = send_review_area(viewport, layout.headers.len());
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    if layout.width != inner.width || layout.height == 0 {
+        return None;
+    }
+    let header_height = layout
+        .headers
+        .len()
+        .min(usize::from(inner.height.saturating_sub(4)));
+    let body_y = inner.y + header_height as u16 + 1;
+    let left = inner.x.saturating_add(layout.gutter as u16);
+    if x < left || x >= inner.right() || y < body_y || usize::from(y - body_y) >= layout.height {
+        return None;
+    }
+    let index = layout.top + usize::from(y - body_y);
+    let line = layout.rows.get(index)?;
+    let cell = usize::from(x - left);
+    let mut width = 0usize;
+    let mut column = 0usize;
+    for span in &line.spans {
+        for glyph in span.content.graphemes(true) {
+            width += UnicodeWidthStr::width(glyph);
+            if cell < width {
+                return Some(crate::app::ReaderPosition {
+                    line: index,
+                    column,
+                });
+            }
+            column += glyph.chars().count();
+        }
+    }
+    Some(crate::app::ReaderPosition {
+        line: index,
+        column: column.saturating_sub(1),
+    })
+}
+
 pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
     let theme = app.theme().clone();
     let quoted_diff_highlighting = app.quoted_diff_highlighting;
@@ -214,11 +275,7 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
         SendPreviewMode::Html => " Review Outgoing Email — HTML ",
         SendPreviewMode::Plain => " Review Outgoing Email — Plain ",
     };
-    let mut area = centered_rect(
-        frame.area(),
-        frame.area().width.saturating_sub(4).min(100),
-        88,
-    );
+    let mut area = send_review_area(frame.area(), 0);
     if area.height < 5 || area.width < 8 {
         composer.send_preview.layout.height = 0;
         popup_inner(frame, &theme, area, title, theme.accent());
@@ -263,14 +320,7 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
     }
     // Expand the popup before clipping headers on a short terminal. If even
     // the full terminal cannot fit them, reserve a body row and say so.
-    let minimum_height = composer.send_preview.layout.headers.len().saturating_add(6);
-    if usize::from(area.height) < minimum_height {
-        let height = u16::try_from(minimum_height)
-            .unwrap_or(u16::MAX)
-            .min(frame.area().height);
-        area.y = frame.area().y + frame.area().height.saturating_sub(height) / 2;
-        area.height = height;
-    }
+    area = send_review_area(frame.area(), composer.send_preview.layout.headers.len());
     let inner = popup_inner(frame, &theme, area, title, theme.accent());
     let header_capacity = usize::from(inner.height.saturating_sub(4));
     let header_height = composer

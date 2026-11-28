@@ -29,6 +29,20 @@ pub struct HelpEntry {
     pub description: &'static str,
 }
 
+/// Terminals send Option as Alt/Meta when configured to do so. Only the
+/// presentation changes; command matching remains platform independent.
+pub(crate) fn platform_shortcut(key: &str) -> std::borrow::Cow<'_, str> {
+    shortcut_for_platform(key, cfg!(target_os = "macos"))
+}
+
+fn shortcut_for_platform(key: &str, macos: bool) -> std::borrow::Cow<'_, str> {
+    if macos && key.contains("Alt-") {
+        std::borrow::Cow::Owned(key.replace("Alt-", "⌥"))
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
 /// Searchable action palette, showing gg/G explicitly while omitting other Vim motions.
 /// Categories and the leading shortcut within each category sort alphabetically.
 pub const HELP_ENTRIES: &[HelpEntry] = &[
@@ -109,6 +123,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Mail actions",
+        key: "Ctrl-y",
+        description: "redo last mail action",
+    },
+    HelpEntry {
+        category: "Mail actions",
         key: "d / D",
         description: "delete with / without prompt",
     },
@@ -121,6 +140,16 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         category: "Mail actions",
         key: "L",
         description: "reply to mailing list",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "m",
+        description: "toggle read/unread",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "P",
+        description: "apply received Git patch or series",
     },
     HelpEntry {
         category: "Mail actions",
@@ -140,12 +169,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Mail actions",
         key: "u",
-        description: "mark read or unread",
-    },
-    HelpEntry {
-        category: "Mail actions",
-        key: "U",
-        description: "restore archived message to INBOX",
+        description: "undo last mail action",
     },
     HelpEntry {
         category: "Mail actions",
@@ -239,13 +263,18 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Navigation",
+        key: "O",
+        description: "expand / collapse all threads",
+    },
+    HelpEntry {
+        category: "Navigation",
         key: "t",
         description: "toggle thread grouping (default on)",
     },
     HelpEntry {
         category: "View",
         key: "Alt-h / Alt-l",
-        description: "resize mailbox sidebar",
+        description: "resize / hide mailbox sidebar",
     },
     HelpEntry {
         category: "View",
@@ -360,8 +389,18 @@ pub const CONTACT_HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Actions",
-        key: "p",
+        key: "f",
         description: "toggle favorite for selection",
+    },
+    HelpEntry {
+        category: "Actions",
+        key: "u",
+        description: "undo last contact action",
+    },
+    HelpEntry {
+        category: "Actions",
+        key: "Ctrl-y",
+        description: "redo last contact action",
     },
     HelpEntry {
         category: "Navigation",
@@ -425,6 +464,12 @@ pub const CONTACT_HELP_ENTRIES: &[HelpEntry] = &[
 #[must_use]
 pub fn ranked_help_matches(entries: &[HelpEntry], query: &str) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
+    // Keep Alt, Option and the displayed glyph searchable on every platform.
+    let needle = needle
+        .replace("option-", "alt-")
+        .replace("option+", "alt-")
+        .replace("⌥", "alt-")
+        .replace("alt+", "alt-");
     if needle.is_empty() {
         return (0..entries.len()).collect();
     }
@@ -584,7 +629,12 @@ pub const DESTINATION_HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Browse",
-        key: "Enter / l",
+        key: "Enter",
+        description: "save to selected folder",
+    },
+    HelpEntry {
+        category: "Browse",
+        key: "l / →",
         description: "open selected folder",
     },
     HelpEntry {
@@ -626,6 +676,59 @@ pub const DESTINATION_HELP_ENTRIES: &[HelpEntry] = &[
         category: "Window",
         key: "Esc / q",
         description: "cancel save destination",
+    },
+];
+
+pub(crate) const PATCH_DIRECTORY_HELP: &[HelpEntry] = &[
+    HelpEntry {
+        category: "Actions",
+        key: "s",
+        description: "select current Git repository",
+    },
+    HelpEntry {
+        category: "Actions",
+        key: "Enter",
+        description: "select highlighted folder as the repository",
+    },
+    HelpEntry {
+        category: "Browse",
+        key: "l / →",
+        description: "open selected folder",
+    },
+    HelpEntry {
+        category: "Browse",
+        key: "h / Backspace",
+        description: "go to parent folder",
+    },
+    HelpEntry {
+        category: "Browse",
+        key: "~",
+        description: "go to home directory",
+    },
+    HelpEntry {
+        category: "Browse",
+        key: ".",
+        description: "toggle hidden files",
+    },
+    HelpEntry {
+        category: "Navigation",
+        key: "j / k",
+        description: "move down / up",
+    },
+    HelpEntry {
+        category: "Navigation",
+        key: "gg / G",
+        description: "first / last folder",
+    },
+    HelpEntry {
+        category: "Navigation",
+        key: "Ctrl-j / Ctrl-k",
+        description: "smooth scroll 22 rows",
+    },
+    HelpEntry {
+        category: "Window",
+        key: "Esc / q",
+        description: "cancel repository browser",
     },
 ];
 
@@ -747,7 +850,7 @@ pub const COMPOSE_HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Compose",
-        key: "Enter (suggestion)",
+        key: "Tab / Enter (suggestion)",
         description: "accept suggested recipient",
     },
     HelpEntry {
@@ -808,7 +911,7 @@ pub const COMPOSE_HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Compose",
         key: "Tab / Shift-Tab (insert)",
-        description: "next / previous field from headers",
+        description: "next / previous header without menu",
     },
     HelpEntry {
         category: "Compose",
@@ -819,6 +922,11 @@ pub const COMPOSE_HELP_ENTRIES: &[HelpEntry] = &[
         category: "Send preview",
         key: "Enter / Esc",
         description: "send email / return to editor",
+    },
+    HelpEntry {
+        category: "Send preview",
+        key: "u / Esc (pending)",
+        description: "cancel unsent email",
     },
     HelpEntry {
         category: "Send preview",
@@ -849,7 +957,8 @@ pub enum Command {
     Delete,
     DeleteImmediate,
     Archive,
-    Unarchive,
+    UndoMail,
+    RedoMail,
     ToggleSpam,
     Attachments,
     Search,
@@ -864,6 +973,7 @@ pub enum Command {
     SelectAccount(usize),
     ToggleThemePicker,
     ExportRaw,
+    ApplyPatch,
     ToggleHelp,
     ToggleHtml,
     ToggleQuotedDiff,
@@ -914,6 +1024,7 @@ pub fn command_for_key(key: KeyEvent) -> Command {
             KeyCode::Char('j') => Command::SmoothDown,
             KeyCode::Char('k') => Command::SmoothUp,
             KeyCode::Char('r') => Command::Refresh,
+            KeyCode::Char('y') => Command::RedoMail,
             KeyCode::Char('t') => Command::ToggleThreads,
             KeyCode::Char('o') => Command::OpenThread,
             KeyCode::Char('a') => Command::Attachments,
@@ -936,16 +1047,17 @@ pub fn command_for_key(key: KeyEvent) -> Command {
         KeyCode::PageUp => Command::PageUp,
         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => Command::Open,
         KeyCode::Char('v' | 'V') => Command::ToggleVisual,
-        KeyCode::Char('u') => Command::ToggleSeen,
+        KeyCode::Char('m') => Command::ToggleSeen,
         KeyCode::Char('d') => Command::Delete,
         KeyCode::Char('D') => Command::DeleteImmediate,
         KeyCode::Char('a') => Command::Archive,
-        KeyCode::Char('U') => Command::Unarchive,
+        KeyCode::Char('u') => Command::UndoMail,
         KeyCode::Char('s') => Command::ToggleSpam,
         KeyCode::Char('/') => Command::Search,
         KeyCode::Char('F') => Command::ServerSearch,
         KeyCode::Char('b') => Command::ToggleSidebar,
         KeyCode::Char('p') => Command::TogglePreviewSplit,
+        KeyCode::Char('P') => Command::ApplyPatch,
         KeyCode::Char('r') => Command::Reply,
         KeyCode::Char('R') => Command::ReplyQuoted,
         KeyCode::Char('A') => Command::ReplyAll,
@@ -976,6 +1088,21 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
+    fn macos_shortcut_labels_keep_alt_and_option_searchable() {
+        assert_eq!(super::shortcut_for_platform("Alt-c", true), "⌥c");
+        assert_eq!(super::shortcut_for_platform("Alt-c", false), "Alt-c");
+        assert_eq!(super::shortcut_for_platform("Ctrl-c", true), "Ctrl-c");
+        for query in ["alt-c", "option-c", "⌥c"] {
+            let matches = ranked_help_matches(HELP_ENTRIES, query);
+            assert!(
+                matches
+                    .iter()
+                    .any(|&index| HELP_ENTRIES[index].key == "Alt-c")
+            );
+        }
+    }
+
+    #[test]
     fn contact_keybindings_have_fuzzy_search_and_stable_default_order() {
         use super::{CONTACT_HELP_ENTRIES, ranked_help_matches};
         let all = ranked_help_matches(CONTACT_HELP_ENTRIES, "");
@@ -986,9 +1113,27 @@ mod tests {
                 .iter()
                 .any(|&i| CONTACT_HELP_ENTRIES[i].description.contains("favorite"))
         );
+        assert!(fuzzy.iter().any(|&i| CONTACT_HELP_ENTRIES[i].key == "f"
+            && CONTACT_HELP_ENTRIES[i].description.contains("favorite")));
         let key_match = ranked_help_matches(CONTACT_HELP_ENTRIES, "space");
         assert_eq!(CONTACT_HELP_ENTRIES[key_match[0]].key, "Space");
         assert!(ranked_help_matches(CONTACT_HELP_ENTRIES, "noMatchingShortcutXYZ").is_empty());
+    }
+
+    #[test]
+    fn mail_browser_m_marks_seen_and_u_undoes() {
+        let key = |ch, modifiers| command_for_key(KeyEvent::new(KeyCode::Char(ch), modifiers));
+        assert_eq!(key('m', KeyModifiers::NONE), Command::ToggleSeen);
+        assert_eq!(key('u', KeyModifiers::NONE), Command::UndoMail);
+        assert_eq!(key('u', KeyModifiers::CONTROL), Command::PageUp);
+        assert_eq!(key('U', KeyModifiers::SHIFT), Command::None);
+        assert_eq!(key('r', KeyModifiers::NONE), Command::Reply);
+        assert_eq!(key('R', KeyModifiers::SHIFT), Command::ReplyQuoted);
+        assert!(HELP_ENTRIES.iter().any(|entry| {
+            entry.category == "Mail actions"
+                && entry.key == "m"
+                && entry.description == "toggle read/unread"
+        }));
     }
 
     #[test]
@@ -1133,7 +1278,7 @@ mod tests {
         );
         assert_eq!(
             command_for_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT)),
-            Command::None
+            Command::ApplyPatch
         );
     }
 
@@ -1287,6 +1432,9 @@ mod tests {
                 .any(|&index| HELP_ENTRIES[index].category == "Navigation"
                     && HELP_ENTRIES[index].key == "o")
         );
+        assert!(matches.iter().any(|&index| {
+            HELP_ENTRIES[index].category == "Navigation" && HELP_ENTRIES[index].key == "O"
+        }));
         assert!(
             matches
                 .iter()

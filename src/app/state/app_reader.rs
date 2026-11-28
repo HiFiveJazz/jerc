@@ -20,10 +20,14 @@ impl App {
         let Some(id) = account.selected_message().map(|message| message.id.clone()) else {
             return;
         };
-        match account
-            .worker
-            .post(ActionKind::ExportRaw { mailbox, id, path })
-        {
+        match account.worker.post(ActionKind::ExportRaw {
+            mailbox,
+            id,
+            path,
+            cache: None,
+            cache_only: false,
+            keepalive: None,
+        }) {
             Ok(_) => self.status = StatusLine::info("exporting raw message…"),
             Err(_) => {
                 self.status = StatusLine::error("mail worker queue is busy; export not started");
@@ -129,21 +133,78 @@ impl App {
         );
     }
 
-    /// Drag the mailbox divider. Mouse moves over the attachment list select
-    /// the hovered file, and footer clicks activate Open/Save/Mark actions.
-    /// Persist a divider adjustment to the active config.toml, including custom
-    /// --config paths. When Jerc has no config file, the width remains session-only.
-    pub(super) fn save_panel_width(&mut self, panel: crate::config::PanelWidth) {
-        let Some(path) = self.theme_config_path.as_deref() else {
-            return;
-        };
-        let value = match panel {
-            crate::config::PanelWidth::Mailbox => self.mailbox_width_percent,
-            crate::config::PanelWidth::Preview => self.preview_width_percent,
-        };
-        if let Err(error) = crate::config::save_ui_panel_width(path, panel, value) {
-            self.status = StatusLine::error(format!("could not save panel width: {error:#}"));
+    /// Keep the persisted width and sidebar visibility in sync for both shortcuts.
+    pub(super) fn set_mailbox_sidebar_width(&mut self, width: u16) {
+        let width = crate::config::normalize_mailbox_width(width);
+        if width == 0 {
+            if self.mailbox_width_percent != 0 {
+                self.mailbox_restore_width_percent = self.mailbox_width_percent.clamp(12, 50);
+            }
+            self.sidebar_visible = false;
+            self.mailbox_resizing = false;
+            self.focus = Focus::Messages;
+        } else {
+            self.sidebar_visible = true;
+            self.mailbox_restore_width_percent = width;
         }
+        if self.mailbox_width_percent != width {
+            self.mailbox_width_percent = width;
+            self.save_panel_width(crate::config::PanelWidth::Mailbox);
+        }
+    }
+
+    /// Coalesce repeated keyboard resize operations. Mouse release and
+    /// orderly shutdown flush immediately; config I/O never runs in draw.
+    pub(super) fn save_panel_width(&mut self, panel: crate::config::PanelWidth) {
+        if self.theme_config_path.is_none() {
+            return;
+        }
+        let index = match panel {
+            crate::config::PanelWidth::Mailbox => 0,
+            crate::config::PanelWidth::Preview => 1,
+        };
+        self.dirty_panel_widths[index] = true;
+        self.panel_width_save_due = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    pub fn panel_width_save_deadline(&self) -> Option<Instant> {
+        self.panel_width_save_due
+    }
+
+    /// Returns true if a write error changed the visible status line.
+    pub fn flush_panel_widths(&mut self, force: bool) -> bool {
+        if self
+            .panel_width_save_due
+            .is_none_or(|due| !force && due > Instant::now())
+        {
+            return false;
+        }
+        self.panel_width_save_due = None;
+        let dirty = std::mem::take(&mut self.dirty_panel_widths);
+        let Some(path) = self.theme_config_path.as_deref() else {
+            return false;
+        };
+        let mut failed = false;
+        for (index, panel, value) in [
+            (
+                0,
+                crate::config::PanelWidth::Mailbox,
+                self.mailbox_width_percent,
+            ),
+            (
+                1,
+                crate::config::PanelWidth::Preview,
+                self.preview_width_percent,
+            ),
+        ] {
+            if dirty[index]
+                && let Err(error) = crate::config::save_ui_panel_width(path, panel, value)
+            {
+                self.status = StatusLine::error(format!("could not save panel width: {error:#}"));
+                failed = true;
+            }
+        }
+        failed
     }
 
     /// Terminal graphics for the compose picker. Cached by path and cell size;
@@ -297,14 +358,14 @@ impl App {
         }
     }
 
-    pub fn handle_mail_image_event(&mut self, event: MailImageEvent) {
+    pub fn handle_mail_image_event(&mut self, event: MailImageEvent) -> bool {
         if self.reader_image_pending.as_deref() != Some(event.source.as_str()) {
-            return;
+            return false;
         }
         self.reader_image_pending = None;
         let size_hint = self.reader_image_size_hint.take().unwrap_or((None, None));
         let Some(picker) = &self.image_picker else {
-            return;
+            return false;
         };
         match event.result {
             Ok(image) => {
@@ -344,6 +405,7 @@ impl App {
                 }
             }
         }
+        true
     }
 
     #[must_use]

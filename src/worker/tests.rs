@@ -236,6 +236,7 @@ fn open(name: &str) -> Action {
 fn body(mailbox: &str) -> Action {
     Action::new(ActionKind::FetchBody {
         html_width: None,
+        size_hint: None,
         mailbox: mailbox.into(),
         id: MessageId("imap-uid:1".into()),
     })
@@ -698,6 +699,7 @@ fn interactive_body_can_finish_while_foreground_headers_are_blocked() {
     let requested = worker
         .post(ActionKind::FetchBody {
             html_width: None,
+            size_hint: None,
             mailbox: "INBOX".into(),
             id: id.clone(),
         })
@@ -731,7 +733,7 @@ fn background_prefetch_delivers_body_without_changing_read_state() {
         .post(ActionKind::PrefetchBodies {
             html_width: None,
             mailbox: "INBOX".into(),
-            ids: vec![id.clone()],
+            ids: vec![(id.clone(), 0)],
         })
         .unwrap();
     let RuntimeEvent::Worker(event) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
@@ -929,7 +931,7 @@ fn slow_background_prefetch_never_blocks_interactive_open() {
         .post(ActionKind::PrefetchBodies {
             html_width: None,
             mailbox: "INBOX".into(),
-            ids: vec![MessageId("imap-uid:1:1".into())],
+            ids: vec![(MessageId("imap-uid:1:1".into()), 0)],
         })
         .unwrap();
     started_rx

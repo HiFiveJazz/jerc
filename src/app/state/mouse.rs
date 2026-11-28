@@ -3,7 +3,68 @@
 use super::*;
 
 impl App {
+    /// The only hover-driven views. Ordinary mail/reader motion is inert.
+    pub fn mouse_hover_active(&self) -> bool {
+        self.text_mouse_menu.is_some()
+            || self.attachment_picker_visible
+            || self.attachment_destination_picker.is_some()
+    }
+
+    /// Mouse movement is observational except for the three hover-driven
+    /// selections. Do not render for unchanged hover rows.
+    pub fn handle_mouse_redraw(&mut self, mouse: MouseEvent, width: u16, height: u16) -> bool {
+        if !matches!(mouse.kind, MouseEventKind::Moved) {
+            self.handle_mouse(mouse, width, height);
+            return true;
+        }
+        let viewport = ratatui::layout::Rect::new(0, 0, width, height);
+        let before = (
+            self.text_mouse_menu_view(viewport),
+            self.text_mouse_menu_hover(viewport),
+            self.attachment_selection,
+            self.attachment_destination_picker
+                .as_ref()
+                .map(|p| p.selected),
+        );
+        self.handle_mouse(mouse, width, height);
+        let after = (
+            self.text_mouse_menu_view(viewport),
+            self.text_mouse_menu_hover(viewport),
+            self.attachment_selection,
+            self.attachment_destination_picker
+                .as_ref()
+                .map(|p| p.selected),
+        );
+        before != after
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) {
+        let viewport = ratatui::layout::Rect::new(0, 0, width, height);
+        if self.handle_text_mouse_menu(mouse, viewport) {
+            return;
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && mouse.modifiers.is_empty()
+            && let Some(code) =
+                crate::ui::confirmation_mouse_key(self, viewport, mouse.column, mouse.row)
+        {
+            self.mailbox_resizing = false;
+            self.preview_resizing = false;
+            self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            return;
+        }
+        if self.handle_help_mouse(mouse, viewport) {
+            return;
+        }
+        if self.patch_dialog.is_some()
+            && (self
+                .attachment_destination_picker
+                .as_ref()
+                .is_none_or(|picker| picker.help_visible)
+                || mouse.row == 0)
+        {
+            return;
+        }
         if self.setup.is_some() {
             let mut continue_clicked = false;
             let mut test_clicked = false;
@@ -108,6 +169,14 @@ impl App {
             }
             return;
         }
+        // Modal backgrounds are not actionable, even when a button is missed.
+        if self.contacts_modal.is_some()
+            || self.draft_resume_prompt_open()
+            || self.detach_confirmation.is_some()
+            || self.confirmation.is_some()
+        {
+            return;
+        }
         if self.show_startup_warnings
             || self.manual_review_visible
             || self.remove_account_confirmation.is_some()
@@ -160,7 +229,7 @@ impl App {
                 }
             }
         }
-        if self.attachment_picker_visible {
+        if self.attachment_picker_visible || self.patch_dialog.is_some() {
             if self.help_visible {
                 return;
             }
@@ -175,7 +244,11 @@ impl App {
                     && mouse.column < footer.x.saturating_add(15)
                     && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                 {
-                    self.save_selected_attachments();
+                    if self.patch_dialog.is_some() {
+                        self.choose_patch_directory();
+                    } else {
+                        self.save_selected_attachments();
+                    }
                     return;
                 }
                 let Some(picker) = self.attachment_destination_picker.as_mut() else {
@@ -251,6 +324,13 @@ impl App {
             }
             return;
         }
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| composer.confirm_send)
+        {
+            self.handle_text_mouse(mouse, viewport);
+        }
         if let Some(composer) = self.composer.as_mut()
             && composer.confirm_send
         {
@@ -274,8 +354,35 @@ impl App {
             self.preview_resizing = false;
             return;
         }
+        if self.composer.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && mouse.modifiers.is_empty()
+                && self.composer.as_ref().is_some_and(|c| {
+                    !c.sending
+                        && !c.confirm_send
+                        && !c.exit_prompt
+                        && !c.help_visible
+                        && !c.attachment_manager_open
+                        && c.file_picker.is_none()
+                        && !c.advanced_headers_open
+                })
+                && let Some(hit) =
+                    crate::ui::contact_suggestion_mouse(self, viewport, mouse.column, mouse.row)
+            {
+                self.text_mouse_drag = None;
+                if let Some(id) = hit {
+                    self.accept_contact_suggestion(id);
+                }
+            } else {
+                self.handle_text_mouse(mouse, viewport);
+            }
+            self.mailbox_resizing = false;
+            self.preview_resizing = false;
+            return;
+        }
         if self.message_open {
             self.preview_resizing = false;
+            self.handle_text_mouse(mouse, viewport);
             let key = match mouse.kind {
                 MouseEventKind::ScrollDown => Some(KeyCode::Down),
                 MouseEventKind::ScrollUp => Some(KeyCode::Up),
@@ -327,14 +434,80 @@ impl App {
                     self.preview_width_percent =
                         preview_percent_at(mouse.column, sidebar_width, right_width);
                     self.save_panel_width(crate::config::PanelWidth::Preview);
+                    self.flush_panel_widths(true);
                     return;
                 }
                 _ => {}
             }
         }
-        if !self.sidebar_visible {
-            self.mailbox_resizing = false;
-            return;
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && (mouse.modifiers.is_empty() || mouse.modifiers == KeyModifiers::CONTROL)
+            && mouse.row > 0
+            && mouse.row < height.saturating_sub(1)
+            && (!self.sidebar_visible || mouse.column.abs_diff(separator) > 1)
+            && !self.account().is_some_and(|account| account.search_editing)
+        {
+            if self.sidebar_visible && mouse.column < separator {
+                if !mouse.modifiers.is_empty() {
+                    return;
+                }
+                if let Some(account) = self.account() {
+                    let start = account
+                        .mailbox_view_offset
+                        .min(account.mailboxes.len().saturating_sub(1));
+                    let index = start.saturating_add(usize::from(mouse.row - 1));
+                    if index < account.mailboxes.len() {
+                        let delta = index as isize - account.mailbox_index as isize;
+                        self.focus = Focus::Messages;
+                        self.move_mailbox_list(delta);
+                    }
+                }
+                return;
+            }
+            let list_right = if self.preview_split {
+                preview_separator
+            } else {
+                width
+            };
+            if mouse.column >= sidebar_width && mouse.column < list_right {
+                let area = ratatui::layout::Rect::new(
+                    sidebar_width,
+                    1,
+                    list_right.saturating_sub(sidebar_width),
+                    height.saturating_sub(2),
+                );
+                if let Some(delta) = crate::ui::message_mouse_delta(self, area, mouse.row) {
+                    let arrow = crate::ui::thread_arrow_at(self, area, mouse.column, mouse.row);
+                    self.focus = Focus::Messages;
+                    self.count_prefix = None;
+                    if mouse.modifiers == KeyModifiers::CONTROL {
+                        // Select exactly the clicked row, not a Visual range,
+                        // and do not advance or open the reader.
+                        self.visual_anchor = None;
+                        let id = self.account().and_then(|account| {
+                            let visible = account.visible_message_indices_shared();
+                            let current = visible
+                                .iter()
+                                .position(|&index| index == account.message_index)
+                                .unwrap_or(0);
+                            visible
+                                .get(current.saturating_add_signed(delta))
+                                .map(|&index| account.messages[index].id.clone())
+                        });
+                        if let Some(id) = id {
+                            toggle_message_marks(&mut self.message_marked, &[id]);
+                        }
+                    } else {
+                        self.move_selection(delta);
+                        if arrow {
+                            self.open_native_thread();
+                        } else {
+                            self.open_selection();
+                        }
+                    }
+                }
+                return;
+            }
         }
         if mouse.row > 0 && mouse.row < height.saturating_sub(1) {
             let scrolling = match mouse.kind {
@@ -343,7 +516,7 @@ impl App {
                 _ => None,
             };
             if let Some(down) = scrolling {
-                let mailbox = mouse.column < separator;
+                let mailbox = self.sidebar_visible && mouse.column < separator;
                 let key = match (mailbox, down) {
                     (true, true) => KeyCode::Char('J'),
                     (true, false) => KeyCode::Char('K'),
@@ -353,6 +526,10 @@ impl App {
                 self.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
                 return;
             }
+        }
+        if !self.sidebar_visible {
+            self.mailbox_resizing = false;
+            return;
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left)
@@ -369,8 +546,330 @@ impl App {
                 self.mailbox_resizing = false;
                 self.mailbox_width_percent = mouse_width_percent(mouse.column, width);
                 self.save_panel_width(crate::config::PanelWidth::Mailbox);
+                self.flush_panel_widths(true);
             }
             _ => {}
         }
     }
+
+    pub(super) fn click_reader_link(&mut self, viewport: ratatui::layout::Rect, x: u16, y: u16) {
+        let Some((account_index, id, html, scroll, area)) =
+            self.reader_mouse_links.context.as_ref()
+        else {
+            return;
+        };
+        if *account_index != self.account_index
+            || area.width != viewport.width
+            || area.height != viewport.height.saturating_sub(2)
+        {
+            return;
+        }
+        if !self.account().is_some_and(|account| {
+            account.preview_scroll == *scroll
+                && account
+                    .selected_message()
+                    .is_some_and(|message| &message.id == id)
+                && account.selected_body().is_some_and(|body| {
+                    (body.has_html_alternative() && account.prefer_html) == *html
+                })
+        }) {
+            return;
+        }
+        let Some((_, row, column)) = self
+            .reader_mouse_links
+            .hits
+            .iter()
+            .find(|(rect, _, _)| {
+                x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
+            })
+            .copied()
+        else {
+            return;
+        };
+        self.reader_navigation.row = row;
+        self.reader_navigation.column = column;
+        self.reader_navigation.preferred_column = None;
+        self.reader_navigation.smooth_target = None;
+        self.reader_navigation.pending_g = false;
+        self.reader_pending_inner_object = false;
+        self.count_prefix = None;
+        // Do not launch file:// or arbitrary registered handlers from an email.
+        if self.link_under_reader_cursor().is_some_and(|url| {
+            url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")
+        }) {
+            self.open_reader_link();
+        }
+    }
+
+    fn handle_help_mouse(&mut self, mouse: MouseEvent, viewport: ratatui::layout::Rect) -> bool {
+        use crate::app::{NOTICE_HELP_ENTRIES, PICKER_HELP_ENTRIES};
+        if self.setup.is_some()
+            || self.confirmation.is_some()
+            || self.detach_confirmation.is_some()
+            || self.remove_account_confirmation.is_some()
+            || self.draft_resume_prompt_open()
+            || self.theme_picker_visible
+            || self.manual_review_visible
+        {
+            return false;
+        }
+        let (entries, query, selected, scroll, context) = if let Some(modal) =
+            self.contacts_modal.as_ref()
+        {
+            if !modal.help {
+                return false;
+            }
+            (
+                CONTACT_HELP_ENTRIES,
+                modal.help_query.as_str(),
+                modal.help_selected,
+                modal.help_scroll,
+                1,
+            )
+        } else if self.patch_dialog.is_some() || self.attachment_destination_picker.is_some() {
+            let Some(picker) = self
+                .attachment_destination_picker
+                .as_ref()
+                .filter(|p| p.help_visible)
+            else {
+                return false;
+            };
+            (
+                if self.patch_dialog.is_some() {
+                    crate::app::PATCH_DIRECTORY_HELP
+                } else {
+                    DESTINATION_HELP_ENTRIES
+                },
+                picker.help_query.as_str(),
+                picker.help_selected,
+                picker.help_scroll,
+                2,
+            )
+        } else if self.show_startup_warnings {
+            if !self.notices.help {
+                return false;
+            }
+            (
+                NOTICE_HELP_ENTRIES,
+                self.notices.help_query.as_str(),
+                self.notices.help_selected,
+                self.notices.help_scroll,
+                3,
+            )
+        } else if let Some(composer) = self.composer.as_ref() {
+            if composer.help_visible {
+                (
+                    composer.compose_help_entries(),
+                    composer.help_query.as_str(),
+                    composer.help_selected,
+                    composer.help_scroll,
+                    4,
+                )
+            } else if let Some(picker) = composer.file_picker.as_ref().filter(|p| p.help_visible) {
+                (
+                    PICKER_HELP_ENTRIES,
+                    picker.help_query.as_str(),
+                    picker.help_selected,
+                    picker.help_scroll,
+                    5,
+                )
+            } else {
+                return false;
+            }
+        } else if self.help_visible {
+            (
+                if self.attachment_picker_visible {
+                    ATTACHMENT_HELP_ENTRIES
+                } else {
+                    HELP_ENTRIES
+                },
+                self.help_query.as_str(),
+                self.help_selected,
+                self.help_scroll,
+                0,
+            )
+        } else {
+            return false;
+        };
+        if !mouse.modifiers.is_empty()
+            || !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            return true;
+        }
+        let Some(entry) = crate::ui::help_mouse_entry(
+            viewport,
+            entries,
+            query,
+            selected,
+            scroll,
+            mouse.column,
+            mouse.row,
+        ) else {
+            return true;
+        };
+        // The global palette contains both browser and reader commands. Never
+        // let a shared shortcut execute its unrelated meaning in another view.
+        if context == 0
+            && !self.attachment_picker_visible
+            && ((entry.category == "Message"
+                && !self.message_open
+                && !matches!(entry.key, "Ctrl-a" | "e / E" | "Esc"))
+                || (self.message_open
+                    && (entry.category == "Mail actions"
+                        || (entry.category == "Navigation"
+                            && !matches!(entry.key, "gg / G" | "Ctrl-j / Ctrl-k")))))
+        {
+            return true;
+        }
+        if context == 1
+            && self
+                .contacts_modal
+                .as_ref()
+                .is_some_and(|modal| modal.edit.is_some() || modal.confirm_delete)
+        {
+            return true;
+        }
+        if context == 3 && (self.notices.detail.is_some() || !self.notices.confirming.is_empty()) {
+            return true;
+        }
+        if context == 5
+            && entry.key == "Enter (search)"
+            && self
+                .composer
+                .as_ref()
+                .and_then(|c| c.file_picker.as_ref())
+                .is_none_or(|picker| picker.search_query.is_none())
+        {
+            return true;
+        }
+        if context == 1
+            && entry.category == "Search"
+            && entry.key == "Enter / Esc"
+            && self
+                .contacts_modal
+                .as_ref()
+                .is_none_or(|modal| !modal.searching)
+        {
+            return true;
+        }
+        if context == 4 {
+            let composer = self.composer.as_ref().expect("compose help");
+            if composer.attachment_manager_open
+                || composer.advanced_headers_open
+                || composer.sending
+            {
+                return true;
+            }
+            if entry.category == "Send preview"
+                && !composer.confirm_send
+                && !(entry.key.contains("pending") && self.send_grace.is_some())
+            {
+                return true;
+            }
+            if !composer.confirm_send
+                && ((entry.key.contains("(normal)") && composer.mode != ComposeMode::Normal)
+                    || (entry.key.contains("(insert") && composer.mode != ComposeMode::Insert)
+                    || (entry.key.contains("body)") && composer.field != ComposeField::Body)
+                    || (entry.key.contains("suggestion)") && composer.mode != ComposeMode::Insert)
+                    || (entry.key.contains("(visual)") && composer.mode != ComposeMode::Visual)
+                    || (entry.key.contains("then y") && composer.mode != ComposeMode::Visual)
+                    || (entry.key == "C / Shift-C" && composer.mode == ComposeMode::Insert)
+                    || (entry.key.starts_with("Tab / Shift-Tab")
+                        && composer.field == ComposeField::Body))
+            {
+                return true;
+            }
+        }
+        let Some(keys) = help_click_keys(entry.key) else {
+            return true;
+        };
+        // Close through the existing handler, which also clears modal state
+        // and invalidates attachment graphics. Reuse the normal key actions.
+        self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        // Never dispatch if closing the palette was intercepted by a modal.
+        if self.help_visible
+            || self.contacts_modal.as_ref().is_some_and(|m| m.help)
+            || self.notices.help
+            || self.composer.as_ref().is_some_and(|c| {
+                c.help_visible || c.file_picker.as_ref().is_some_and(|p| p.help_visible)
+            })
+            || self
+                .attachment_destination_picker
+                .as_ref()
+                .is_some_and(|p| p.help_visible)
+        {
+            return true;
+        }
+        if context == 4
+            && (entry.key.contains("suggestion")
+                || matches!(entry.key, "Ctrl-j / Ctrl-k" | "Ctrl-n / Ctrl-p"))
+            && self.contact_suggestions().is_empty()
+        {
+            return true;
+        }
+        if context == 4 && entry.key == "Ctrl-p" && !self.contact_suggestions().is_empty() {
+            return true;
+        }
+        for key in keys {
+            self.handle_key(key);
+        }
+        true
+    }
+}
+
+/// Interpret the primary advertised shortcut. Multiple alternative actions
+/// retain their keyboard-only secondary shortcut; placeholders are not keys.
+fn help_click_keys(label: &str) -> Option<Vec<KeyEvent>> {
+    if label == "?" || label == "Mouse wheel" {
+        return None;
+    }
+    let first = if label.contains("then y") {
+        "y"
+    } else {
+        label.split(" / ").next()?
+    };
+    let first = first.split_whitespace().next()?;
+    if matches!(first, "gg" | "yy") {
+        return Some(
+            first
+                .chars()
+                .map(|ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .collect(),
+        );
+    }
+    let mut modifiers = KeyModifiers::NONE;
+    let mut key = first;
+    while let Some((prefix, rest)) = key.split_once('-') {
+        match prefix {
+            "Ctrl" => modifiers |= KeyModifiers::CONTROL,
+            "Alt" => modifiers |= KeyModifiers::ALT,
+            "Shift" => modifiers |= KeyModifiers::SHIFT,
+            _ => break,
+        }
+        key = rest;
+    }
+    let code = match key {
+        "Enter" => KeyCode::Enter,
+        "Esc" => KeyCode::Esc,
+        "Space" => KeyCode::Char(' '),
+        "Tab" => KeyCode::Tab,
+        "Backspace" => KeyCode::Backspace,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "PageUp" => KeyCode::PageUp,
+        "PageDown" => KeyCode::PageDown,
+        "↑" => KeyCode::Up,
+        "↓" => KeyCode::Down,
+        "←" => KeyCode::Left,
+        "→" => KeyCode::Right,
+        _ => {
+            let mut chars = key.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            KeyCode::Char(ch)
+        }
+    };
+    Some(vec![KeyEvent::new(code, modifiers)])
 }

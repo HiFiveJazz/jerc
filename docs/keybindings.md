@@ -22,57 +22,24 @@
 | `F` | Native IMAP/JMAP mailbox search |
 | `t` | Toggle thread grouping (enabled by default) |
 | `o` | Expand or collapse selected conversation inline |
+| `O` | Expand all loaded threads, or collapse all when already expanded |
 | `Space` | Toggle mark and advance one item |
 | `v` / `V` | Start or end visual selection; `Space` marks selected range |
 | `Esc` | Clear marks or visual selection before leaving the view |
 | `a` | Archive selected mail |
 | `d` / `D` | Delete with confirmation / immediately |
 | `s` | Move to Junk or restore from Junk |
-| `u` | Toggle read/unread |
-| `U` | Restore archived mail to Inbox |
+| `m` | Mark selection read; if all selected mail is read, mark unread |
+| `u` | Undo last mail action for this account |
+| `Ctrl-y` | Redo last mail action |
 | `c` | Compose new mail |
 | `r` / `R` | Reply / reply with quote |
 | `A` / `L` | Reply all / reply to list |
 | `f` | Forward |
 | `p` | Toggle split preview |
 | `b` | Show or hide mailbox sidebar |
-| `Alt-h` / `Alt-l` | Resize mailbox sidebar |
+| `Alt-h` / `Alt-l` | Shrink / grow mailbox sidebar; shrink past minimum to hide, grow to restore |
 | `Alt-Shift-h` / `Alt-Shift-l` | Resize message preview |
-
-Conversation grouping is enabled by default (`[ui] threading = false` opts out).
-`▸ 3` before a subject denotes three known messages. Press `o` to expand that
-conversation inline (`▾ 3`, with `├─` and `└─` children), or press it again to
-collapse. Multiple conversations can stay expanded. `Esc` collapses the
-selected expanded conversation, after clearing any active selection or closing
-the full reader. `Enter` reads the selected individual message. With `t` off,
-all regular mailbox rows are flat, without any conversation markers.
-`/` temporarily searches individual messages, including hidden replies, and
-clearing the filter restores the grouping. `?` then searching `thread` finds
-both threading shortcuts.
-
-Cached/loaded summaries are grouped immediately using native JMAP/Gmail/IMAP
-membership and Message-ID, In-Reply-To and References. An explicit expansion
-can request up to four bounded pages of native conversation members on the
-independent read-only worker. Supplemental rows are cached separately from the
-normal mailbox page and cursor, and survive restart within the existing cache
-limits. A complete mailbox refresh, identity change, or changed/unknown JMAP Email state discards absent supplemental rows.
-Counts reflect known
-members, not necessarily every reply. The native IMAP lookup is limited to
-20,000 messages; Gmail can still discover a single conversation through its
-provider ID. Mail actions always target individually selected messages, not
-hidden replies. `Ctrl-o` and `Ctrl-t` remain browser aliases; in the full
-reader, `o` opens a link and `t` toggles rich/plain text.
-
-Local `/` search includes recipient addresses, known attachment filenames and
-cached conversation replies. `/body:phrase` searches readable bodies currently
-loaded in memory without downloading additional pages. `F` searches the selected
-mailbox on the server; it supports `from:`, `to:`, `cc:`, `bcc:`, `subject:`,
-`body:`, `is:unread`, `is:read`, `is:starred`, `before:YYYY-MM-DD`, and
-`after:YYYY-MM-DD`. Quote multiword values. `has:attachment` works on JMAP and
-Gmail; `gmail:"..."` invokes Gmail's native query syntax (still mailbox-scoped).
-Other IMAP servers reject unsupported filters. Native IMAP text currently
-requires ASCII and bounds returned UID lists to 20,000; use `/` for Unicode
-cached searches. Server matching and date semantics differ by protocol.
 
 ## Reader
 
@@ -99,7 +66,7 @@ Normal, Insert, and Visual modes share Vim-style movement. Search the Compose `?
 | Key | Action |
 | --- | --- |
 | `C` (Shift-C) in Normal/Visual | Toggle conversation quote / quoted Git diff colors (session only) |
-| `Tab` / `Shift-Tab` (Normal or Insert in headers) | Next / previous field |
+| `Tab` / `Shift-Tab` (Normal or Insert in headers) | Accept highlighted recipient with Tab if suggestions are open; otherwise next / previous field |
 | `Tab` (Insert in body) | Insert a literal tab |
 | `Enter` in Normal | Preview before sending |
 | `Esc` in Insert | Return to Normal mode (also dismisses recipient autocomplete) |
@@ -121,18 +88,7 @@ Normal, Insert, and Visual modes share Vim-style movement. Search the Compose `?
 | `Enter` | Accept a contact suggestion when shown |
 
 
-
-Yanking in the reader, Compose, and Contacts writes to both jerc's internal Vim
-register and the operating-system clipboard. The internal register preserves
-`p`/`P` even if a clipboard helper is missing; a status message reports that
-fallback. On Wayland, install `wl-clipboard` (`wl-copy`); on X11, install
-`xclip` or `xsel`. macOS uses `pbcopy`, and Windows uses `clip.exe`.
-
-Reply prose is still hard-wrapped at 72 columns when edited for mailing lists.
-The compose *display* now soft-wraps to the full available viewport width,
-so wide quoted lines and URLs no longer break at an artificial 72-column limit.
-
-## Contacts (`Alt-c`)
+## Contacts (`Alt-c`, macOS `⌥C`)
 
 | Key | Action |
 | --- | --- |
@@ -143,7 +99,7 @@ so wide quoted lines and URLs no longer break at an artificial 72-column limit.
 | `Space` | Mark contact; Visual mode marks range |
 | `v` / `V` | Select a visual range |
 | `a` / `e` | Add / edit contact |
-| `p` | Toggle favorite |
+| `f` | Toggle favorite for selection |
 | `d` | Delete selection with confirmation |
 | `Enter` | Edit or insert into an active recipient field |
 | `?` | Search contact shortcuts |

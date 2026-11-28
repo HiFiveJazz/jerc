@@ -26,6 +26,7 @@ impl App {
                     && account.inflight_deferred_mutations.is_empty()
                     && account.inflight_outbox.is_empty()
                     && account.pending_seen.is_empty()
+                    && account.pending_seen_counts.is_empty()
                     && account.inflight_deferred_seen.is_empty();
                 if safe_to_rotate {
                     match account.worker.recover_stalled_foreground() {
@@ -77,6 +78,7 @@ impl App {
                 || !account.inflight_deferred_mutations.is_empty()
                 || !account.inflight_outbox.is_empty()
                 || !account.pending_seen.is_empty()
+                || !account.pending_seen_counts.is_empty()
                 || !account.inflight_deferred_seen.is_empty()
                 || account.worker.has_unacknowledged_writes();
             if write_pending {

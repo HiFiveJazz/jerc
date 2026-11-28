@@ -39,10 +39,11 @@ pub(super) fn draw_mailboxes(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .enumerate()
         .map(|(visible_index, mailbox)| {
             let absolute_index = start + visible_index;
+            let unread = account.displayed_mailbox_unread(mailbox);
             let count = if !mailbox.counts_known {
                 "…".to_owned()
-            } else if mailbox.unread > 0 {
-                mailbox.unread.to_string()
+            } else if unread > 0 {
+                unread.to_string()
             } else {
                 String::new()
             };
@@ -261,13 +262,7 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     });
     let shown = &visible[start..end];
     let number_width = relative_number_width(visible.len());
-    let message_columns = [
-        Constraint::Length(number_width.saturating_add(1)),
-        Constraint::Length(3),
-        Constraint::Percentage(28),
-        Constraint::Min(12),
-        Constraint::Length(6),
-    ];
+    let message_columns = mail_columns(visible.len());
     let column_areas = Layout::horizontal(message_columns)
         .spacing(1)
         .split(list_area);
@@ -505,6 +500,85 @@ pub(super) fn message_list_viewport(
         end = (start + 1).min(visible.len());
     }
     (start, end)
+}
+
+fn mail_columns(len: usize) -> [Constraint; 5] {
+    [
+        Constraint::Length(relative_number_width(len).saturating_add(1)),
+        Constraint::Length(3),
+        Constraint::Percentage(28),
+        Constraint::Min(12),
+        Constraint::Length(6),
+    ]
+}
+
+/// Map a physical row in the mail pane to the same projected message used
+/// by the renderer, including the second row of attachment-bearing mail.
+pub(crate) fn message_mouse_delta(app: &App, area: Rect, row: u16) -> Option<isize> {
+    message_mouse_row(app, area, row).map(|(delta, _, _)| delta)
+}
+
+fn message_mouse_row(app: &App, area: Rect, row: u16) -> Option<(isize, usize, bool)> {
+    let account = app.account()?;
+    if account.search_editing || row < area.y || row >= area.bottom() {
+        return None;
+    }
+    let visible = account.visible_message_indices_shared();
+    let current = visible
+        .iter()
+        .position(|&index| index == account.message_index)
+        .unwrap_or(0);
+    let row_height = |index: usize| {
+        let message = &account.messages[index];
+        if message.has_attachment(account.bodies.get(&message.id)) {
+            2
+        } else {
+            1
+        }
+    };
+    let (start, end) = message_list_viewport(
+        &visible,
+        account.message_view_offset,
+        current,
+        usize::from(area.height),
+        row_height,
+    );
+    let mut offset = usize::from(row - area.y);
+    for (position, &index) in visible.iter().enumerate().take(end).skip(start) {
+        let height = row_height(index);
+        if offset < height {
+            return Some((position as isize - current as isize, position, offset == 0));
+        }
+        offset -= height;
+    }
+    None
+}
+
+pub(crate) fn thread_arrow_at(app: &App, area: Rect, column: u16, row: u16) -> bool {
+    let Some((_, position, true)) = message_mouse_row(app, area, row) else {
+        return false;
+    };
+    let Some(account) = app.account() else {
+        return false;
+    };
+    let visible = account.visible_message_indices_shared();
+    let columns = Layout::horizontal(mail_columns(visible.len()))
+        .spacing(1)
+        .split(area);
+    let subject = columns[3];
+    column == subject.x
+        && subject.width >= 3
+        && account
+            .inline_thread_rows_shared()
+            .get(position)
+            .is_some_and(|(index, marker)| {
+                visible.get(position) == Some(index)
+                    && matches!(
+                        marker,
+                        crate::threading::ThreadRow::Collapsed(_)
+                            | crate::threading::ThreadRow::Expanded(_)
+                    )
+            })
 }
 
 /// Positions are indices in the filtered/sorted view, not message IDs.

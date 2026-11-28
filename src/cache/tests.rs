@@ -1839,9 +1839,9 @@ fn navigation_and_rotating_inline_bodies_never_rewrite_mailbox_shards() {
     flush_cache_changes(&path, &mut stored, &pending, &store, &mut dirty);
     assert!(!dirty.is_dirty());
     let after = committed_shards(&path);
-    assert_ne!(after["INBOX"], shards["INBOX"]);
+    assert_eq!(after["INBOX"], shards["INBOX"]);
     assert_eq!(after["Sent"], shards["Sent"]);
-    assert!(!shards["INBOX"].exists());
+    assert_eq!(committed_pages(&path, "INBOX").len(), 1);
     let reloaded = read_snapshot(&path).unwrap();
     assert!(!reloaded.folders["INBOX"].messages[0].unread());
     assert_eq!(reloaded.deferred_seen.len(), 1);
@@ -2316,4 +2316,131 @@ fn removing_mailbox_reclaims_its_base_and_all_pages() {
     assert!(pages.iter().all(|page| !page.exists()));
     assert_eq!(committed_shards(&path)["Sent"], base["Sent"]);
     assert_eq!(read_snapshot(&path).unwrap().folders, stored.folders);
+}
+
+#[test]
+fn flag_revisions_coalesce_and_preserve_warm_bodies_across_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("index.json");
+    let writer = test_cache_writer(path.clone());
+    let mut initial = folder(41, 20);
+    initial.thread_messages.push(summary(41, 50));
+    let id = initial.messages[0].id.clone();
+    initial
+        .bodies
+        .insert(id.clone(), body(id, &"a".repeat(100 * 1024)));
+    writer.send(Change::Folder("INBOX".into(), initial));
+    drop(writer);
+    let base = committed_shards(&path);
+    let original = fs::read(&base["INBOX"]).unwrap();
+    let (mut stored, mut dirty) = index_store::load(&path).unwrap();
+    let mut next = stored.folders["INBOX"].clone();
+    next.messages[0]
+        .flags
+        .set(crate::model::MessageFlags::SEEN, true);
+    assert!(apply_tracked(
+        &mut stored,
+        Change::Folder("INBOX".into(), next),
+        &mut dirty
+    ));
+    let mut next = stored.folders["INBOX"].clone();
+    next.messages[0]
+        .flags
+        .set(crate::model::MessageFlags::SEEN, false);
+    next.thread_messages[0]
+        .flags
+        .set(crate::model::MessageFlags::FLAGGED, true);
+    let id = next.messages[1].id.clone();
+    next.bodies
+        .insert(id.clone(), body(id, "new offline preview"));
+    assert!(apply_tracked(
+        &mut stored,
+        Change::Folder("INBOX".into(), next),
+        &mut dirty
+    ));
+    dirty.flush(&path, &stored).unwrap();
+    assert_eq!(committed_shards(&path), base);
+    assert_eq!(fs::read(&base["INBOX"]).unwrap(), original);
+    let revisions = committed_pages(&path, "INBOX");
+    assert_eq!(revisions.len(), 1);
+    assert!(
+        revisions[0]
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("flag-")
+    );
+    assert!(fs::metadata(&revisions[0]).unwrap().len() < 4096);
+    assert_eq!(read_snapshot(&path).unwrap().folders, stored.folders);
+    // A subsequent append can build on the flag revision.
+    let (mut stored, mut dirty) = index_store::load(&path).unwrap();
+    let mut next = stored.folders["INBOX"].clone();
+    next.messages.push(summary(41, 21));
+    next.next_page_offset = 21;
+    assert!(apply_tracked(
+        &mut stored,
+        Change::Folder("INBOX".into(), next),
+        &mut dirty
+    ));
+    dirty.flush(&path, &stored).unwrap();
+    assert_eq!(committed_pages(&path, "INBOX").len(), 2);
+    assert_eq!(read_snapshot(&path).unwrap().folders, stored.folders);
+}
+
+#[test]
+fn repeated_flag_revisions_compact_at_shared_revision_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("index.json");
+    let writer = test_cache_writer(path.clone());
+    writer.send(Change::Folder("INBOX".into(), folder(41, 20)));
+    drop(writer);
+    let (mut stored, mut dirty) = index_store::load(&path).unwrap();
+    let base = committed_shards(&path);
+    for n in 0..=index_store::MAX_PAGE_REVISIONS {
+        let mut next = stored.folders["INBOX"].clone();
+        let seen = next.messages[0].unread();
+        next.messages[0]
+            .flags
+            .set(crate::model::MessageFlags::SEEN, seen);
+        assert!(apply_tracked(
+            &mut stored,
+            Change::Folder("INBOX".into(), next),
+            &mut dirty
+        ));
+        dirty.flush(&path, &stored).unwrap();
+        assert_eq!(read_snapshot(&path).unwrap().folders, stored.folders);
+        assert_eq!(
+            committed_pages(&path, "INBOX").len(),
+            (n + 1) % (index_store::MAX_PAGE_REVISIONS + 1)
+        );
+    }
+    assert!(!base["INBOX"].exists());
+}
+
+#[test]
+fn nearest_body_walk_matches_previous_stable_sort() {
+    let messages = (1..=450).map(|uid| summary(41, uid)).collect::<Vec<_>>();
+    let bodies = messages
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 3 == 0)
+        .map(|(_, message)| (message.id.clone(), body(message.id.clone(), "preview")))
+        .collect::<HashMap<_, _>>();
+    for selected in [0, 1, 200, 399, 400, 449, usize::MAX] {
+        let mut positions = (0..MAX_MESSAGES_PER_FOLDER).collect::<Vec<_>>();
+        positions.sort_by_key(|index| index.abs_diff(selected));
+        let expected = positions
+            .into_iter()
+            .map(|index| &messages[index].id)
+            .filter(|id| bodies.contains_key(*id))
+            .take(MAX_BODIES_PER_FOLDER)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            eligible_body_ids_near(&messages, &bodies, selected),
+            expected
+        );
+    }
+    assert!(eligible_body_ids_near(&[], &bodies, 0).is_empty());
 }

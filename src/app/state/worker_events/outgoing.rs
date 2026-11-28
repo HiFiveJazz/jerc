@@ -23,7 +23,12 @@ impl App {
                 // mailbox, which clears the visible pending_seen map. Its
                 // journal record is still correlated by the request ID.
                 let matches_visible = account.pending_seen.get(&id) == Some(&event.request_id);
+                let matches_count = account
+                    .pending_seen_counts
+                    .get(&event.request_id)
+                    .is_some_and(|(_, pending, desired)| pending == &id && *desired == seen);
                 if !matches_visible
+                    && !matches_count
                     && !account
                         .inflight_deferred_seen
                         .get(&event.request_id)
@@ -35,6 +40,7 @@ impl App {
                     account.pending_seen.remove(&id);
                 }
                 if let Some(sent) = account.inflight_deferred_seen.remove(&event.request_id) {
+                    account.queue_count_reconciliation(&sent.mailbox);
                     // The user may have toggled again while the write was in
                     // flight; keep that newer preference queued for replay.
                     if let Some(position) = account.deferred_seen.iter().position(|entry| {
@@ -46,18 +52,41 @@ impl App {
                         account.deferred_seen.remove(position);
                         account.persist_deferred_seen();
                     }
-                    if account.current_mailbox.as_deref() == Some(sent.mailbox.as_str()) {
+                    if account.current_mailbox.as_deref() == Some(sent.mailbox.as_str())
+                        && account.imap_uid_validity(&sent.mailbox) == Some(sent.validity)
+                    {
+                        account.overlay_seen_flag(&sent.id, sent.seen);
                         account.overlay_deferred_seen();
                         account.persist_current_cache();
                     }
                     account.pump_deferred_seen();
                 } else {
-                    account.apply_seen_flag(&id, seen);
-                    account.persist_current_cache();
+                    let source = account
+                        .pending_seen_counts
+                        .remove(&event.request_id)
+                        .map(|(mailbox, _, _)| mailbox)
+                        .or_else(|| account.current_mailbox.clone().filter(|_| matches_visible));
+                    if let Some(source) = source {
+                        account.queue_count_reconciliation(&source);
+                        if account.current_mailbox.as_deref() == Some(source.as_str()) {
+                            account.overlay_seen_flag(&id, seen);
+                            account.persist_current_cache();
+                        }
+                    }
                     account.persist_mailboxes();
                 }
+                if account.jmap {
+                    // Seen is shared by all JMAP mailbox memberships.
+                    account.pending_account_refresh = true;
+                }
+                Self::pump_mailbox_status(account);
             }
-            WorkerEventKind::MutationComplete => {
+            kind @ (WorkerEventKind::MutationComplete | WorkerEventKind::MutationMoved { .. }) => {
+                let receipt = match kind {
+                    WorkerEventKind::MutationMoved { receipt } => receipt,
+                    _ => None,
+                };
+                account.finish_mail_undo(event.request_id, receipt);
                 let destination = account
                     .inflight_deferred_mutations
                     .get(&event.request_id)
@@ -85,6 +114,9 @@ impl App {
                     self.status = StatusLine::temporary(message, Duration::from_secs(2));
                 }
                 account.pump_deferred_mutations();
+                if account.jmap {
+                    account.pending_account_refresh = true;
+                }
                 Self::pump_mailbox_status(account);
             }
             WorkerEventKind::DraftSaveFailed { mailbox, error } => {

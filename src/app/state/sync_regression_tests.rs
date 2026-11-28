@@ -1806,6 +1806,73 @@ fn independent_inline_expansions_and_child_collapse_keep_other_rows() {
 }
 
 #[test]
+fn browser_upper_o_expands_all_known_threads_then_collapses_them() {
+    use crate::threading::ThreadRow::*;
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    let account = &mut app.accounts[0];
+    account.messages = vec![
+        inline_message(10, "A reply", Some("a")),
+        inline_message(9, "B reply", Some("b")),
+        inline_message(8, "A root", Some("a")),
+        inline_message(7, "Other", None),
+        inline_message(6, "B root", Some("b")),
+    ];
+    app.focus = Focus::Messages;
+    let key = |modifiers| KeyEvent::new(KeyCode::Char('O'), modifiers);
+    // Start from a mixed state and ensure expanding all performs no discovery.
+    app.accounts[0]
+        .expanded_threads
+        .insert(MessageId("imap-uid:81:10".into()));
+    app.handle_key(key(KeyModifiers::SHIFT));
+    assert_eq!(
+        app.accounts[0].inline_thread_rows(),
+        vec![
+            (0, Expanded(2)),
+            (2, Child { last: true }),
+            (1, Expanded(2)),
+            (4, Child { last: true }),
+            (3, Plain),
+        ]
+    );
+    assert!(app.accounts[0].inline_thread_requests.is_empty());
+    app.accounts[0].message_index = 4;
+    app.preview_split = true;
+    app.handle_key(key(KeyModifiers::NONE));
+    assert_eq!(
+        app.accounts[0].inline_thread_rows(),
+        vec![(0, Collapsed(2)), (1, Collapsed(2)), (3, Plain)]
+    );
+    assert_eq!(app.accounts[0].message_index, 1);
+    assert!(app.accounts[0].threading_enabled);
+    app.message_open = true;
+    app.focus = Focus::Preview;
+    // In the full reader O still opens original HTML, not threads.
+    app.handle_key(key(KeyModifiers::SHIFT));
+    assert!(app.status.text.contains("HTML original"));
+    assert!(app.accounts[0].expanded_threads.is_empty());
+    app.message_open = false;
+    app.focus = Focus::Messages;
+    app.toggle_native_threads();
+    app.handle_key(key(KeyModifiers::SHIFT));
+    assert!(!app.accounts[0].threading_enabled);
+    assert!(app.accounts[0].expanded_threads.is_empty());
+}
+
+#[test]
+fn browser_upper_o_cancels_pending_single_thread_discovery() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    let _ = cached_message(&mut app);
+    app.focus = Focus::Messages;
+    app.open_native_thread();
+    assert!(!app.accounts[0].inline_thread_requests.is_empty());
+    app.handle_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT));
+    assert!(app.accounts[0].inline_thread_requests.is_empty());
+    assert!(app.accounts[0].expanded_threads.is_empty());
+}
+
+#[test]
 fn native_discovery_preserves_cached_rows_bodies_and_regular_pagination() {
     let (_root, mut app, _rx) = fixture();
     online(&mut app);
@@ -2362,4 +2429,209 @@ fn postponed_partial_forward_retains_original_baseline_for_safe_merge() {
     App::merge_prepared_compose(&mut recovered, prepared, &pending);
     assert!(recovered.body.starts_with("My unsent work"));
     assert!(recovered.body.contains("forwarded text"));
+}
+
+#[test]
+fn replayed_seen_flags_do_not_change_server_mailbox_counts() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    let id = cached_message(&mut app);
+    let account = &mut app.accounts[0];
+    account.capabilities = None;
+    account.unverified_mailboxes.insert("INBOX".into());
+    account.mailboxes[0].total = 5_000;
+    account.mailboxes[0].unread = 350;
+    assert!(account.request_seen(id.clone(), true));
+    assert_eq!(account.mailboxes[0].unread, 349);
+    assert_eq!(account.server_count_snapshot()[0].unread, 350);
+
+    // A refresh or a later page may carry the original server flag again.
+    // Reapplying the same journal preference must not subtract another one.
+    for _ in 0..3 {
+        account.messages[0].flags.set(MessageFlags::SEEN, false);
+        account.overlay_deferred_seen();
+        assert!(!account.messages[0].unread());
+        assert_eq!(account.mailboxes[0].unread, 349);
+    }
+    assert!(account.request_seen(id, false));
+    assert_eq!(account.mailboxes[0].unread, 350);
+    assert_eq!(account.server_count_snapshot()[0].unread, 350);
+}
+
+#[test]
+fn stale_status_cannot_overwrite_optimistic_seen_count() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    let id = cached_message(&mut app);
+    let account = &mut app.accounts[0];
+    account.capabilities = None; // Only inject correlated events in this test.
+    account.mailboxes[0].total = 5_000;
+    account.mailboxes[0].unread = 350;
+    account.status_requests.start(
+        80_001,
+        StatusRequest {
+            name: "INBOX".into(),
+            reason: StatusReason::Refresh,
+        },
+    );
+    account.apply_seen_flag(&id, true);
+    app.handle_worker_event(event(
+        80_001,
+        WorkerEventKind::MailboxStatus {
+            name: "INBOX".into(),
+            total: 5_000,
+            unread: 350,
+            inbox: None,
+        },
+    ));
+    assert_eq!(app.accounts[0].mailboxes[0].unread, 349);
+    assert_eq!(app.accounts[0].server_count_snapshot()[0].unread, 350);
+
+    // A new, post-mutation server observation replaces the estimate, even
+    // if another client changed more flags than our one local operation.
+    app.accounts[0].status_requests.start(
+        80_002,
+        StatusRequest {
+            name: "INBOX".into(),
+            reason: StatusReason::Reconcile,
+        },
+    );
+    app.handle_worker_event(event(
+        80_002,
+        WorkerEventKind::MailboxStatus {
+            name: "INBOX".into(),
+            total: 5_000,
+            unread: 340,
+            inbox: None,
+        },
+    ));
+    let account = &app.accounts[0];
+    assert_eq!(account.mailboxes[0].unread, 340);
+    assert_eq!(account.server_count_snapshot()[0].unread, 340);
+    assert!(account.count_baselines.is_empty());
+}
+
+#[test]
+fn pending_seen_ack_reconciles_original_folder_after_navigation() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    let id = cached_message(&mut app);
+    let account = &mut app.accounts[0];
+    account.capabilities = None;
+    account.mailboxes[0].total = 500;
+    account.mailboxes[0].unread = 50;
+    account
+        .pending_seen_counts
+        .insert(80_003, ("INBOX".into(), id.clone(), true));
+    account.apply_seen_flag(&id, true);
+    account.current_mailbox = Some("Sent".into());
+    account.pending_seen.clear();
+    account.messages[0].flags.set(MessageFlags::SEEN, false);
+    app.handle_worker_event(event(
+        80_003,
+        WorkerEventKind::SeenChanged { id, seen: true },
+    ));
+    let account = &app.accounts[0];
+    assert!(account.pending_seen_counts.is_empty());
+    assert!(account.messages[0].unread()); // ACK is not for this folder.
+    assert_eq!(account.mailboxes[0].unread, 49);
+    assert_eq!(account.server_count_snapshot()[0].unread, 50);
+}
+
+#[test]
+fn mailbox_list_and_status_preserve_pending_local_count_until_reconciliation() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    let id = cached_message(&mut app);
+    let account = &mut app.accounts[0];
+    account.capabilities = None;
+    account.unverified_mailboxes.insert("INBOX".into());
+    account.mailboxes[0].total = 500;
+    account.mailboxes[0].unread = 50;
+    let server = account.mailboxes[0].clone();
+    assert!(account.request_seen(id, true));
+    account.reconcile_mailbox_list(vec![server]);
+    assert_eq!(account.mailboxes[0].unread, 49);
+    account.status_requests.start(
+        80_004,
+        StatusRequest {
+            name: "INBOX".into(),
+            reason: StatusReason::Reconcile,
+        },
+    );
+    app.handle_worker_event(event(
+        80_004,
+        WorkerEventKind::MailboxStatus {
+            name: "INBOX".into(),
+            total: 500,
+            unread: 50,
+            inbox: None,
+        },
+    ));
+    assert_eq!(app.accounts[0].mailboxes[0].unread, 49);
+    assert!(!app.accounts[0].status_requests.busy());
+    app.accounts[0].deferred_seen.clear();
+    app.accounts[0].status_requests.start(
+        80_005,
+        StatusRequest {
+            name: "INBOX".into(),
+            reason: StatusReason::Reconcile,
+        },
+    );
+    app.handle_worker_event(event(
+        80_005,
+        WorkerEventKind::MailboxStatus {
+            name: "INBOX".into(),
+            total: 500,
+            unread: 49,
+            inbox: None,
+        },
+    ));
+    assert_eq!(app.accounts[0].mailboxes[0].unread, 49);
+    assert!(app.accounts[0].count_baselines.is_empty());
+}
+
+#[test]
+fn unchanged_status_does_not_request_frame_but_completes_request() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    // Isolate dispatch from real worker requests.
+    app.accounts[0].capabilities = None;
+    for (request_id, unread, redraw) in [(90_001, 1, false), (90_002, 0, true)] {
+        app.accounts[0].status_requests.start(
+            request_id,
+            StatusRequest {
+                name: "INBOX".into(),
+                reason: StatusReason::Reconcile,
+            },
+        );
+        assert_eq!(
+            app.handle_worker_event_redraw(event(
+                request_id,
+                WorkerEventKind::MailboxStatus {
+                    name: "INBOX".into(),
+                    total: 1,
+                    unread,
+                    inbox: None,
+                }
+            )),
+            redraw
+        );
+        assert!(!app.accounts[0].status_requests.busy());
+        assert_eq!(app.accounts[0].mailboxes[0].unread, unread);
+    }
+}
+
+#[test]
+fn stale_worker_and_image_completions_do_not_request_frames() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    let stale_generation = app.accounts[0].foreground_generation.wrapping_add(1);
+    assert!(!app.handle_foreground_worker_event(stale_generation, error(90_003, "stale")));
+    assert!(
+        !app.handle_mail_image_event(crate::mail_image::MailImageEvent {
+            source: "https://example.invalid/stale.png".into(),
+            result: Err("stale".into()),
+        })
+    );
 }

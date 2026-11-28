@@ -39,6 +39,74 @@ pub(super) fn run_worker(
             break;
         }
 
+        // Preserve ordering around navigation, other writes and toggles. The
+        // UI still gets one completion per original request, so journal and
+        // optimistic count reconciliation do not need a second protocol.
+        if let ActionKind::SetSeen { mailbox, seen, .. } = &action.kind {
+            let ids = seen_batch_ids(&action, &pending);
+            if ids.len() > 1 {
+                let started = Instant::now();
+                let queue_wait = action.queued_at.elapsed();
+                if let Some(result) = backend.set_seen_batch(mailbox, &ids, *seen) {
+                    let result = result
+                        .and_then(|confirmed| {
+                            anyhow::ensure!(
+                                confirmed.len() == ids.len(),
+                                "invalid Seen batch reply"
+                            );
+                            Ok(confirmed)
+                        })
+                        .map_err(WorkerError::from_error);
+                    let ok = result
+                        .as_ref()
+                        .is_ok_and(|confirmed| confirmed.iter().all(|&confirmed| confirmed));
+                    crate::perf::record(
+                        "worker_set_seen_batch",
+                        Some(queue_wait),
+                        started.elapsed(),
+                        ok,
+                    );
+                    let mut requests = Vec::with_capacity(ids.len());
+                    requests.push(action.id);
+                    requests.extend(
+                        (1..ids.len()).map(|_| pending.pop_front().expect("batched request").id),
+                    );
+                    for (index, (request_id, id)) in requests.into_iter().zip(ids).enumerate() {
+                        if active_generation.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        let kind = match &result {
+                            Ok(confirmed) if confirmed[index] => {
+                                WorkerEventKind::SeenChanged { id, seen: *seen }
+                            }
+                            Ok(_) => WorkerEventKind::Error(WorkerError::from_error(
+                                crate::backend::BackendError::new(
+                                    crate::backend::ErrorKind::PartialMutation,
+                                    "server rejected a Seen update; refresh to reconcile",
+                                )
+                                .into(),
+                            )),
+                            Err(error) => WorkerEventKind::Error(error.clone()),
+                        };
+                        if runtime_tx
+                            .send(RuntimeEvent::ForegroundWorker {
+                                generation,
+                                event: WorkerEvent {
+                                    account,
+                                    request_id,
+                                    kind,
+                                },
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
         // A blocked IMAP operation can delay subsequent queued work even while
         // the UI is responsive. Record queue time separately from execution.
         let queue_wait = action.queued_at.elapsed();
@@ -67,7 +135,9 @@ pub(super) fn run_worker(
             ActionKind::ExportRaw { .. } => "worker_export_raw",
             ActionKind::SetSeen { .. } => "worker_set_seen",
             ActionKind::Delete { .. } | ActionKind::DeleteMany { .. } => "worker_delete",
-            ActionKind::Move { .. } | ActionKind::MoveMany { .. } => "worker_move",
+            ActionKind::Move { .. } | ActionKind::MoveMany { .. } | ActionKind::UndoMove { .. } => {
+                "worker_move"
+            }
             ActionKind::ArchiveMany { .. } | ActionKind::UnarchiveMany { .. } => "worker_archive",
             ActionKind::Send { .. } => "worker_send",
             ActionKind::SaveDraft { .. } => "worker_save_draft",
@@ -136,7 +206,7 @@ pub(super) fn run_worker(
                 })
             }
             ActionKind::DiscoverThread { name, view, cached_ids, limit } => Ok(discover_thread(backend, name, &view, &cached_ids, limit)),
-            ActionKind::FetchBody { mailbox, id, html_width } => Ok(match backend.fetch_body(&mailbox, &id) {
+            ActionKind::FetchBody { mailbox, id, size_hint, html_width } => Ok(match backend.fetch_body_sized(&mailbox, &id, size_hint) {
                 Ok(mut body) => {
                     if let Some(width) = html_width {
                         crate::mail::layout_message_html(&mut body, width);
@@ -174,9 +244,17 @@ pub(super) fn run_worker(
                 attachment_event(backend, &mailbox, &id, cache.as_ref()),
             ActionKind::RemoteAttachment { mailbox, job } => Ok(WorkerEventKind::RemoteAttachmentCompleted(
                 download_attachment_job(backend, &mailbox, job).map_err(|e| format!("{e:#}")))),
-            ActionKind::ExportRaw { mailbox, id, path } =>
-                write_export_stream(&path, |output| backend.export_raw_into(&mailbox, &id, output))
-                    .map(|()| WorkerEventKind::MessageExported { path }),
+            ActionKind::ExportRaw { mailbox, id, path, cache, cache_only, keepalive: _keepalive } =>
+                write_export_stream(&path, |output| {
+                    if let Ok(raw) = cached_compose_raw(&mailbox, &id, cache.as_ref()) {
+                        output.write_all(&raw)?;
+                        return Ok(());
+                    }
+                    if cache_only {
+                        anyhow::bail!("original MIME not cached; reconnect and retry");
+                    }
+                    backend.export_raw_into(&mailbox, &id, output)
+                }).map(|()| WorkerEventKind::MessageExported { path }),
             ActionKind::SetSeen { mailbox, id, seen } => backend
                 .set_seen(&mailbox, &id, seen)
                 .map(|()| WorkerEventKind::SeenChanged { id, seen }),
@@ -190,11 +268,13 @@ pub(super) fn run_worker(
                 .move_to(&source, &destination, &id)
                 .map(|()| WorkerEventKind::MutationComplete),
             ActionKind::MoveMany { source, destination, ids } => backend
-                .move_many(&source, &destination, &ids)
-                .map(|()| WorkerEventKind::MutationComplete),
+                .move_many_with_undo(&source, &destination, &ids)
+                .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
             ActionKind::ArchiveMany { source, destination, ids } => backend
-                .archive_many(&source, &destination, &ids)
-                .map(|()| WorkerEventKind::MutationComplete),
+                .archive_many_with_undo(&source, &destination, &ids)
+                .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
+            ActionKind::UndoMove { receipt } => backend.undo_move(&receipt)
+                .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
             ActionKind::UnarchiveMany { source, destination, ids } => backend
                 .unarchive_many(&source, &destination, &ids)
                 .map(|()| WorkerEventKind::MutationComplete),
@@ -313,6 +393,34 @@ pub(super) fn run_worker(
             break;
         }
     }
+}
+
+/// Only consecutive, distinct IDs with the same mailbox and desired flag
+/// can be combined. An opposite toggle or another operation is a barrier.
+fn seen_batch_ids(action: &Action, pending: &VecDeque<Action>) -> Vec<MessageId> {
+    let ActionKind::SetSeen { mailbox, id, seen } = &action.kind else {
+        return Vec::new();
+    };
+    if !matches!(pending.front().map(|next| &next.kind), Some(ActionKind::SetSeen {
+        mailbox: next_mailbox, id: next_id, seen: next_seen
+    }) if next_mailbox == mailbox && next_seen == seen && next_id != id)
+    {
+        return Vec::new();
+    }
+    let mut ids = vec![id.clone()];
+    for next in pending.iter().take(127) {
+        match &next.kind {
+            ActionKind::SetSeen {
+                mailbox: next_mailbox,
+                id,
+                seen: next_seen,
+            } if next_mailbox == mailbox && next_seen == seen && !ids.contains(id) => {
+                ids.push(id.clone())
+            }
+            _ => break,
+        }
+    }
+    ids
 }
 
 /// Drop obsolete navigation, preserving the relative order of mutations and
@@ -488,5 +596,33 @@ pub(super) fn discover_thread(
             }
         }
         Err(_) => WorkerEventKind::ThreadDiscoveryFailed,
+    }
+}
+
+#[cfg(test)]
+mod seen_batch_tests {
+    use super::*;
+
+    #[test]
+    fn seen_batch_stops_at_opposite_flag_and_other_mailbox() {
+        let seen = |mailbox: &str, id: &str, seen| {
+            Action::new(ActionKind::SetSeen {
+                mailbox: mailbox.into(),
+                id: MessageId(id.into()),
+                seen,
+            })
+        };
+        let first = seen("INBOX", "1", true);
+        let pending = VecDeque::from([
+            seen("INBOX", "2", true),
+            seen("INBOX", "1", false),
+            seen("INBOX", "3", true),
+        ]);
+        assert_eq!(
+            seen_batch_ids(&first, &pending),
+            vec![MessageId("1".into()), MessageId("2".into())]
+        );
+        let pending = VecDeque::from([seen("Archive", "2", true)]);
+        assert!(seen_batch_ids(&first, &pending).is_empty());
     }
 }

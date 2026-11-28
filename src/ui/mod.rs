@@ -8,11 +8,35 @@ pub(crate) const NOTICE_HAZARD_ICON: &str = "!";
 
 mod render;
 
+/// Only visible mouse hit rectangles are retained, never message bodies.
+#[derive(Debug, Default)]
+pub(crate) struct ReaderMouseLinks {
+    pub(crate) active: bool,
+    pub(crate) layout_fingerprint: u64,
+    pub context: Option<(
+        usize,
+        crate::model::MessageId,
+        bool,
+        u16,
+        ratatui::layout::Rect,
+    )>,
+    pub hits: Vec<(ratatui::layout::Rect, usize, usize)>,
+    pub text_hits: Vec<(ratatui::layout::Rect, crate::app::ReaderPosition)>,
+}
+
 pub use render::draw;
+pub(crate) use render::send_review_mouse_position;
+pub(crate) use render::{
+    compose_mouse_field, confirmation_mouse_key, contact_suggestion_mouse, help_mouse_entry,
+    message_mouse_delta, thread_arrow_at,
+};
 
 /// Mailbox width in terminal cells. Keep at least 32 cells for the message
 /// list, even on small terminals. Used by rendering and mouse hit testing.
 pub(crate) fn mailbox_column_width(total: u16, percent: u16) -> u16 {
+    if percent == 0 {
+        return 0;
+    }
     if total <= 34 {
         return total.saturating_sub(1);
     }
@@ -139,6 +163,8 @@ mod layout_tests {
     use super::*;
     #[test]
     fn sidebar_is_narrower_by_default_and_bounded() {
+        assert_eq!(mailbox_column_width(120, 0), 0);
+        assert_eq!(mailbox_column_width(24, 0), 0);
         assert_eq!(mailbox_column_width(120, 22), 26);
         assert_eq!(mailbox_column_width(120, 1), 14);
         assert_eq!(mailbox_column_width(120, 90), 60);

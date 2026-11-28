@@ -123,9 +123,23 @@ impl AccountState {
         }
     }
 
+    /// Never persist an optimistic count as if it were a server observation.
+    /// The Seen/mutation journals and undo checkpoint own pending operations.
+    pub(super) fn server_count_snapshot(&self) -> Vec<Mailbox> {
+        let mut snapshot = self.mailboxes.clone();
+        for mailbox in &mut snapshot {
+            if let Some(&(total, unread)) = self.count_baselines.get(&mailbox.name) {
+                mailbox.total = total;
+                mailbox.unread = unread;
+                mailbox.counts_known = true;
+            }
+        }
+        snapshot
+    }
+
     pub(super) fn persist_mailboxes(&self) {
         if let Some(writer) = &self.cache_writer {
-            writer.send(cache::Change::Mailboxes(self.mailboxes.clone()));
+            writer.send(cache::Change::Mailboxes(self.server_count_snapshot()));
         }
     }
 

@@ -116,12 +116,14 @@ pub(super) fn flush_cache_changes(
     body_store: &BodyStore,
     index_dirty: &mut IndexCheckpoint,
 ) -> usize {
-    let bodies = if let Ok(mut changes) = pending.lock() {
-        changes.drain_tracked(stored, index_dirty);
-        changes.drain_bodies()
-    } else {
-        Vec::new()
-    };
+    // Take the bounded batch under the lock; compare headers and bodies
+    // outside it so the UI can enqueue newer changes without waiting.
+    let mut changes = pending
+        .lock()
+        .map(|mut changes| std::mem::take(&mut *changes))
+        .unwrap_or_default();
+    changes.drain_tracked(stored, index_dirty);
+    let bodies = changes.drain_bodies();
     if index_dirty.is_dirty() {
         let _ = index_dirty.flush(path, stored);
     }

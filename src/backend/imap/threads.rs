@@ -135,6 +135,10 @@ pub(super) fn references_groups(lines: &[&str]) -> Result<Vec<Vec<u32>>> {
 /// Only accept FETCH records containing exactly the two requested numeric
 /// fields. Unsolicited flag-only updates are ignored, never used as IDs.
 pub(super) fn gmail_groups(lines: &[&str]) -> Result<HashMap<u64, Vec<u32>>> {
+    gmail_numeric_groups(lines, "X-GM-THRID")
+}
+
+pub(super) fn gmail_numeric_groups(lines: &[&str], field: &str) -> Result<HashMap<u64, Vec<u32>>> {
     let mut groups = HashMap::<u64, Vec<u32>>::new();
     let mut seen = HashSet::new();
     for line in lines {
@@ -145,7 +149,7 @@ pub(super) fn gmail_groups(lines: &[&str]) -> Result<HashMap<u64, Vec<u32>>> {
         if words.len() < 3
             || words[0] != "*"
             || !words[2].eq_ignore_ascii_case("FETCH")
-            || !words.iter().any(|w| w.eq_ignore_ascii_case("X-GM-THRID"))
+            || !words.iter().any(|w| w.eq_ignore_ascii_case(field))
         {
             continue;
         }
@@ -158,7 +162,7 @@ pub(super) fn gmail_groups(lines: &[&str]) -> Result<HashMap<u64, Vec<u32>>> {
         for pair in words[3..].as_chunks::<2>().0 {
             if pair[0].eq_ignore_ascii_case("UID") {
                 uid = Some(pair[1].parse::<u32>()?);
-            } else if pair[0].eq_ignore_ascii_case("X-GM-THRID") {
+            } else if pair[0].eq_ignore_ascii_case(field) {
                 thread = Some(pair[1].parse::<u64>()?);
             } else {
                 anyhow::bail!("unexpected Gmail thread field");
@@ -205,9 +209,186 @@ pub(super) fn search_uids(lines: &[&str]) -> Result<Vec<u32>> {
     Ok(ids)
 }
 
+/// FETCH UID X-GM-MSGID X-GM-LABELS. Labels are data, not commands.
+/// Reject literals/unknown fields rather than infer a partial label snapshot.
+pub(super) fn gmail_label_snapshot(
+    lines: &[&str],
+    requested: &HashSet<u32>,
+) -> Result<Vec<(u64, Vec<String>)>> {
+    #[derive(PartialEq, Eq)]
+    enum Token {
+        Open,
+        Close,
+        Atom(String),
+        Quoted(String),
+    }
+    let mut result = Vec::new();
+    let mut seen_uids = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    for line in lines {
+        if !line
+            .split_ascii_whitespace()
+            .nth(2)
+            .is_some_and(|s| s.eq_ignore_ascii_case("FETCH"))
+            || !line.to_ascii_uppercase().contains("X-GM-LABELS")
+        {
+            continue;
+        }
+        let mut tokens = Vec::new();
+        let mut input = line.chars().peekable();
+        while let Some(ch) = input.next() {
+            match ch {
+                ' ' | '\t' => continue,
+                '(' => tokens.push(Token::Open),
+                ')' => tokens.push(Token::Close),
+                '"' => {
+                    let mut label = String::new();
+                    loop {
+                        let ch = input.next().context("unterminated Gmail label")?;
+                        match ch {
+                            '"' => break,
+                            '\\' => {
+                                let escaped = input.next().context("invalid Gmail label escape")?;
+                                ensure!(
+                                    matches!(escaped, '"' | '\\'),
+                                    "invalid Gmail label escape"
+                                );
+                                label.push(escaped);
+                            }
+                            ch if !ch.is_control() => label.push(ch),
+                            _ => anyhow::bail!("invalid Gmail label character"),
+                        }
+                        ensure!(label.len() <= 512, "Gmail label too large");
+                    }
+                    tokens.push(Token::Quoted(label));
+                }
+                ch if !ch.is_control() && ch != '{' && ch != '}' => {
+                    let mut atom = String::from(ch);
+                    while let Some(&next) = input.peek() {
+                        if next.is_ascii_whitespace() || matches!(next, '(' | ')') {
+                            break;
+                        }
+                        ensure!(
+                            !next.is_control() && !matches!(next, '{' | '}' | '"'),
+                            "invalid Gmail label atom"
+                        );
+                        atom.push(input.next().expect("peeked character"));
+                        ensure!(atom.len() <= 512, "Gmail label atom too large");
+                    }
+                    tokens.push(Token::Atom(atom));
+                }
+                _ => anyhow::bail!("unsupported Gmail label response"),
+            }
+            ensure!(tokens.len() <= 144, "too many Gmail labels");
+        }
+        let [
+            Token::Atom(star),
+            Token::Atom(seq),
+            Token::Atom(fetch),
+            Token::Open,
+            tail @ ..,
+            Token::Close,
+        ] = tokens.as_slice()
+        else {
+            anyhow::bail!("invalid Gmail label FETCH");
+        };
+        ensure!(
+            star == "*" && seq.parse::<u32>().is_ok() && fetch.eq_ignore_ascii_case("FETCH"),
+            "invalid Gmail label FETCH prefix"
+        );
+        let mut fields = tail.iter();
+        let mut uid = None;
+        let mut global = None;
+        let mut labels = None;
+        while let Some(field) = fields.next() {
+            let Token::Atom(field) = field else {
+                anyhow::bail!("invalid Gmail label FETCH field");
+            };
+            if field.eq_ignore_ascii_case("UID") || field.eq_ignore_ascii_case("X-GM-MSGID") {
+                let Some(Token::Atom(value)) = fields.next() else {
+                    anyhow::bail!("missing Gmail message identity");
+                };
+                if field.eq_ignore_ascii_case("UID") {
+                    ensure!(
+                        uid.replace(value.parse::<u32>()?).is_none(),
+                        "duplicate Gmail UID"
+                    );
+                } else {
+                    ensure!(
+                        global.replace(value.parse::<u64>()?).is_none(),
+                        "duplicate Gmail message ID"
+                    );
+                }
+            } else if field.eq_ignore_ascii_case("X-GM-LABELS") {
+                ensure!(
+                    labels.is_none() && fields.next() == Some(&Token::Open),
+                    "invalid Gmail label list"
+                );
+                let mut list = Vec::new();
+                loop {
+                    match fields.next() {
+                        Some(Token::Atom(label) | Token::Quoted(label)) => {
+                            ensure!(
+                                !label.is_empty() && list.len() < 128 && !list.contains(label),
+                                "invalid or duplicate Gmail label"
+                            );
+                            list.push(label.clone());
+                        }
+                        Some(Token::Close) => break,
+                        _ => anyhow::bail!("unsupported Gmail label list"),
+                    }
+                }
+                list.sort_unstable();
+                labels = Some(list);
+            } else {
+                anyhow::bail!("unexpected Gmail label FETCH field");
+            }
+        }
+        let uid = uid.context("missing Gmail UID")?;
+        let global = global.context("missing Gmail message ID")?;
+        ensure!(
+            requested.contains(&uid)
+                && seen_uids.insert(uid)
+                && global != 0
+                && seen_ids.insert(global),
+            "unexpected Gmail message identity"
+        );
+        result.push((global, labels.context("missing Gmail labels")?));
+    }
+    ensure!(&seen_uids == requested, "incomplete Gmail label snapshot");
+    result.sort_unstable_by_key(|(id, _)| *id);
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gmail_label_snapshot_requires_complete_uid_identity_and_preserves_quoted_labels() {
+        let requested = HashSet::from([4]);
+        let lines =
+            [r#"* 1 FETCH (UID 4 X-GM-MSGID 99 X-GM-LABELS (\Inbox "Work (2026)" Project))"#];
+        assert_eq!(
+            gmail_label_snapshot(&lines, &requested).unwrap(),
+            vec![(
+                99u64,
+                vec![
+                    "Project".to_owned(),
+                    "Work (2026)".to_owned(),
+                    "\\Inbox".to_owned()
+                ]
+            )]
+        );
+        assert!(gmail_label_snapshot(&lines, &HashSet::from([5])).is_err());
+        assert!(
+            gmail_label_snapshot(
+                &["* 1 FETCH (UID 4 X-GM-MSGID 99 X-GM-LABELS ({8}))"],
+                &requested
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn nested_rfc_groups_and_invalid_responses() {
         assert_eq!(

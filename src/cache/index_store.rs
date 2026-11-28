@@ -1,8 +1,12 @@
 //! Independently written mailbox shards. The small manifest is the commit
 //! point for metadata, folder revisions and deferred Seen preferences.
 use super::*;
+use crate::model::MessageFlags;
 
 const SHARDED_VERSION: u8 = 2;
+// Keep the v3 manifest envelope so older builds retain the deferred Seen
+// journal. Older readers reject the unknown flag-* shard and discard only
+// that folder's disposable display cache; newer readers accept v1/v2/v3.
 const INDEX_VERSION: u8 = 3;
 // Bound startup file opens and reclaim superseded inline body data.
 pub(super) const MAX_PAGE_REVISIONS: usize = 16;
@@ -57,6 +61,30 @@ struct PageRef<'a> {
     has_more: bool,
     identity: &'a CacheIdentity,
     uid_next: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FlagFile {
+    name: String,
+    identity: CacheIdentity,
+    flags: HashMap<MessageId, MessageFlags>,
+    #[serde(default)]
+    bodies: HashMap<MessageId, Option<MessageBody>>,
+}
+
+#[derive(Serialize)]
+struct FlagRef<'a> {
+    name: &'a str,
+    identity: &'a CacheIdentity,
+    flags: &'a HashMap<MessageId, MessageFlags>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    bodies: HashMap<&'a MessageId, Option<&'a MessageBody>>,
+}
+
+#[derive(Default)]
+struct PendingFlags {
+    flags: HashMap<MessageId, MessageFlags>,
+    body_changes: HashSet<MessageId>,
 }
 
 struct PendingAppend {
@@ -257,6 +285,7 @@ fn index_lock_releases_even_with_a_duplicated_descriptor() {
 fn valid_shard_name(name: &str) -> bool {
     name.strip_prefix("folder-")
         .or_else(|| name.strip_prefix("page-"))
+        .or_else(|| name.strip_prefix("flag-"))
         .and_then(|name| name.strip_suffix(".json"))
         .is_some_and(|key| {
             !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -330,6 +359,52 @@ fn load_folder(dir: &Path, name: &str, shard: &Shard) -> Option<CachedMailbox> {
         let path = dir.join(&part.file);
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == part.bytes) {
             return None;
+        }
+        if part.file.starts_with("flag-") {
+            let mut revision = read_json::<FlagFile>(&path, part.bytes)?;
+            if revision.name != name
+                || !revision.identity.is_valid()
+                || folder.identity.as_ref() != Some(&revision.identity)
+                || revision.flags.is_empty()
+                || revision.flags.len() > MAX_MESSAGES_PER_FOLDER * 2
+                || revision.bodies.len() > MAX_MESSAGES_PER_FOLDER * 2
+                || ids.len() != folder.messages.len() + folder.thread_messages.len()
+                || !revision
+                    .flags
+                    .keys()
+                    .all(|id| revision.identity.accepts(id) && ids.contains(id))
+            {
+                return None;
+            }
+            for message in folder
+                .messages
+                .iter_mut()
+                .chain(&mut folder.thread_messages)
+            {
+                if let Some(flags) = revision.flags.remove(&message.id) {
+                    message.flags = flags;
+                }
+            }
+            if !revision.flags.is_empty() {
+                return None;
+            }
+            for (id, body) in revision.bodies {
+                if !ids.contains(&id) {
+                    return None;
+                }
+                if let Some(body) = body {
+                    if body.id != id {
+                        return None;
+                    }
+                    folder.bodies.insert(id, body);
+                } else {
+                    folder.bodies.remove(&id);
+                }
+            }
+            if folder.bodies.len() > MAX_BODIES_PER_FOLDER {
+                return None;
+            }
+            continue;
         }
         let page = read_json::<PageFile>(&path, part.bytes)?;
         if page.name != name
@@ -505,6 +580,7 @@ pub(super) struct IndexCheckpoint {
     pub(super) folders_dirty: HashSet<String>,
     committed: HashMap<String, Shard>,
     appends: HashMap<String, PendingAppend>,
+    flag_changes: HashMap<String, PendingFlags>,
     manifest_bytes: u64,
     nav_bytes: u64,
     cleaned_orphans: bool,
@@ -524,6 +600,66 @@ impl IndexCheckpoint {
         old: Option<&CachedMailbox>,
         new: &CachedMailbox,
     ) {
+        // Only reuse committed headers when every pending change is flag-only.
+        // A mixed append, reorder or identity change compacts. Changed warm
+        // bodies can travel in the same revision without copying the rest.
+        if let Some(old) = old
+            && self.committed.contains_key(name)
+            && (!self.folders_dirty.contains(name) || self.flag_changes.contains_key(name))
+            && old.identity == new.identity
+            && old.uid_next == new.uid_next
+            && old.has_more == new.has_more
+            && old.next_page_offset == new.next_page_offset
+            && new.bodies.len() <= MAX_BODIES_PER_FOLDER
+            && new.bodies.iter().all(|(id, body)| id == &body.id)
+            && old.messages.len() == new.messages.len()
+            && old.thread_messages.len() == new.thread_messages.len()
+            && old
+                .messages
+                .iter()
+                .chain(&old.thread_messages)
+                .zip(new.messages.iter().chain(&new.thread_messages))
+                .all(|(a, b)| a.headers == b.headers)
+            && {
+                let ids: HashSet<_> = new
+                    .messages
+                    .iter()
+                    .chain(&new.thread_messages)
+                    .map(|message| &message.id)
+                    .collect();
+                ids.len() == new.messages.len() + new.thread_messages.len()
+                    && old
+                        .bodies
+                        .keys()
+                        .chain(new.bodies.keys())
+                        .all(|id| ids.contains(id))
+            }
+        {
+            let changes = self.flag_changes.entry(name.to_owned()).or_default();
+            for (a, b) in old
+                .messages
+                .iter()
+                .chain(&old.thread_messages)
+                .zip(new.messages.iter().chain(&new.thread_messages))
+            {
+                if a.flags != b.flags {
+                    changes.flags.insert(b.id.clone(), b.flags);
+                }
+            }
+            changes.body_changes.extend(
+                old.bodies
+                    .keys()
+                    .chain(new.bodies.keys())
+                    .filter(|id| old.bodies.get(*id) != new.bodies.get(*id))
+                    .cloned(),
+            );
+            if !changes.flags.is_empty() {
+                self.folders_dirty.insert(name.to_owned());
+                return;
+            }
+            self.flag_changes.remove(name);
+        }
+        self.flag_changes.remove(name);
         let append = old.filter(|old| {
             self.committed.contains_key(name)
                 && (!self.folders_dirty.contains(name) || self.appends.contains_key(name))
@@ -573,6 +709,7 @@ impl IndexCheckpoint {
 
     pub(super) fn note_folder_removal(&mut self, name: String) {
         self.appends.remove(&name);
+        self.flag_changes.remove(&name);
         self.folders_dirty.insert(name);
     }
 
@@ -611,6 +748,7 @@ impl IndexCheckpoint {
                 );
                 self.committed = current;
                 self.appends.clear();
+                self.flag_changes.clear();
             }
             self.flush_manifest(path, snapshot)?;
         } else {
@@ -688,6 +826,30 @@ impl IndexCheckpoint {
                 next.remove(name);
                 continue;
             };
+            if let Some(flags) = self.flag_changes.get(name)
+                && let Some(shard) = next.get_mut(name)
+                && shard.pages.len() < MAX_PAGE_REVISIONS
+                && let Some(identity) = folder.identity.as_ref()
+            {
+                let value = FlagRef {
+                    name,
+                    identity,
+                    flags: &flags.flags,
+                    bodies: flags
+                        .body_changes
+                        .iter()
+                        .map(|id| (id, folder.bodies.get(id)))
+                        .collect(),
+                };
+                let start = Instant::now();
+                let result = stage_shard(&dir, "flag", &value);
+                crate::perf::record("cache_flag_revision", None, start.elapsed(), result.is_ok());
+                let (tmp, part) = result?;
+                staged.push((tmp, dir.join(&part.file)));
+                shard.pages.push(part);
+                appended = true;
+                continue;
+            }
             if let Some(append) = self.appends.get(name)
                 && let Some(shard) = next.get_mut(name)
                 && shard.pages.len() < MAX_PAGE_REVISIONS
@@ -708,7 +870,10 @@ impl IndexCheckpoint {
                     identity,
                     uid_next: folder.uid_next,
                 };
-                let (tmp, part) = stage_shard(&dir, "page", &value)?;
+                let start = Instant::now();
+                let result = stage_shard(&dir, "page", &value);
+                crate::perf::record("cache_page_revision", None, start.elapsed(), result.is_ok());
+                let (tmp, part) = result?;
                 staged.push((tmp, dir.join(&part.file)));
                 shard.pages.push(part);
                 appended = true;
@@ -726,7 +891,15 @@ impl IndexCheckpoint {
                     uid_next: folder.uid_next,
                 },
             };
-            let (tmp, part) = stage_shard(&dir, "folder", &value)?;
+            let start = Instant::now();
+            let result = stage_shard(&dir, "folder", &value);
+            crate::perf::record(
+                "cache_folder_snapshot",
+                None,
+                start.elapsed(),
+                result.is_ok(),
+            );
+            let (tmp, part) = result?;
             staged.push((tmp, dir.join(&part.file)));
             next.insert(
                 name.clone(),
@@ -761,6 +934,7 @@ impl IndexCheckpoint {
                 drop(staged);
                 drop(manifest);
                 self.appends.clear();
+                self.flag_changes.clear();
                 self.folders_dirty.extend(
                     self.committed
                         .iter()
@@ -822,6 +996,7 @@ impl IndexCheckpoint {
         self.metadata_dirty = false;
         self.folders_dirty.clear();
         self.appends.clear();
+        self.flag_changes.clear();
         Ok(())
     }
 }

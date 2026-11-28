@@ -93,7 +93,6 @@ impl App {
         self.attachment_files = cached.clone().unwrap_or_else(|| Arc::new(Vec::new()));
         self.attachment_marked.clear();
         self.attachment_visual_anchor = None;
-        self.attachment_save_directory = None;
         self.attachment_destination_picker = None;
         self.attachment_new_folder = None;
         self.attachment_pending_count = 0;
@@ -118,7 +117,6 @@ impl App {
         self.attachment_source = None;
         self.attachment_marked.clear();
         self.attachment_visual_anchor = None;
-        self.attachment_save_directory = None;
         self.attachment_destination_picker = None;
         self.attachment_new_folder = None;
         self.attachment_smooth_target = None;
@@ -281,7 +279,11 @@ impl App {
         {
             if crate::app::help_palette::handle_help_key(
                 key,
-                DESTINATION_HELP_ENTRIES,
+                if self.patch_dialog.is_some() {
+                    crate::app::PATCH_DIRECTORY_HELP
+                } else {
+                    DESTINATION_HELP_ENTRIES
+                },
                 &mut picker.help_query,
                 &mut picker.help_selected,
                 &mut picker.help_scroll,
@@ -354,14 +356,25 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.attachment_destination_picker = None;
-                self.queue_attachment_preview();
+                if self.patch_dialog.is_some() {
+                    self.cancel_patch_browser();
+                } else {
+                    self.queue_attachment_preview();
+                }
                 return;
             }
             KeyCode::Char('s') => {
+                if self.patch_dialog.is_some() {
+                    self.choose_patch_directory();
+                    return;
+                }
                 self.save_selected_attachments();
                 return;
             }
             KeyCode::Char('n') => {
+                if self.patch_dialog.is_some() {
+                    return;
+                }
                 self.attachment_new_folder = Some(String::new());
                 return;
             }
@@ -412,6 +425,7 @@ impl App {
         let count = picker.pending_count.max(1);
         let explicit = picker.pending_count > 0;
         picker.pending_count = 0;
+        let mut selected_directory = None;
         let result = match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 picker.move_selection(count as isize);
@@ -447,10 +461,22 @@ impl App {
                     Ok(())
                 }
             }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => {
+            KeyCode::Char('l') | KeyCode::Right => {
                 if let Some(entry) = picker.entries.get(picker.selected) {
                     if entry.is_directory {
                         picker.enter_directory(entry.path.clone())
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = picker.entries.get(picker.selected) {
+                    if entry.is_directory {
+                        selected_directory = Some(entry.path.clone());
+                        Ok(())
                     } else {
                         Ok(())
                     }
@@ -473,6 +499,15 @@ impl App {
         };
         if let Err(error) = result {
             self.status = StatusLine::error(format!("file browser: {error}"));
+            return;
+        }
+        if let Some(path) = selected_directory {
+            if self.patch_dialog.is_some() {
+                self.attachment_destination_picker = None;
+                self.choose_patch_directory_path(path);
+            } else {
+                self.save_selected_attachments_to(path);
+            }
         }
     }
 
@@ -620,7 +655,13 @@ impl App {
     /// images and spawning pdftoppm happen on a worker, never on the 100 FPS
     /// event/render thread.
     pub fn ensure_attachment_preview(&mut self, width: u16, height: u16) {
-        if !self.attachment_picker_visible || width == 0 || height == 0 {
+        if !self.attachment_picker_visible
+            || width == 0
+            || height == 0
+            || self.attachment_smooth_target.is_some()
+            || self.help_visible
+            || self.attachment_destination_picker.is_some()
+        {
             return;
         }
         let identity = (self.attachment_selection, width, height);
@@ -690,14 +731,41 @@ impl App {
         indices
     }
 
+    /// Remember only completed saves. Keep the in-memory destination even if
+    /// the config is unavailable or cannot be updated.
+    pub(super) fn remember_attachment_save_directory(
+        &mut self,
+        directory: &Path,
+    ) -> anyhow::Result<()> {
+        self.attachment_save_directory = Some(directory.to_path_buf());
+        let directory = std::path::absolute(directory)?;
+        self.attachment_save_directory = Some(directory.clone());
+        if let Some(path) = self.theme_config_path.as_deref() {
+            crate::config::save_ui_attachment_directory(path, &directory)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn prompt_attachment_save(&mut self) {
         if self.attachment_files.is_empty() {
             return;
         }
-        let directory = dirs::download_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
-        match ComposeFilePicker::open_directory_only(directory) {
+        let remembered = self
+            .attachment_save_directory
+            .as_ref()
+            .and_then(|directory| ComposeFilePicker::open_directory_only(directory.clone()).ok());
+        let picker = remembered
+            .or_else(|| {
+                dirs::download_dir()
+                    .into_iter()
+                    .chain(dirs::home_dir())
+                    .find_map(|directory| ComposeFilePicker::open_directory_only(directory).ok())
+            })
+            .map_or_else(
+                || ComposeFilePicker::open_directory_only(PathBuf::from(".")),
+                Ok,
+            );
+        match picker {
             Ok(picker) => {
                 self.attachment_preview_due = None;
                 self.attachment_destination_picker = Some(picker);
@@ -710,10 +778,17 @@ impl App {
     }
 
     pub(super) fn save_selected_attachments(&mut self) {
-        let Some(picker) = &self.attachment_destination_picker else {
+        let Some(directory) = self
+            .attachment_destination_picker
+            .as_ref()
+            .map(|picker| picker.directory.clone())
+        else {
             return;
         };
-        let directory = picker.directory.clone();
+        self.save_selected_attachments_to(directory);
+    }
+
+    pub(super) fn save_selected_attachments_to(&mut self, directory: PathBuf) {
         if !directory.is_dir() {
             self.status = StatusLine::error(format!(
                 "not an existing directory: {}",
@@ -754,6 +829,11 @@ impl App {
             }
         }
         self.attachment_destination_picker = None;
+        let preference_error = if saved > 0 {
+            self.remember_attachment_save_directory(&directory).err()
+        } else {
+            None
+        };
         if let Some(error) = first_error {
             self.status = StatusLine::error(format!("saved {saved} file(s), error: {error}"));
         } else {
@@ -763,6 +843,12 @@ impl App {
             );
             self.attachment_marked.clear();
             self.attachment_visual_anchor = None;
+        }
+        if let Some(error) = preference_error {
+            self.status = StatusLine::error(format!(
+                "{}; could not save attachment directory preference: {error:#}",
+                self.status.text
+            ));
         }
         self.queue_attachment_preview();
     }

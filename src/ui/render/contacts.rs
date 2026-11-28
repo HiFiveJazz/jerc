@@ -10,76 +10,21 @@ pub(super) fn contact_surface_style(theme: &Theme) -> Style {
 }
 
 /// Autocomplete is an overlay, not a new compose field: users keep their
-/// normal Vim cursor. Enter accepts the highlighted address; Tab moves fields.
+/// normal Vim cursor. Tab or Enter accepts the highlighted address; without suggestions, Tab moves fields.
 pub(super) fn draw_contact_suggestions(frame: &mut Frame<'_>, app: &App) {
     let ids = app.contact_suggestions();
     if ids.is_empty() {
         return;
     }
+    let Some(area) = contact_suggestion_area(app, frame.area(), ids.len()) else {
+        return;
+    };
     let Some(composer) = app.composer.as_ref() else {
         return;
     };
-    let field = match composer.field {
-        ComposeField::To => 0,
-        ComposeField::Cc => 1,
-        ComposeField::Bcc => 2,
-        _ => return,
-    };
     let theme = app.theme();
-    let compose = centered_rect(frame.area(), 96, 82);
-    let inner_x = compose.x.saturating_add(1);
-    let inner_y = compose.y.saturating_add(1);
-    let width = compose.width.saturating_sub(8).min(68);
-    let height = (ids.len() as u16 + 2).min(frame.area().height.saturating_sub(2));
-    if width < 12 || height < 3 {
-        return;
-    }
-    let x = inner_x
-        .saturating_add(9)
-        .min(frame.area().right().saturating_sub(width));
-    // Recipient fields may now occupy multiple wrapped rows. Anchor the
-    // suggestions below the active field rather than at a fixed line offset.
-    let composer_width = compose.width.saturating_sub(2);
-    let preview_theme = theme;
-    let requested = [
-        (ComposeField::To, "To", composer.to.as_str()),
-        (ComposeField::Cc, "Cc", composer.cc.as_str()),
-        (ComposeField::Bcc, "Bcc", composer.bcc.as_str()),
-        (ComposeField::Subject, "Subject", composer.subject.as_str()),
-    ]
-    .map(|(f, name, value)| {
-        compose_header_display(
-            f,
-            name,
-            value,
-            composer,
-            preview_theme,
-            usize::from(composer_width),
-        )
-        .lines
-        .len()
-    });
-    let selected_names = compose_attachment_names(composer);
-    let attachment_label = format!("  Attachments ({}):", composer.attachment_count());
-    let summary = if selected_names.is_empty() {
-        " none".to_owned()
-    } else {
-        format!(" {}", selected_names.join("  ·  "))
-    };
-    let attachment_rows = clipped_wrap_text(
-        &format!("{attachment_label}{summary}"),
-        usize::from(composer_width).max(1),
-        3,
-    )
-    .len()
-    .max(1) as u16;
-    let field_heights =
-        compose_header_heights(requested, compose.height.saturating_sub(2), attachment_rows);
-    let y_offset: u16 = field_heights[..=field].iter().copied().sum();
-    let y = inner_y
-        .saturating_add(y_offset)
-        .min(frame.area().bottom().saturating_sub(height));
-    let area = Rect::new(x, y, width, height);
+    let width = area.width;
+    let height = area.height;
     frame.render_widget(Clear, area);
     frame.render_widget(
         Block::default()
@@ -111,6 +56,92 @@ pub(super) fn draw_contact_suggestions(frame: &mut Frame<'_>, app: &App) {
             Rect::new(area.x + 1, area.y + 1 + position as u16, width - 2, 1),
         );
     }
+}
+
+fn contact_suggestion_area(app: &App, viewport: Rect, count: usize) -> Option<Rect> {
+    let composer = app.composer.as_ref()?;
+    let field = match composer.field {
+        ComposeField::To => 0,
+        ComposeField::Cc => 1,
+        ComposeField::Bcc => 2,
+        _ => return None,
+    };
+    let theme = app.theme();
+    let compose = centered_rect(viewport, 96, 82);
+    let inner_x = compose.x.saturating_add(1);
+    let inner_y = compose.y.saturating_add(1);
+    let width = compose.width.saturating_sub(8).min(68);
+    let height = (count as u16 + 2).min(viewport.height.saturating_sub(2));
+    if width < 12 || height < 3 {
+        return None;
+    }
+    let x = inner_x
+        .saturating_add(9)
+        .min(viewport.right().saturating_sub(width));
+    // Recipient fields may now occupy multiple wrapped rows. Anchor the
+    // suggestions below the active field rather than at a fixed line offset.
+    let composer_width = compose.width.saturating_sub(2);
+    let preview_theme = theme;
+    let requested = [
+        (ComposeField::To, "To", composer.to.as_str()),
+        (ComposeField::Cc, "Cc", composer.cc.as_str()),
+        (ComposeField::Bcc, "Bcc", composer.bcc.as_str()),
+        (ComposeField::Subject, "Subject", composer.subject.as_str()),
+    ]
+    .map(|(f, name, value)| {
+        compose_header_display(
+            f,
+            name,
+            value,
+            composer,
+            preview_theme,
+            usize::from(composer_width),
+        )
+        .lines
+        .len()
+    });
+    let selected_names = compose_attachment_names(composer);
+    let attachment_label = format!("  Attachments ({}):", composer.total_attachment_count());
+    let summary = if selected_names.is_empty() {
+        " none".to_owned()
+    } else {
+        format!(" {}", selected_names.join("  ·  "))
+    };
+    let attachment_rows = clipped_wrap_text(
+        &format!("{attachment_label}{summary}"),
+        usize::from(composer_width).max(1),
+        3,
+    )
+    .len()
+    .max(1) as u16;
+    let field_heights =
+        compose_header_heights(requested, compose.height.saturating_sub(2), attachment_rows);
+    let y_offset: u16 = field_heights[..=field].iter().copied().sum();
+    let y = inner_y
+        .saturating_add(y_offset)
+        .min(viewport.bottom().saturating_sub(height));
+    Some(Rect::new(x, y, width, height))
+}
+
+pub(crate) fn contact_suggestion_mouse(
+    app: &App,
+    viewport: Rect,
+    x: u16,
+    y: u16,
+) -> Option<Option<usize>> {
+    let ids = app.contact_suggestions();
+    if ids.is_empty() {
+        return None;
+    }
+    let area = contact_suggestion_area(app, viewport, ids.len())?;
+    if x < area.x || x >= area.right() || y < area.y || y >= area.bottom() {
+        return None;
+    }
+    // A click on the overlay border must not reach the underlying composer.
+    if x == area.x || x == area.right() - 1 || y == area.y || y == area.bottom() - 1 {
+        return Some(None);
+    }
+    Some(ids.get(usize::from(y - area.y - 1)).copied())
 }
 
 /// SEARCH uses the theme's visual/purple color, while VISUAL uses its

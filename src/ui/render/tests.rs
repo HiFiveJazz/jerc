@@ -1308,9 +1308,14 @@ fn relative_numbers_match_vim_style() {
 fn mailbox_rows_keep_counts_at_the_right_edge() {
     assert_eq!(
         mailbox_row_text("[Gmail]/Trash", "5", 20),
-        "[Gmail]/Trash      5"
+        "Trash              5"
     );
     assert_eq!(mailbox_row_text("INBOX", "", 10), "INBOX     ");
+    assert_eq!(
+        mailbox_row_text("[Google Mail]/Sent Mail", "", 12),
+        "Sent Mail   "
+    );
+    assert_eq!(mailbox_row_text("Work/Trash", "", 12), "Work/Trash  ");
 }
 
 #[test]

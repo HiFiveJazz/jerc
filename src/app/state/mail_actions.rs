@@ -3,12 +3,24 @@
 use super::*;
 
 impl AccountState {
-    /// Apply one Seen state transition exactly once, including the cached
-    /// mailbox unread count. Used by both optimistic UI and worker ACKs:
-    /// applying the same flag a second time must not double-adjust counts.
-    pub(super) fn apply_seen_flag(&mut self, id: &MessageId, seen: bool) {
+    /// Change loaded flags without adjusting mailbox counts. Fresh pages,
+    /// cached rows and ACKs can contain the pre-write flag again.
+    pub(super) fn overlay_seen_flag(&mut self, id: &MessageId, seen: bool) -> isize {
+        let index = self.messages.iter().position(|message| &message.id == id);
+        self.overlay_seen_flag_at(id, seen, index)
+    }
+
+    pub(super) fn overlay_seen_flag_at(
+        &mut self,
+        id: &MessageId,
+        seen: bool,
+        index: Option<usize>,
+    ) -> isize {
         let mut unread_delta = 0isize;
-        if let Some(message) = self.messages.iter_mut().find(|message| &message.id == id) {
+        if let Some(message) = index
+            .and_then(|index| self.messages.get_mut(index))
+            .filter(|message| &message.id == id)
+        {
             let was_unread = message.unread();
             message.flags.set(MessageFlags::SEEN, seen);
             unread_delta = match (was_unread, message.unread()) {
@@ -36,14 +48,36 @@ impl AccountState {
         {
             self.invalidate_sync_checkpoint(&name);
         }
+        unread_delta
+    }
+
+    /// Only a newly accepted local preference owns the optimistic delta.
+    /// Neither pagination nor reapplying an existing preference owns it.
+    pub(super) fn apply_seen_flag(&mut self, id: &MessageId, seen: bool) {
+        let unread_delta = self.overlay_seen_flag(id, seen);
+        self.apply_seen_delta(unread_delta);
+    }
+
+    pub(super) fn apply_seen_flag_at(&mut self, id: &MessageId, seen: bool, index: usize) {
+        let unread_delta = self.overlay_seen_flag_at(id, seen, Some(index));
+        self.apply_seen_delta(unread_delta);
+    }
+
+    fn apply_seen_delta(&mut self, unread_delta: isize) {
         if unread_delta != 0
-            && let Some(current) = self.current_mailbox.as_deref()
-            && let Some(mailbox) = self
+            && let Some(current) = self.current_mailbox.clone()
+        {
+            self.note_optimistic_counts(&current);
+            if let Some(mailbox) = self
                 .mailboxes
                 .iter_mut()
                 .find(|mailbox| mailbox.name == current && mailbox.counts_known)
-        {
-            mailbox.unread = mailbox.unread.saturating_add_signed(unread_delta);
+            {
+                mailbox.unread = mailbox
+                    .unread
+                    .saturating_add_signed(unread_delta)
+                    .min(mailbox.total);
+            }
         }
     }
 }
@@ -80,6 +114,107 @@ impl AccountState {
             self.offline_notice_mutations.insert(key);
         }
         self.deferred_mutations = next;
+        Ok(())
+    }
+
+    /// Cancel only a never-submitted durable record. NeedsReview means a
+    /// write may already have reached the server and must not be cancelled.
+    pub(super) fn cancel_queued_mail_mutation(
+        &mut self,
+        source: &str,
+        ids: &[MessageId],
+        rows: &[(usize, MessageSummary)],
+    ) -> Result<(), String> {
+        let index = self
+            .deferred_mutations
+            .iter()
+            .position(|entry| {
+                entry.mailbox == source
+                    && entry.ids.as_slice() == ids
+                    && entry.state == cache::DeferredMutationState::Queued
+            })
+            .ok_or_else(|| "mail action already submitted or no longer queued".to_owned())?;
+        if self.imap_uid_validity(source) != Some(self.deferred_mutations[index].validity) {
+            return Err("mailbox identity changed; cannot cancel safely".into());
+        }
+        let mut next = self.deferred_mutations.clone();
+        let entry = next.remove(index);
+        self.cache_writer
+            .as_ref()
+            .ok_or_else(|| "offline journal unavailable".to_owned())?
+            .save_mutations(&next)
+            .map_err(|error| format!("cannot cancel queued action: {error}"))?;
+        self.deferred_mutations = next;
+        self.offline_notice_mutations
+            .remove(&mutation_notice_key(&entry));
+        self.invalidate_sync_checkpoint(source);
+        self.queue_count_reconciliation(source);
+        if let cache::DeferredMutationKind::Move { destination }
+        | cache::DeferredMutationKind::Archive { destination }
+        | cache::DeferredMutationKind::Unarchive { destination } = &entry.kind
+        {
+            self.queue_count_reconciliation(destination);
+        }
+        // Restore only rows we actually retained, and only in the same UID
+        // generation. Reconcile server counts independently on reconnect.
+        let current = self.current_mailbox.as_deref() == Some(source);
+        if current {
+            restore_cancelled_rows(&mut self.messages, rows);
+            if let Some(cached) = self.mailbox_cache.get_mut(source) {
+                restore_cancelled_rows(&mut cached.messages, rows);
+            }
+            self.page_request_id = None;
+            self.page_inflight = None;
+            if let Some(position) = self.messages.iter().position(|m| ids.contains(&m.id)) {
+                self.message_index = position;
+            }
+            self.refresh_mail_undo_view();
+            self.persist_current_cache();
+        } else if let Some(cached) = self.mailbox_cache.get_mut(source) {
+            restore_cancelled_rows(&mut cached.messages, rows);
+        }
+        // Only reverse deltas actually applied during this session. After a
+        // restart, the cached count is a server snapshot, not a projection.
+        if let Some(adjustment) = ids.first().and_then(|id| {
+            self.mutation_count_adjustments
+                .remove(&(source.to_owned(), id.clone()))
+        }) {
+            if self.count_baselines.contains_key(source)
+                && let Some(folder) = self
+                    .mailboxes
+                    .iter_mut()
+                    .find(|m| m.name == source && m.counts_known)
+            {
+                folder.total = folder.total.saturating_add(adjustment.source.0);
+                folder.unread = folder
+                    .unread
+                    .saturating_add(adjustment.source.1)
+                    .min(folder.total);
+            }
+            if let cache::DeferredMutationKind::Move { destination }
+            | cache::DeferredMutationKind::Archive { destination }
+            | cache::DeferredMutationKind::Unarchive { destination } = &entry.kind
+                && self.count_baselines.contains_key(destination)
+                && let Some(folder) = self
+                    .mailboxes
+                    .iter_mut()
+                    .find(|m| m.name == *destination && m.counts_known)
+            {
+                folder.total = folder.total.saturating_sub(adjustment.destination.0);
+                folder.unread = folder
+                    .unread
+                    .saturating_sub(adjustment.destination.1)
+                    .min(folder.total);
+            }
+            self.persist_mailboxes();
+        }
+        if self.capabilities.is_some() {
+            if current {
+                let _ = self.request_mailbox_page(source.to_owned(), 0);
+            } else {
+                self.rewarm_mailbox(source);
+            }
+        }
         Ok(())
     }
 
@@ -193,6 +328,7 @@ impl AccountState {
             };
             match self.worker.post(action) {
                 Ok(request_id) => {
+                    self.note_undo_submitted(&entry.mailbox, &entry.ids, request_id);
                     self.inflight_deferred_mutations.insert(request_id, entry);
                     self.pending_mutation_labels
                         .insert(request_id, "offline mailbox action synchronized");
@@ -217,6 +353,11 @@ impl AccountState {
         let Some(entry) = self.inflight_deferred_mutations.remove(&request_id) else {
             return false;
         };
+        if let Some(id) = entry.ids.first() {
+            self.mutation_count_adjustments
+                .remove(&(entry.mailbox.clone(), id.clone()));
+        }
+        self.queue_count_reconciliation(&entry.mailbox);
         if succeeded {
             self.offline_notice_mutations
                 .remove(&mutation_notice_key(&entry));
@@ -243,18 +384,72 @@ impl AccountState {
 
 impl App {
     pub(super) fn toggle_seen(&mut self) {
+        // Reader actions still apply to the open message, not background
+        // mailbox marks or the reader's text selection.
+        let Some(account) = self.account() else {
+            return;
+        };
+        let has_selection =
+            !self.message_open && (self.visual_anchor.is_some() || !self.message_marked.is_empty());
+        let ids = if !has_selection {
+            account
+                .selected_message()
+                .map(|message| vec![message.id.clone()])
+                .unwrap_or_default()
+        } else {
+            self.selected_message_ids()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let selected: HashSet<&MessageId> = ids.iter().collect();
+        // A mixed selection becomes uniformly read, rather than inverting
+        // each flag independently. If all are read, mark them all unread.
+        let seen = account
+            .messages
+            .iter()
+            .any(|message| selected.contains(&message.id) && message.unread());
+        let changes = account
+            .messages
+            .iter()
+            .filter(|message| selected.contains(&message.id) && message.unread() == seen)
+            .map(|message| message.id.clone())
+            .collect::<Vec<_>>();
+        let count = ids.len();
         let Some(account) = self.account_mut() else {
             return;
         };
-        let Some((id, seen)) = account.selected_message().map(|message| {
-            (
-                message.id.clone(),
-                !message.flags.contains(MessageFlags::SEEN),
-            )
-        }) else {
+        if !account.can_remember_seen(changes.len()) {
+            self.status = StatusLine::error("undo history busy or selection exceeds 512 messages");
             return;
+        }
+        let failed = account.request_seen_many(changes.iter().cloned(), seen);
+        let undo_ids = changes
+            .into_iter()
+            .filter(|id| !failed.contains(id))
+            .collect::<Vec<_>>();
+        account.remember_seen(undo_ids, !seen);
+        if !self.message_open {
+            self.visual_anchor = None;
+            self.message_marked.clear();
+            // Keep only unsubmitted messages marked so retrying m still
+            // requests the same state, even after a partially queued action.
+            if has_selection {
+                self.message_marked.extend(failed.iter().cloned());
+            }
+        }
+        let state = if seen { "read" } else { "unread" };
+        self.status = if failed.is_empty() {
+            StatusLine::temporary(
+                format!("Marked {count} message(s) {state}"),
+                Duration::from_secs(2),
+            )
+        } else {
+            StatusLine::error(format!(
+                "Could not queue {} of {count} message(s) as {state}; retry later",
+                failed.len()
+            ))
         };
-        let _ = account.request_seen(id, seen);
     }
 
     /// Space toggles the current message, then advances one visible row
@@ -368,9 +563,11 @@ impl App {
             .iter()
             .map(|&index| account.messages[index].id.clone())
             .collect::<Vec<_>>();
+        let hidden = account.hidden_mail_ids();
         let all = account
             .messages
             .iter()
+            .filter(|message| !hidden.contains(&message.id))
             .map(|m| m.id.clone())
             .collect::<Vec<_>>();
         let selected = visible_indices
@@ -439,7 +636,7 @@ impl App {
         if current_role == Some(MailboxRole::Trash) {
             self.confirmation = Some(MutationConfirmation {
                 prompt: format!(
-                    "Permanently delete {count} message{}? This cannot be undone.",
+                    "Permanently delete {count} message{}?",
                     if count == 1 { "" } else { "s" }
                 ),
                 items,
@@ -552,50 +749,6 @@ impl App {
         // Move is the existing IMAP worker operation, which already updates
         // the source list and invalidates the destination cache.
         self.start_mutation(source, ids, MutationKind::Move { destination });
-        if !self.status.is_error {
-            self.status = StatusLine::temporary(
-                if in_junk {
-                    "moved out of Spam to Inbox"
-                } else {
-                    "marked as Spam"
-                },
-                Duration::from_secs(2),
-            );
-        }
-    }
-
-    pub(super) fn unarchive_selected(&mut self) {
-        let ids = self.selected_message_ids();
-        if ids.is_empty() {
-            return;
-        }
-        let Some(account) = self.account() else {
-            return;
-        };
-        let Some(source) = account.current_mailbox.clone() else {
-            return;
-        };
-        if !account
-            .mailboxes
-            .iter()
-            .any(|m| m.name == source && m.role == MailboxRole::Archive)
-        {
-            self.status = StatusLine::temporary(
-                "open Archive / All Mail, then press U to restore to INBOX",
-                Duration::from_secs(3),
-            );
-            return;
-        }
-        let Some(inbox) = account
-            .mailboxes
-            .iter()
-            .find(|m| m.role == MailboxRole::Inbox && m.name != source)
-            .map(|m| m.name.clone())
-        else {
-            self.status = StatusLine::error("no INBOX available to restore archived mail");
-            return;
-        };
-        self.start_mutation(source, ids, MutationKind::Unarchive { destination: inbox });
     }
 
     pub(super) fn archive_selected(&mut self) {
@@ -805,28 +958,22 @@ impl App {
             _ => {}
         }
     }
+}
 
-    pub(super) fn start_mutation(
+impl AccountState {
+    pub(super) fn commit_mail_mutation(
         &mut self,
-        source: String,
-        ids: Vec<MessageId>,
-        kind: MutationKind,
-    ) {
-        if ids.is_empty() {
-            return;
-        }
-        // Store an IMAP mutation in a private, crash-durable journal BEFORE
-        // optimistic removal. Replay validates the UID generation on SELECT.
-        // Maildir and uncached accounts retain their direct worker path.
-        let is_unverified = self
-            .account()
-            .is_some_and(|account| account.unverified_mailboxes.contains(&source));
-        let validity = self.account().and_then(|account| {
-            account.cache_writer.as_ref()?;
-            account.imap_uid_validity(&source)
-        });
+        source: &str,
+        ids: &[MessageId],
+        kind: &MutationKind,
+    ) -> Result<&'static str, String> {
+        let is_unverified = self.unverified_mailboxes.contains(source);
+        let validity = self
+            .cache_writer
+            .as_ref()
+            .and_then(|_| self.imap_uid_validity(source));
         if let Some(validity) = validity {
-            let journal_kind = match &kind {
+            let journal_kind = match kind {
                 MutationKind::Delete => cache::DeferredMutationKind::Delete,
                 MutationKind::Move { destination } => cache::DeferredMutationKind::Move {
                     destination: destination.clone(),
@@ -834,120 +981,121 @@ impl App {
                 MutationKind::Archive { destination } => cache::DeferredMutationKind::Archive {
                     destination: destination.clone(),
                 },
-                MutationKind::Unarchive { destination } => cache::DeferredMutationKind::Unarchive {
-                    destination: destination.clone(),
-                },
             };
             let entry = cache::DeferredMutation {
-                mailbox: source.clone(),
+                mailbox: source.to_owned(),
                 validity,
-                ids: ids.clone(),
+                ids: ids.to_vec(),
                 kind: journal_kind,
                 state: cache::DeferredMutationState::Queued,
             };
-            let result = self
-                .account_mut()
-                .expect("account exists")
-                .enqueue_mutation(entry);
-            if let Err(error) = result {
-                self.status = StatusLine::error(format!("mailbox change not queued: {error}"));
-                return;
+            self.enqueue_mutation(entry)
+                .map_err(|error| format!("mailbox change not queued: {error}"))?;
+            let adjustment = self.adjust_mutation_counts(source, ids, kind);
+            if let Some(id) = ids.first() {
+                self.mutation_count_adjustments
+                    .insert((source.to_owned(), id.clone()), adjustment);
             }
-            self.remove_messages_locally(&source, &ids, &kind);
-            self.visual_anchor = None;
-            self.message_marked.clear();
-            if self.message_open {
-                self.close_message();
-            }
-            if let Some(account) = self.account_mut() {
-                account.pump_deferred_mutations();
-            }
-            self.status = if is_unverified {
-                StatusLine::info("mailbox action saved offline; will sync on reconnect")
+            self.remove_messages_locally(source, ids, kind);
+            self.pump_deferred_mutations();
+            return Ok(if is_unverified {
+                "mailbox action saved offline"
             } else {
-                StatusLine::info("mailbox action saved; syncing with server")
-            };
-            return;
-        }
-        if is_unverified {
-            self.status = StatusLine::error("offline action requires a cached IMAP UIDVALIDITY");
-            return;
-        }
-        let action = match &kind {
-            MutationKind::Delete => ActionKind::DeleteMany {
-                mailbox: source.clone(),
-                ids: ids.clone(),
-            },
-            MutationKind::Move { destination } => ActionKind::MoveMany {
-                source: source.clone(),
-                destination: destination.clone(),
-                ids: ids.clone(),
-            },
-            MutationKind::Archive { destination } => ActionKind::ArchiveMany {
-                source: source.clone(),
-                destination: destination.clone(),
-                ids: ids.clone(),
-            },
-            MutationKind::Unarchive { destination } => ActionKind::UnarchiveMany {
-                source: source.clone(),
-                destination: destination.clone(),
-                ids: ids.clone(),
-            },
-        };
-
-        let moving_to_trash = matches!(&kind, MutationKind::Move { destination }
-            if self.account().is_some_and(|account| account.mailboxes.iter()
-                .any(|mailbox| mailbox.name == *destination && mailbox.role == MailboxRole::Trash)));
-        let (pending_label, complete_label) = match &kind {
-            MutationKind::Delete => (
-                "permanently deleting message(s)…",
-                "message(s) permanently deleted",
-            ),
-            MutationKind::Move { .. } if moving_to_trash => (
-                "deleting message(s) to Trash…",
-                "message(s) deleted to Trash",
-            ),
-            MutationKind::Move { .. } => ("moving message(s)…", "message(s) moved"),
-            MutationKind::Archive { .. } => ("archiving message(s)…", "message(s) archived"),
-            MutationKind::Unarchive { .. } => (
-                "restoring message(s) to INBOX…",
-                "message(s) restored to INBOX",
-            ),
-        };
-        let started = self
-            .account_mut()
-            .is_some_and(|account| match account.worker.post(action) {
-                Ok(request) => {
-                    account
-                        .pending_mutation_labels
-                        .insert(request, complete_label);
-                    let destination = match &kind {
-                        MutationKind::Move { destination }
-                        | MutationKind::Archive { destination }
-                        | MutationKind::Unarchive { destination } => Some(destination.clone()),
-                        MutationKind::Delete => None,
-                    };
-                    if let Some(destination) = destination {
-                        account
-                            .pending_destination_refresh
-                            .insert(request, destination);
-                    }
-                    true
-                }
-                Err(_) => false,
+                "mailbox action syncing"
             });
-        if !started {
-            self.status = StatusLine::error("mail worker queue is busy; action not started");
-            return;
         }
+        if is_unverified || self.capabilities.is_none() {
+            return Err("offline action requires a cached IMAP UIDVALIDITY".into());
+        }
+        let (action, label, destination) = match kind {
+            MutationKind::Delete => (
+                ActionKind::DeleteMany {
+                    mailbox: source.to_owned(),
+                    ids: ids.to_vec(),
+                },
+                "message(s) permanently deleted",
+                None,
+            ),
+            MutationKind::Move { destination } => (
+                ActionKind::MoveMany {
+                    source: source.to_owned(),
+                    destination: destination.clone(),
+                    ids: ids.to_vec(),
+                },
+                "message(s) moved",
+                Some(destination.clone()),
+            ),
+            MutationKind::Archive { destination } => (
+                ActionKind::ArchiveMany {
+                    source: source.to_owned(),
+                    destination: destination.clone(),
+                    ids: ids.to_vec(),
+                },
+                "message(s) archived",
+                Some(destination.clone()),
+            ),
+        };
+        let request = self
+            .worker
+            .post(action)
+            .map_err(|_| "mail worker queue is busy; action not started".to_owned())?;
+        self.pending_mutation_labels.insert(request, label);
+        self.note_undo_submitted(source, ids, request);
+        if let Some(destination) = destination {
+            self.pending_destination_refresh
+                .insert(request, destination);
+        }
+        self.adjust_mutation_counts(source, ids, kind);
+        self.remove_messages_locally(source, ids, kind);
+        Ok("mailbox action syncing")
+    }
 
-        self.remove_messages_locally(&source, &ids, &kind);
-        self.visual_anchor = None;
-        self.message_marked.clear();
-        if self.message_open {
-            self.close_message();
+    fn adjust_mutation_counts(
+        &mut self,
+        source: &str,
+        ids: &[MessageId],
+        kind: &MutationKind,
+    ) -> MutationCountAdjustment {
+        let (total, unread) = self.staged_mutation_counts(source, ids);
+        let mut adjustment = MutationCountAdjustment::default();
+        self.queue_count_reconciliation(source);
+        if total != 0 {
+            self.note_optimistic_counts(source);
+            if let Some(folder) = self
+                .mailboxes
+                .iter_mut()
+                .find(|m| m.name == source && m.counts_known)
+            {
+                let old = (folder.total, folder.unread);
+                folder.total = folder.total.saturating_sub(total);
+                folder.unread = folder.unread.saturating_sub(unread).min(folder.total);
+                adjustment.source = (old.0 - folder.total, old.1 - folder.unread);
+            }
         }
-        self.status = StatusLine::info(pending_label);
+        if let MutationKind::Move { destination } | MutationKind::Archive { destination } = kind {
+            self.queue_count_reconciliation(destination);
+            // A label-based destination may already contain these messages.
+            // Wait for the server rather than increasing its count twice.
+            let lower = destination.to_ascii_lowercase();
+            let label_based =
+                self.jmap || lower.starts_with("[gmail]/") || lower.starts_with("[googlemail]/");
+            if total != 0 && !label_based && destination != source {
+                self.note_optimistic_counts(destination);
+                if let Some(folder) = self
+                    .mailboxes
+                    .iter_mut()
+                    .find(|m| m.name == *destination && m.counts_known)
+                {
+                    let old = (folder.total, folder.unread);
+                    folder.total = folder.total.saturating_add(total);
+                    folder.unread = folder.unread.saturating_add(unread).min(folder.total);
+                    adjustment.destination =
+                        (folder.total - old.0, folder.unread.saturating_sub(old.1));
+                }
+            }
+        }
+        self.persist_mailboxes();
+        adjustment
     }
 
     pub(super) fn remove_messages_locally(
@@ -956,43 +1104,26 @@ impl App {
         ids: &[MessageId],
         kind: &MutationKind,
     ) {
-        let Some(account) = self.account_mut() else {
+        let account = self;
+        if account.current_mailbox.as_deref() != Some(source) {
+            account.invalidate_remote_folder(source);
+            if let MutationKind::Move { destination } | MutationKind::Archive { destination } = kind
+            {
+                account.invalidate_remote_folder(destination);
+            }
             return;
-        };
+        }
         let selected_ids: HashSet<&MessageId> = ids.iter().collect();
-        let removed: Vec<MessageSummary> = account
+        if !account
             .messages
             .iter()
-            .filter(|message| selected_ids.contains(&message.id))
-            .cloned()
-            .collect();
-        if removed.is_empty() {
+            .any(|message| selected_ids.contains(&message.id))
+        {
             return;
         }
         account.invalidate_sync_checkpoint(source);
         // A response issued before this mutation could resurrect a removed row.
         account.inline_thread_requests.clear();
-        // Gmail All Mail is a view containing both archived and INBOX messages.
-        // Unarchiving adds the INBOX label without removing that All Mail row.
-        if let MutationKind::Unarchive { destination } = kind
-            && (source.to_ascii_lowercase().starts_with("[gmail]/")
-                || source.to_ascii_lowercase().starts_with("[googlemail]/"))
-        {
-            if !account.unverified_mailboxes.contains(source) {
-                account.forget_cached_folder(destination);
-            }
-            if let Some(mailbox) = account
-                .mailboxes
-                .iter_mut()
-                .find(|mailbox| mailbox.name == *destination && mailbox.counts_known)
-            {
-                mailbox.total = mailbox.total.saturating_add(removed.len());
-                mailbox.unread = mailbox
-                    .unread
-                    .saturating_add(removed.iter().filter(|m| m.unread()).count());
-            }
-            return;
-        }
         // Native views keep a separate canonical snapshot. A move/delete
         // must not resurrect its row when Esc or a disconnect restores it.
         if account.native_view.is_some()
@@ -1035,36 +1166,21 @@ impl App {
             .min(account.messages.len().saturating_sub(1));
         account.normalize_search_selection();
 
-        let removed_unread = removed.iter().filter(|message| message.unread()).count();
-        if let Some(mailbox) = account
-            .mailboxes
-            .iter_mut()
-            .find(|mailbox| mailbox.name == source && mailbox.counts_known)
-        {
-            mailbox.total = mailbox.total.saturating_sub(removed.len());
-            mailbox.unread = mailbox.unread.saturating_sub(removed_unread);
-        }
-        if let MutationKind::Move { destination }
-        | MutationKind::Archive { destination }
-        | MutationKind::Unarchive { destination } = kind
-        {
-            // A destination cache cannot know about the moved messages without
-            // a server response containing their destination UIDs. Drop only
-            // that cache; the active source list stays updated locally.
+        if let MutationKind::Move { destination } | MutationKind::Archive { destination } = kind {
+            // A destination cache cannot know the destination UIDs yet.
             if !account.unverified_mailboxes.contains(source) {
                 account.forget_cached_folder(destination);
-            }
-            if let Some(mailbox) = account
-                .mailboxes
-                .iter_mut()
-                .find(|mailbox| mailbox.name == *destination && mailbox.counts_known)
-            {
-                mailbox.total = mailbox.total.saturating_add(removed.len());
-                mailbox.unread = mailbox.unread.saturating_add(removed_unread);
             }
         }
         account.normalize_search_selection();
         account.persist_current_cache();
-        account.persist_mailboxes();
+    }
+}
+
+fn restore_cancelled_rows(messages: &mut Vec<MessageSummary>, rows: &[(usize, MessageSummary)]) {
+    for (position, row) in rows {
+        if !messages.iter().any(|message| message.id == row.id) {
+            messages.insert((*position).min(messages.len()), row.clone());
+        }
     }
 }

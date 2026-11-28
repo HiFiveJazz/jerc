@@ -1263,6 +1263,46 @@ fn compose_contact_suggestions_accept_control_jk() {
 }
 
 #[test]
+fn compose_tab_accepts_highlighted_contact_before_advancing() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    for (field, next) in [
+        (ComposeField::To, ComposeField::Cc),
+        (ComposeField::Cc, ComposeField::Bcc),
+        (ComposeField::Bcc, ComposeField::Subject),
+    ] {
+        let mut app = super::App::new(&config, vec![]);
+        app.setup = None;
+        app.contacts_autocomplete = true;
+        app.contacts = crate::contacts::ContactBook::default();
+        app.contacts
+            .upsert("Alex One", "alex1@example.org", true)
+            .unwrap();
+        app.contacts
+            .upsert("Alex Two", "alex2@example.org", true)
+            .unwrap();
+        let mut composer = Composer::new();
+        composer.switch_field(field);
+        *composer.field_mut() = "Alex".into();
+        composer.cursor = 4;
+        composer.mode = ComposeMode::Insert;
+        app.composer = Some(composer);
+        let suggestions = app.contact_suggestions();
+        assert_eq!(suggestions.len(), 2);
+        let expected = app.contacts.entries[suggestions[1]].email.clone();
+        app.handle_composer_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_composer_key(tab);
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!(composer.field, field);
+        assert!(composer.field_value().contains(&expected));
+        assert!(app.contact_suggestions().is_empty());
+        app.handle_composer_key(tab);
+        assert_eq!(app.composer.as_ref().unwrap().field, next);
+    }
+}
+
+#[test]
 fn escape_clears_contacts_marks_without_closing_manager() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
@@ -1334,6 +1374,9 @@ fn contacts_visual_and_space_marks_support_bulk_actions() {
     assert!(modal.visual_range().is_none());
     assert_eq!(modal.marked.len(), 4);
     app.handle_contacts_modal_key(&mut modal, key('p', KeyModifiers::NONE));
+    assert!(app.contacts.entries.iter().all(|contact| !contact.favorite));
+    assert_eq!(modal.marked.len(), 4);
+    app.handle_contacts_modal_key(&mut modal, key('f', KeyModifiers::NONE));
     assert_eq!(
         app.contacts.entries.iter().filter(|c| c.favorite).count(),
         4
@@ -2822,6 +2865,156 @@ fn local_account_fixture() -> (tempfile::TempDir, super::App) {
     );
     let config = crate::config::Config::single_maildir("Local".into(), root.path().into());
     (root, super::App::new(&config, vec![worker]))
+}
+
+// Use an unverified cached IMAP generation to test deterministic optimistic
+// flags and journal entries without a worker racing the UI assertions.
+fn bulk_seen_fixture() -> (tempfile::TempDir, super::App) {
+    use crate::model::{Mailbox, MailboxRole};
+    let (root, mut app) = local_account_fixture();
+    let account = app.account_mut().unwrap();
+    account.current_mailbox = Some("INBOX".into());
+    account.threading_enabled = false;
+    account.local_thread_view = None;
+    account
+        .cache_identities
+        .insert("INBOX".into(), CacheIdentity::Imap(100));
+    account.unverified_mailboxes.insert("INBOX".into());
+    for index in 1..=5 {
+        let raw = format!("From: Test <test@example.org>\r\nSubject: Message {index}\r\n\r\nBody");
+        let mut flags = MessageFlags::empty();
+        flags.set(MessageFlags::SEEN, index == 2 || index == 5);
+        account.messages.push(
+            crate::mail::parse_summary(
+                MessageId(format!("imap-uid:100:{index}")),
+                raw.as_bytes(),
+                raw.len() as u64,
+                flags,
+            )
+            .unwrap(),
+        );
+    }
+    let mut folder = Mailbox::new("INBOX", MailboxRole::Inbox);
+    folder.total = 5;
+    folder.unread = 3;
+    folder.counts_known = true;
+    account.mailboxes = vec![folder];
+    (root, app)
+}
+
+#[test]
+fn bulk_seen_visual_marks_mixed_selection_read_then_all_read_selection_unread() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.visual_anchor = Some(0);
+    app.account_mut().unwrap().message_index = 2;
+    app.handle_command(crate::app::Command::ToggleSeen);
+    let account = app.account().unwrap();
+    assert_eq!(
+        account
+            .messages
+            .iter()
+            .map(|m| m.unread())
+            .collect::<Vec<_>>(),
+        vec![false, false, false, true, false]
+    );
+    assert_eq!(account.mailboxes[0].unread, 1);
+    assert_eq!(account.deferred_seen.len(), 2); // Already-read row needs no write.
+    assert!(account.pending_seen.is_empty()); // Offline generation is unverified.
+    assert!(app.visual_anchor.is_none());
+
+    app.visual_anchor = Some(0);
+    app.handle_command(crate::app::Command::ToggleSeen);
+    let account = app.account().unwrap();
+    assert_eq!(
+        account
+            .messages
+            .iter()
+            .map(|m| m.unread())
+            .collect::<Vec<_>>(),
+        vec![true, true, true, true, false]
+    );
+    assert_eq!(account.mailboxes[0].unread, 4);
+    assert_eq!(account.deferred_seen.len(), 3);
+    assert!(account.deferred_seen.iter().all(|entry| !entry.seen));
+}
+
+#[test]
+fn bulk_seen_marks_and_visual_range_are_unioned_without_touching_other_rows() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.message_marked
+        .insert(MessageId("imap-uid:100:1".into()));
+    app.message_marked
+        .insert(MessageId("imap-uid:100:4".into()));
+    app.account_mut().unwrap().message_index = 4; // Unmarked cursor is not selected.
+    app.handle_command(crate::app::Command::ToggleSeen);
+    let account = app.account().unwrap();
+    assert_eq!(
+        account
+            .messages
+            .iter()
+            .map(|m| m.unread())
+            .collect::<Vec<_>>(),
+        vec![false, false, true, false, false]
+    );
+    assert_eq!(account.deferred_seen.len(), 2);
+    assert!(app.message_marked.is_empty());
+
+    app.message_marked
+        .insert(MessageId("imap-uid:100:1".into()));
+    app.message_marked
+        .insert(MessageId("imap-uid:100:2".into()));
+    app.visual_anchor = Some(1);
+    app.account_mut().unwrap().message_index = 2;
+    app.handle_command(crate::app::Command::ToggleSeen);
+    let account = app.account().unwrap();
+    assert!(account.messages.iter().all(|message| !message.unread()));
+    assert_eq!(account.deferred_seen.len(), 3);
+    assert_eq!(account.mailboxes[0].unread, 0);
+    assert!(app.message_marked.is_empty());
+    assert!(app.visual_anchor.is_none());
+}
+
+#[test]
+fn seen_single_reader_does_not_modify_background_marks() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.message_marked
+        .insert(MessageId("imap-uid:100:4".into()));
+    app.message_open = true;
+    app.account_mut().unwrap().message_index = 0;
+    app.handle_command(crate::app::Command::ToggleSeen);
+    let account = app.account().unwrap();
+    assert!(!account.messages[0].unread());
+    assert!(account.messages[3].unread());
+    assert_eq!(account.deferred_seen.len(), 1);
+    assert_eq!(app.message_marked.len(), 1);
+}
+
+#[test]
+fn bulk_seen_queue_limit_keeps_only_failed_messages_selected() {
+    let (_root, mut app) = bulk_seen_fixture();
+    let account = app.account_mut().unwrap();
+    for index in 0..crate::cache::MAX_DEFERRED_SEEN - 1 {
+        account.deferred_seen.push(crate::cache::DeferredSeen {
+            mailbox: "Other".into(),
+            validity: 101,
+            id: MessageId(format!("imap-uid:101:{}", index + 1)),
+            seen: true,
+        });
+    }
+    account.message_index = 2;
+    app.visual_anchor = Some(0);
+    app.handle_command(crate::app::Command::ToggleSeen);
+    let account = app.account().unwrap();
+    assert!(!account.messages[0].unread());
+    assert!(account.messages[2].unread());
+    assert_eq!(account.deferred_seen.len(), crate::cache::MAX_DEFERRED_SEEN);
+    assert!(app.status.is_error);
+    assert!(app.visual_anchor.is_none());
+    assert_eq!(app.message_marked.len(), 1);
+    assert!(
+        app.message_marked
+            .contains(&MessageId("imap-uid:100:3".into()))
+    );
 }
 
 #[test]
@@ -4656,36 +4849,40 @@ fn compose_insert_tab_navigates_headers_without_editing_them() {
 }
 
 #[test]
-fn compose_insert_tab_moves_past_suggestions_and_enter_accepts() {
+fn compose_insert_tab_and_enter_accept_suggestions_before_field_navigation() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
-    let mut app = super::App::new(&config, vec![]);
-    app.setup = None;
-    app.contacts_autocomplete = true;
-    app.contacts = crate::contacts::ContactBook::default();
-    app.contacts
-        .upsert("Alex", "alex@example.org", true)
-        .unwrap();
-    let mut composer = Composer::new();
-    composer.to = "Alex".into();
-    composer.switch_field(ComposeField::To);
-    composer.mode = ComposeMode::Insert;
-    app.composer = Some(composer);
-    assert!(!app.contact_suggestions().is_empty());
+    for accept in [KeyCode::Tab, KeyCode::Enter] {
+        let mut app = super::App::new(&config, vec![]);
+        app.setup = None;
+        app.contacts_autocomplete = true;
+        app.contacts = crate::contacts::ContactBook::default();
+        app.contacts
+            .upsert("Alex", "alex@example.org", true)
+            .unwrap();
+        let mut composer = Composer::new();
+        composer.to = "Alex".into();
+        composer.switch_field(ComposeField::To);
+        composer.mode = ComposeMode::Insert;
+        app.composer = Some(composer);
+        assert!(!app.contact_suggestions().is_empty());
 
-    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    let composer = app.composer.as_ref().unwrap();
-    assert_eq!(composer.field, ComposeField::Cc);
-    assert_eq!(composer.to, "Alex");
-    assert_eq!(composer.mode, ComposeMode::Insert);
+        app.handle_key(KeyEvent::new(accept, KeyModifiers::NONE));
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!(composer.field, ComposeField::To);
+        assert_eq!(composer.mode, ComposeMode::Insert);
+        assert!(composer.to.contains("alex@example.org"));
+        assert!(app.contact_suggestions().is_empty());
 
-    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
-    assert!(!app.contact_suggestions().is_empty());
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let composer = app.composer.as_ref().unwrap();
-    assert_eq!(composer.field, ComposeField::To);
-    assert_eq!(composer.mode, ComposeMode::Insert);
-    assert!(composer.to.contains("alex@example.org"));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let composer = app.composer.as_ref().unwrap();
+        assert_eq!(composer.field, ComposeField::Cc);
+        assert_eq!(composer.mode, ComposeMode::Insert);
+        assert!(composer.to.contains("alex@example.org"));
+
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.composer.as_ref().unwrap().field, ComposeField::To);
+    }
 }
 
 #[test]
@@ -4964,4 +5161,943 @@ fn cached_preview_neoscroll_and_body_fetch_do_not_rewrite_mailbox_index() {
         crate::cache::read_snapshot(&path).unwrap().folders["INBOX"].message_index,
         30
     );
+}
+
+#[test]
+fn mail_undo_restores_mixed_seen_selection_in_one_action() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.visual_anchor = Some(0);
+    app.account_mut().unwrap().message_index = 2;
+    app.handle_command(super::Command::ToggleSeen);
+    app.handle_command(super::Command::UndoMail);
+    let account = app.account().unwrap();
+    assert_eq!(
+        account
+            .messages
+            .iter()
+            .map(|m| m.unread())
+            .collect::<Vec<_>>(),
+        vec![true, false, true, true, false]
+    );
+    assert_eq!(account.mailboxes[0].unread, 3);
+    assert!(account.deferred_seen.iter().all(|entry| !entry.seen));
+    assert!(account.mail_undo.is_empty());
+}
+
+#[test]
+fn mail_undo_cancels_whole_pending_permanent_delete_before_submission() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.account_mut().unwrap().unverified_mailboxes.clear();
+    let ids = app
+        .account()
+        .unwrap()
+        .messages
+        .iter()
+        .take(3)
+        .map(|m| m.id.clone())
+        .collect();
+    app.start_mutation("INBOX".into(), ids, super::MutationKind::Delete);
+    assert!(app.mail_undo_deadline().is_some());
+    assert_eq!(app.account().unwrap().messages.len(), 5);
+    let account = app.account().unwrap();
+    assert_eq!(account.visible_message_indices(), vec![3, 4]);
+    assert_eq!(account.message_index, 3);
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 1);
+    assert!(!app.status.text.contains("10s"));
+    assert!(!app.status.text.contains("u:"));
+    assert!(account.pending_mutation_labels.is_empty());
+    assert!(account.deferred_mutations.is_empty());
+    app.handle_command(super::Command::UndoMail);
+    assert!(app.mail_undo_deadline().is_none());
+    assert!(
+        !app.commit_due_mail_actions(
+            std::time::Instant::now() + std::time::Duration::from_secs(11)
+        )
+    );
+    let account = app.account().unwrap();
+    assert_eq!(account.messages.len(), 5);
+    assert_eq!(account.visible_message_indices(), vec![0, 1, 2, 3, 4]);
+    assert_eq!(account.message_index, 0);
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 3);
+}
+
+#[test]
+fn mail_undo_hides_all_rows_without_leaving_a_selectable_message() {
+    let (root, mut app) = bulk_seen_fixture();
+    app.account_mut().unwrap().cache_writer = Some(crate::cache::Writer::for_test_mutations(
+        root.path().join("mutations.json"),
+    ));
+    let ids = app
+        .account()
+        .unwrap()
+        .messages
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    app.start_mutation("INBOX".into(), ids, super::MutationKind::Delete);
+    assert!(!app.status.is_error, "{}", app.status.text);
+    assert!(app.mail_undo_deadline().is_some());
+    assert!(app.account().unwrap().visible_message_indices().is_empty());
+    assert!(app.account().unwrap().selected_message().is_none());
+    assert!(app.selected_message_ids().is_empty());
+    app.handle_command(super::Command::UndoMail);
+    assert_eq!(app.account().unwrap().visible_message_indices().len(), 5);
+    assert!(app.account().unwrap().selected_message().is_some());
+}
+
+#[test]
+fn mail_undo_commits_hidden_rows_and_counts_only_once() {
+    let (root, mut app) = bulk_seen_fixture();
+    app.account_mut().unwrap().cache_writer = Some(crate::cache::Writer::for_test_mutations(
+        root.path().join("mutations.json"),
+    ));
+    let ids = app
+        .account()
+        .unwrap()
+        .messages
+        .iter()
+        .take(2)
+        .map(|m| m.id.clone())
+        .collect();
+    app.start_mutation("INBOX".into(), ids, super::MutationKind::Delete);
+    assert!(!app.status.is_error, "{}", app.status.text);
+    assert!(app.mail_undo_deadline().is_some());
+    let account = app.account().unwrap();
+    let selected = account.selected_message().unwrap().id.clone();
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 2);
+    assert_eq!(account.mailboxes[0].unread, 3);
+    let due = app.mail_undo_deadline().unwrap();
+    assert!(app.commit_due_mail_actions(due));
+    let account = app.account().unwrap();
+    assert!(!app.status.is_error, "{}", app.status.text);
+    assert_eq!(account.messages.len(), 3);
+    assert_eq!(account.mailboxes[0].unread, 2);
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 2);
+    assert_eq!(account.selected_message().unwrap().id, selected);
+    assert_eq!(account.deferred_mutations.len(), 1);
+}
+
+#[test]
+fn mail_undo_refuses_stale_generation_at_commit() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.account_mut().unwrap().unverified_mailboxes.clear();
+    let id = app.account().unwrap().messages[0].id.clone();
+    app.start_mutation("INBOX".into(), vec![id], super::MutationKind::Delete);
+    app.account_mut()
+        .unwrap()
+        .cache_identities
+        .insert("INBOX".into(), CacheIdentity::Imap(101));
+    let due = app.mail_undo_deadline().unwrap();
+    assert!(app.commit_due_mail_actions(due));
+    assert!(app.status.is_error);
+    assert!(app.account().unwrap().deferred_mutations.is_empty());
+    assert!(app.account().unwrap().pending_mutation_labels.is_empty());
+    assert_eq!(app.account().unwrap().messages.len(), 5);
+}
+
+#[test]
+fn mail_undo_checkpoints_pending_action_on_quit_and_restores_it() {
+    let (root, mut app) = bulk_seen_fixture();
+    app.undo_checkpoint_path = Some(root.path().join("undo.json"));
+    app.account_mut().unwrap().unverified_mailboxes.clear();
+    let id = app.account().unwrap().messages[0].id.clone();
+    app.start_mutation("INBOX".into(), vec![id], super::MutationKind::Delete);
+    app.handle_command(super::Command::Quit);
+    assert!(app.should_quit);
+    assert!(root.path().join("undo.json").is_file());
+    app.accounts[0].mail_undo.clear();
+    app.restore_undo_checkpoint();
+    assert!(app.has_waiting_mail_actions());
+    assert!(!root.path().join("undo.json").exists());
+    app.handle_command(super::Command::UndoMail);
+    assert!(!app.has_waiting_mail_actions());
+    assert_eq!(app.accounts[0].visible_message_indices().len(), 5);
+}
+
+#[test]
+fn mail_redo_reapplies_only_originally_changed_seen_flags() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.visual_anchor = Some(0);
+    app.account_mut().unwrap().message_index = 2;
+    app.handle_command(super::Command::ToggleSeen);
+    app.handle_command(super::Command::UndoMail);
+    app.handle_command(super::Command::RedoMail);
+    assert_eq!(
+        app.account()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.unread())
+            .collect::<Vec<_>>(),
+        vec![false, false, false, true, false]
+    );
+    app.handle_command(super::Command::UndoMail);
+    assert_eq!(
+        app.account()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.unread())
+            .collect::<Vec<_>>(),
+        vec![true, false, true, true, false]
+    );
+}
+
+#[test]
+fn mail_undo_restores_cancelled_offline_rows_without_network_refresh() {
+    let (root, mut app) = bulk_seen_fixture();
+    app.account_mut().unwrap().cache_writer = Some(crate::cache::Writer::for_test_mutations(
+        root.path().join("mutations.json"),
+    ));
+    let original = app.account().unwrap().messages.clone();
+    let ids = original.iter().take(2).map(|m| m.id.clone()).collect();
+    app.start_mutation("INBOX".into(), ids, super::MutationKind::Delete);
+    let due = app.mail_undo_deadline().unwrap();
+    assert!(app.commit_due_mail_actions(due));
+    assert_eq!(app.account().unwrap().messages.len(), 3);
+    app.handle_command(super::Command::UndoMail);
+    let account = app.account().unwrap();
+    assert_eq!(account.messages, original);
+    assert_eq!(account.mailboxes[0].unread, 3);
+    assert_eq!(account.mailboxes[0].total, 5);
+    assert!(account.deferred_mutations.is_empty());
+    assert!(account.page_request_id.is_none());
+    app.handle_command(super::Command::RedoMail);
+    assert_eq!(app.account().unwrap().visible_message_indices().len(), 3);
+}
+
+#[test]
+fn undo_send_cancels_before_worker_submission_and_preserves_editor() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let (_root, mut app) = local_account_fixture();
+    let mut composer = Composer::new();
+    composer.to = "friend@example.org".into();
+    composer.body = "keep this draft".into();
+    composer.prepare_send_preview().unwrap();
+    app.composer = Some(composer);
+    app.handle_composer_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let due = app.send_grace_deadline().expect("pending send");
+    assert!(app.pending_send.is_none());
+    app.handle_composer_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(!app.commit_due_send(due));
+    assert!(!app.composer.as_ref().unwrap().sending);
+    assert_eq!(app.composer.as_ref().unwrap().body, "keep this draft");
+    assert!(app.pending_send.is_none());
+}
+
+#[test]
+fn contact_undo_and_redo_restore_favorite_and_deleted_contact() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    let mut app = super::App::new(&config, vec![]);
+    app.contacts_writable = true;
+    app.contacts.entries.clear();
+    app.contacts
+        .upsert("Test", "test@example.org", true)
+        .unwrap();
+    let mut modal = crate::contacts::ContactsModal {
+        matches: app.contacts.filtered(""),
+        ..Default::default()
+    };
+    let key = |c, mods| KeyEvent::new(KeyCode::Char(c), mods);
+    app.handle_contacts_modal_key(&mut modal, key('f', KeyModifiers::NONE));
+    assert!(app.contacts.entries[0].favorite);
+    app.handle_contacts_modal_key(&mut modal, key('u', KeyModifiers::NONE));
+    assert!(!app.contacts.entries[0].favorite);
+    app.handle_contacts_modal_key(&mut modal, key('y', KeyModifiers::CONTROL));
+    assert!(app.contacts.entries[0].favorite);
+    app.handle_contacts_modal_key(&mut modal, key('d', KeyModifiers::NONE));
+    app.handle_contacts_modal_key(&mut modal, key('y', KeyModifiers::NONE));
+    assert!(app.contacts.entries.is_empty());
+    app.handle_contacts_modal_key(&mut modal, key('u', KeyModifiers::NONE));
+    assert_eq!(app.contacts.entries.len(), 1);
+    assert!(app.contacts.entries[0].favorite);
+    app.handle_contacts_modal_key(&mut modal, key('y', KeyModifiers::CONTROL));
+    assert!(app.contacts.entries.is_empty());
+}
+
+fn test_left_click(app: &mut super::App, x: u16, y: u16, width: u16, height: u16) {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+        width,
+        height,
+    );
+}
+
+#[test]
+fn mouse_opens_message_on_attachment_subtitle_with_or_without_sidebar() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for (sidebar, split) in [(false, false), (true, false), (true, true), (false, true)] {
+        let (_root, mut app) = bulk_seen_fixture();
+        app.setup = None;
+        app.show_startup_warnings = false;
+        app.sidebar_visible = sidebar;
+        app.preview_split = split;
+        app.account_mut().unwrap().messages[1].has_attachment_hint = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let left = if sidebar {
+            crate::ui::mailbox_column_width(120, app.mailbox_width_percent)
+        } else {
+            0
+        };
+        // The first message occupies row 1, the second occupies rows 2–3.
+        test_left_click(&mut app, left + 5, 3, 120, 24);
+        assert!(app.message_open);
+        assert_eq!(app.account().unwrap().message_index, 1);
+        assert_eq!(app.focus, Focus::Preview);
+    }
+}
+
+#[test]
+fn mouse_does_not_open_blank_rows_or_split_preview() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.sidebar_visible = false;
+    app.preview_split = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    test_left_click(&mut app, 5, 18, 100, 24);
+    test_left_click(&mut app, 98, 2, 100, 24);
+    assert!(!app.message_open);
+    assert_eq!(app.account().unwrap().message_index, 0);
+}
+
+#[test]
+fn mouse_confirmation_buttons_use_existing_mutation_and_cancel_paths() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.account_mut().unwrap().unverified_mailboxes.clear();
+    let id = app.account().unwrap().messages[0].id.clone();
+    let confirmation = super::MutationConfirmation {
+        prompt: "Delete this email?".into(),
+        items: vec![super::MailReviewItem {
+            subject: "Message 1".into(),
+            from_address: "test@example.org".into(),
+        }],
+        review: super::ReviewScroll::default(),
+        source: "INBOX".into(),
+        ids: vec![id],
+        kind: super::MutationKind::Delete,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    for accept in [false, true] {
+        app.confirmation = Some(confirmation.clone());
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let letter = if accept { "Y" } else { "N" };
+        let (x, y) = (0..30u16)
+            .find_map(|y| {
+                (1..99u16)
+                    .find(|&x| {
+                        buffer[(x - 1, y)].symbol() == "["
+                            && buffer[(x, y)].symbol() == letter
+                            && buffer[(x + 1, y)].symbol() == "]"
+                    })
+                    .map(|x| (x, y))
+            })
+            .expect("rendered confirmation button");
+        // Clicking outside the popup must not open or act on underlying mail.
+        test_left_click(&mut app, 0, 1, 100, 30);
+        assert!(app.confirmation.is_some());
+        assert!(!app.message_open);
+        test_left_click(&mut app, x, y, 100, 30);
+        assert!(app.confirmation.is_none());
+        assert_eq!(app.mail_undo_deadline().is_some(), accept);
+        assert_eq!(
+            app.account().unwrap().visible_message_indices().len(),
+            if accept { 4 } else { 5 }
+        );
+    }
+}
+
+#[test]
+fn mouse_control_click_marks_exact_rows_without_opening_or_moving() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.sidebar_visible = false;
+    app.preview_split = false;
+    let ids = app
+        .account()
+        .unwrap()
+        .messages
+        .iter()
+        .map(|m| m.id.clone())
+        .collect::<Vec<_>>();
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let click = |app: &mut super::App, row| {
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row,
+                modifiers: KeyModifiers::CONTROL,
+            },
+            100,
+            24,
+        )
+    };
+    click(&mut app, 2);
+    click(&mut app, 4);
+    assert_eq!(app.message_marked.len(), 2);
+    assert!(app.message_marked.contains(&ids[1]));
+    assert!(app.message_marked.contains(&ids[3]));
+    assert_eq!(app.account().unwrap().message_index, 0);
+    assert!(!app.message_open);
+    click(&mut app, 2);
+    assert_eq!(app.message_marked.len(), 1);
+    assert!(app.message_marked.contains(&ids[3]));
+}
+
+#[test]
+fn mouse_thread_arrow_toggles_without_entering_reader() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.sidebar_visible = false;
+    app.preview_split = false;
+    let account = app.account_mut().unwrap();
+    account.threading_enabled = true;
+    for (index, message) in account.messages.iter_mut().enumerate() {
+        message.timestamp = 100 - index as i64;
+    }
+    account.messages[0].thread_id = Some("thread-test".into());
+    account.messages[1].thread_id = Some("thread-test".into());
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let x = (0..100).find(|&x| buffer[(x, 1)].symbol() == "▸").unwrap();
+    test_left_click(&mut app, x, 1, 100, 24);
+    assert!(app.account().unwrap().selected_inline_expanded());
+    assert!(!app.message_open);
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(x, 1)].symbol(), "▾");
+    test_left_click(&mut app, x, 1, 100, 24);
+    assert!(!app.account().unwrap().selected_inline_expanded());
+    assert!(!app.message_open);
+}
+
+#[test]
+fn mouse_compose_places_cursor_and_accepts_clicked_contact() {
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    let mut app = super::App::new(&config, vec![]);
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.contacts = crate::contacts::ContactBook::default();
+    app.contacts_autocomplete = true;
+    app.contacts
+        .upsert("Alex One", "alex1@example.org", false)
+        .unwrap();
+    app.contacts
+        .upsert("Alex Two", "alex2@example.org", false)
+        .unwrap();
+    let mut composer = Composer::new();
+    composer.to = "Alex".into();
+    composer.cursor = 4;
+    composer.subject = "a界b".into();
+    composer.body = "first\nsecond line".into();
+    app.composer = Some(composer);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let area = Rect::new(0, 0, 100, 30);
+    let suggestions = app.contact_suggestions();
+    let wanted = suggestions[1];
+    let target = (0..30)
+        .flat_map(|y| (0..100).map(move |x| (x, y)))
+        .find(|&(x, y)| crate::ui::contact_suggestion_mouse(&app, area, x, y) == Some(Some(wanted)))
+        .unwrap();
+    test_left_click(&mut app, target.0, target.1, 100, 30);
+    assert!(
+        app.composer
+            .as_ref()
+            .unwrap()
+            .to
+            .contains(app.contacts.entries[wanted].email.as_str())
+    );
+    assert_eq!(app.composer.as_ref().unwrap().field, ComposeField::To);
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let target = (0..30)
+        .flat_map(|y| (0..100).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            crate::ui::compose_mouse_field(&app, area, x, y) == Some((ComposeField::Subject, 2))
+        })
+        .unwrap();
+    test_left_click(&mut app, target.0, target.1, 100, 30);
+    assert_eq!(app.composer.as_ref().unwrap().field, ComposeField::Subject);
+    assert_eq!(app.composer.as_ref().unwrap().cursor, 2);
+    assert_eq!(app.composer.as_ref().unwrap().mode, ComposeMode::Insert);
+}
+
+#[test]
+fn mouse_help_click_executes_filtered_mail_action() {
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.help_visible = true;
+    app.help_query = "toggle desktop notifications".into();
+    app.help_selected = app.help_matches()[0];
+    let old = app.new_mail_notifications_enabled;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let area = Rect::new(0, 0, 100, 30);
+    let target = (0..30)
+        .flat_map(|y| (0..100).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            crate::ui::help_mouse_entry(
+                area,
+                crate::app::HELP_ENTRIES,
+                &app.help_query,
+                app.help_selected,
+                app.help_scroll,
+                x,
+                y,
+            )
+            .is_some_and(|entry| entry.key == "n")
+        })
+        .unwrap();
+    test_left_click(&mut app, target.0, target.1, 100, 30);
+    assert!(!app.help_visible);
+    assert_ne!(app.new_mail_notifications_enabled, old);
+}
+
+#[test]
+fn reader_mouse_map_tracks_wrapped_literal_url_without_opening_external_app() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.message_open = true;
+    app.focus = Focus::Preview;
+    let account = app.account_mut().unwrap();
+    account.prefer_html = false;
+    let id = account.messages[0].id.clone();
+    let raw = b"Subject: Test\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nThis is a long body line with a link https://example.org/long-path\r\n";
+    account
+        .bodies
+        .insert(id.clone(), crate::mail::parse_body(id, raw).unwrap());
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert!(!app.reader_mouse_links.hits.is_empty());
+    let (_, row, column) = app.reader_mouse_links.hits[0];
+    app.reader_navigation.row = row;
+    app.reader_navigation.column = column;
+    assert_eq!(
+        app.link_under_reader_cursor().as_deref(),
+        Some("https://example.org/long-path")
+    );
+}
+
+#[test]
+fn alt_h_can_hide_sidebar_and_alt_l_restores_it() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.sidebar_visible = true;
+    app.mailbox_width_percent = 14;
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    std::fs::write(&config_path, "[ui]\nmailbox_width_percent = 14\n").unwrap();
+    app.theme_config_path = Some(config_path.clone());
+    let saved_width = || {
+        crate::config::Config::load_or_empty(Some(&config_path))
+            .unwrap()
+            .ui
+            .mailbox_width_percent
+    };
+    let shrink = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT);
+    let grow = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT);
+    app.handle_key(shrink);
+    assert!(app.sidebar_visible);
+    assert_eq!(app.mailbox_width_percent, 12);
+    app.handle_key(shrink);
+    assert!(!app.sidebar_visible);
+    assert_eq!(app.mailbox_width_percent, 0);
+    assert!(app.panel_width_save_deadline().is_some());
+    assert_eq!(saved_width(), 14);
+    app.flush_panel_widths(true);
+    assert!(app.panel_width_save_deadline().is_none());
+    assert_eq!(saved_width(), 0);
+    assert_eq!(app.focus, Focus::Messages);
+    app.handle_key(shrink);
+    assert!(!app.sidebar_visible);
+    // Hidden sidebar must not swallow mail-list scrolling.
+    let before = app.account().unwrap().message_index;
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        100,
+        24,
+    );
+    assert_ne!(app.account().unwrap().message_index, before);
+    app.handle_key(grow);
+    assert!(app.sidebar_visible);
+    assert_eq!(app.mailbox_width_percent, 12);
+    app.handle_key(grow);
+    assert_eq!(app.mailbox_width_percent, 14);
+    app.flush_panel_widths(true);
+    assert_eq!(saved_width(), 14);
+    app.handle_command(crate::app::Command::ToggleSidebar);
+    assert!(!app.sidebar_visible);
+    app.flush_panel_widths(true);
+    assert_eq!(saved_width(), 0);
+    let config = crate::config::Config::load_or_empty(Some(&config_path)).unwrap();
+    let restarted = super::App::new(&config, Vec::new());
+    assert!(!restarted.sidebar_visible);
+    assert_eq!(restarted.mailbox_width_percent, 0);
+    assert_eq!(restarted.focus, Focus::Messages);
+    app.handle_command(crate::app::Command::ToggleSidebar);
+    assert!(app.sidebar_visible);
+    assert_eq!(app.mailbox_width_percent, 14);
+    app.flush_panel_widths(true);
+    assert_eq!(saved_width(), 14);
+}
+
+#[test]
+fn mouse_reader_drag_selects_wrapped_text_and_context_menu_selects_all() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.message_open = true;
+    app.focus = Focus::Preview;
+    let account = app.account_mut().unwrap();
+    account.prefer_html = false;
+    let id = account.messages[0].id.clone();
+    let raw = b"Subject: Test\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nA long line of text that wraps across the terminal width.\r\nSecond line\r\n";
+    account
+        .bodies
+        .insert(id.clone(), crate::mail::parse_body(id, raw).unwrap());
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let mapping = app.reader_mouse_links.text_hits.as_ptr();
+    assert!(!app.reader_mouse_links.text_hits.is_empty());
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    assert_eq!(mapping, app.reader_mouse_links.text_hits.as_ptr());
+    let locate = |position| {
+        app.reader_mouse_links
+            .text_hits
+            .iter()
+            .find(|(_, p)| *p == position)
+            .map(|(rect, _)| (rect.x, rect.y))
+            .unwrap()
+    };
+    let start = ReaderPosition { line: 0, column: 2 };
+    let end = ReaderPosition {
+        line: 0,
+        column: 44,
+    };
+    let (x1, y1) = locate(start);
+    let (x2, y2) = locate(end);
+    assert!(y2 > y1);
+    let send = |app: &mut super::App, kind, x, y| {
+        app.handle_mouse(
+            MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            40,
+            24,
+        )
+    };
+    send(&mut app, MouseEventKind::Down(MouseButton::Left), x1, y1);
+    send(&mut app, MouseEventKind::Drag(MouseButton::Left), x2, y2);
+    send(&mut app, MouseEventKind::Up(MouseButton::Left), x2, y2);
+    assert_eq!(
+        app.reader_visual_range(),
+        Some(ReaderSelection { start, end })
+    );
+    send(&mut app, MouseEventKind::Down(MouseButton::Right), x2, y2);
+    let (menu, copy) = app.text_mouse_menu_view(Rect::new(0, 0, 40, 24)).unwrap();
+    assert!(copy);
+    test_left_click(&mut app, menu.x + 2, menu.y + 2, 40, 24);
+    let selection = app.reader_visual_range().unwrap();
+    let body = app.reader_display_text().unwrap();
+    assert_eq!(
+        reader_selection_text(body, selection),
+        "A long line of text that wraps across the terminal width.\nSecond line"
+    );
+    assert!(app.text_mouse_menu_view(Rect::new(0, 0, 40, 24)).is_none());
+}
+
+#[test]
+fn mouse_compose_drag_and_copy_share_visual_register() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    let mut app = super::App::new(&config, vec![]);
+    app.setup = None;
+    app.show_startup_warnings = false;
+    let mut composer = Composer::new();
+    composer.subject = "a界bc".into();
+    app.composer = Some(composer);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let viewport = Rect::new(0, 0, 100, 30);
+    let locate = |cursor| {
+        (0..30)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                crate::ui::compose_mouse_field(&app, viewport, x, y)
+                    == Some((ComposeField::Subject, cursor))
+            })
+            .unwrap()
+    };
+    let (x1, y1) = locate(1);
+    let (x2, y2) = locate(2);
+    let send = |app: &mut super::App, kind, x, y| {
+        app.handle_mouse(
+            MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            30,
+        )
+    };
+    send(&mut app, MouseEventKind::Down(MouseButton::Left), x1, y1);
+    send(&mut app, MouseEventKind::Drag(MouseButton::Left), x2, y2);
+    send(&mut app, MouseEventKind::Up(MouseButton::Left), x2, y2);
+    assert_eq!(app.composer.as_ref().unwrap().mode, ComposeMode::Visual);
+    assert_eq!(app.composer.as_ref().unwrap().visual_range(), Some((1, 3)));
+    send(&mut app, MouseEventKind::Down(MouseButton::Right), x2, y2);
+    let (menu, can_copy) = app.text_mouse_menu_view(viewport).unwrap();
+    assert!(can_copy);
+    let foreground = app.theme().foreground;
+    let normal_bg = app.theme().popup_bg;
+    let hover_bg = app.theme().visual_selection_bg;
+    assert_eq!(app.text_mouse_menu_hover(viewport), None);
+    for row in 0..2 {
+        let hover = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: menu.x + 2,
+            row: menu.y + 1 + row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.handle_mouse_redraw(hover, 100, 30));
+        assert!(!app.handle_mouse_redraw(
+            MouseEvent {
+                column: menu.x + 3,
+                ..hover
+            },
+            100,
+            30
+        ));
+        assert_eq!(app.text_mouse_menu_hover(viewport), Some(row));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for item in 0..2 {
+            let expected = if item == row { hover_bg } else { normal_bg };
+            for x in menu.x + 1..menu.right() - 1 {
+                assert_eq!(buffer[(x, menu.y + 1 + item)].bg, expected);
+            }
+            assert_eq!(buffer[(menu.x + 2, menu.y + 1 + item)].fg, foreground);
+        }
+    }
+    // Leaving the menu clears its hover, without changing the selection.
+    send(&mut app, MouseEventKind::Moved, menu.x, menu.y);
+    assert_eq!(app.text_mouse_menu_hover(viewport), None);
+    assert_eq!(app.composer.as_ref().unwrap().visual_range(), Some((1, 3)));
+    test_left_click(&mut app, menu.x + 2, menu.y + 1, 100, 30);
+    assert_eq!(app.yank_register.as_ref().unwrap().text, "界b");
+    assert_eq!(app.composer.as_ref().unwrap().mode, ComposeMode::Normal);
+    assert!(app.text_mouse_menu_view(viewport).is_none());
+    // A new menu has no selection; disabled Copy cannot receive a highlight.
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    send(&mut app, MouseEventKind::Down(MouseButton::Right), x2, y2);
+    let (menu, can_copy) = app.text_mouse_menu_view(viewport).unwrap();
+    assert!(!can_copy);
+    send(&mut app, MouseEventKind::Moved, menu.x + 2, menu.y + 1);
+    assert_eq!(app.text_mouse_menu_hover(viewport), None);
+    send(&mut app, MouseEventKind::Moved, menu.x + 2, menu.y + 2);
+    assert_eq!(app.text_mouse_menu_hover(viewport), Some(1));
+}
+
+#[test]
+fn mouse_send_review_selects_without_sending() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    let mut app = super::App::new(&config, vec![]);
+    app.setup = None;
+    app.show_startup_warnings = false;
+    let mut composer = Composer::new();
+    composer.confirm_send = true;
+    composer.body = "alpha beta\nsecond line".into();
+    app.composer = Some(composer);
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let viewport = Rect::new(0, 0, 100, 30);
+    let locate = |column| {
+        (0..30)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                crate::ui::send_review_mouse_position(&app, viewport, x, y)
+                    == Some(ReaderPosition { line: 0, column })
+            })
+            .unwrap()
+    };
+    let (x1, y1) = locate(0);
+    let (x2, y2) = locate(4);
+    let send = |app: &mut super::App, kind, x, y| {
+        app.handle_mouse(
+            MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            30,
+        )
+    };
+    send(&mut app, MouseEventKind::Down(MouseButton::Left), x1, y1);
+    send(&mut app, MouseEventKind::Drag(MouseButton::Left), x2, y2);
+    send(&mut app, MouseEventKind::Up(MouseButton::Left), x2, y2);
+    assert!(
+        app.composer
+            .as_ref()
+            .unwrap()
+            .preview_visual_range()
+            .is_some()
+    );
+    send(&mut app, MouseEventKind::Down(MouseButton::Right), x2, y2);
+    let (menu, can_copy) = app.text_mouse_menu_view(viewport).unwrap();
+    assert!(can_copy);
+    test_left_click(&mut app, menu.x + 2, menu.y + 1, 100, 30);
+    assert_eq!(app.yank_register.as_ref().unwrap().text, "alpha");
+    let composer = app.composer.as_ref().unwrap();
+    assert!(composer.confirm_send);
+    assert!(!composer.sending);
+    assert!(app.send_grace.is_none());
+}
+
+#[test]
+fn staged_mailbox_counts_survive_page_eviction_and_offline_undo() {
+    let (root, mut app) = bulk_seen_fixture();
+    app.account_mut().unwrap().cache_writer = Some(crate::cache::Writer::for_test_mutations(
+        root.path().join("mutations.json"),
+    ));
+    let id = app.account().unwrap().messages[0].id.clone();
+    app.start_mutation(
+        "INBOX".into(),
+        vec![id.clone()],
+        super::MutationKind::Delete,
+    );
+    let account = app.account_mut().unwrap();
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 2);
+    account.messages.retain(|message| message.id != id);
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 2);
+    let due = app.mail_undo_deadline().unwrap();
+    assert!(app.commit_due_mail_actions(due));
+    assert_eq!(app.account().unwrap().mailboxes[0].unread, 2);
+    app.handle_command(super::Command::UndoMail);
+    let account = app.account().unwrap();
+    assert_eq!(account.mailboxes[0].unread, 3);
+    assert_eq!(account.mailboxes[0].total, 5);
+    assert!(account.messages.iter().any(|message| message.id == id));
+}
+
+#[test]
+fn waiting_mail_projection_reuses_ids_and_respects_generation_changes() {
+    let (_root, mut app) = bulk_seen_fixture();
+    app.account_mut().unwrap().unverified_mailboxes.clear();
+    let id = app.account().unwrap().messages[0].id.clone();
+    app.start_mutation(
+        "INBOX".into(),
+        vec![id.clone()],
+        super::MutationKind::Delete,
+    );
+    let account = app.account_mut().unwrap();
+    let hidden = account.hidden_mail_ids();
+    assert!(hidden.contains(&id));
+    assert!(std::sync::Arc::ptr_eq(&hidden, &account.hidden_mail_ids()));
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 2);
+    account
+        .cache_identities
+        .insert("INBOX".into(), CacheIdentity::Imap(101));
+    assert!(account.hidden_mail_ids().is_empty());
+    assert_eq!(account.displayed_mailbox_unread(&account.mailboxes[0]), 3);
+    account
+        .cache_identities
+        .insert("INBOX".into(), CacheIdentity::Imap(100));
+    assert!(account.hidden_mail_ids().contains(&id));
+    app.handle_command(super::Command::UndoMail);
+    assert!(app.account().unwrap().hidden_mail_ids().is_empty());
+}
+
+#[test]
+fn ordinary_mouse_motion_does_not_request_redraw() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    assert!(!app.mouse_hover_active());
+    assert!(!app.handle_mouse_redraw(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 20,
+            row: 5,
+            modifiers: KeyModifiers::NONE
+        },
+        100,
+        24
+    ));
 }

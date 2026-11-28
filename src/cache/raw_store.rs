@@ -1,5 +1,31 @@
 //! Disk-backed original MIME storage and bounded pruning.
 use super::*;
+use std::sync::OnceLock;
+
+// An upper bound, not a per-file index. Replacements are conservatively
+// charged at their full size. Periodic rescans account for other processes.
+const RAW_PRUNE_AFTER_WRITES: usize = 8;
+const RAW_PRUNE_AFTER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TRACKED_RAW_DIRS: usize = 64;
+
+struct RawBudget {
+    bytes: u64,
+    writes: usize,
+    added_bytes: u64,
+    scanned: Instant,
+}
+
+impl RawBudget {
+    fn needs_scan(&self, added: u64) -> bool {
+        self.writes + 1 >= RAW_PRUNE_AFTER_WRITES
+            || self.added_bytes.saturating_add(added) >= RAW_PRUNE_AFTER_BYTES
+            || self.bytes.saturating_add(added) > MAX_RAW_CACHE_BYTES
+            || self.scanned.elapsed() >= Duration::from_secs(30)
+    }
+}
+
+type SharedRawBudget = Arc<Mutex<Option<RawBudget>>>;
+static RAW_BUDGETS: OnceLock<Mutex<HashMap<PathBuf, SharedRawBudget>>> = OnceLock::new();
 
 impl RawStore {
     pub(super) fn raw_path(
@@ -73,10 +99,48 @@ impl RawStore {
         tmp.write_all(raw)?;
         tmp.flush()?;
         tmp.persist(path).map_err(|error| error.error)?;
-        self.prune()
+        self.prune_after_write(raw.len() as u64)
     }
 
-    pub(super) fn prune(&self) -> std::io::Result<()> {
+    fn prune_after_write(&self, added: u64) -> std::io::Result<()> {
+        let budgets = RAW_BUDGETS.get_or_init(|| Mutex::new(HashMap::new()));
+        let state = {
+            let Ok(mut budgets) = budgets.lock() else {
+                return self.prune().map(|_| ());
+            };
+            // Bound process-wide bookkeeping even when accounts are reloaded.
+            if budgets.len() >= MAX_TRACKED_RAW_DIRS && !budgets.contains_key(&self.dir) {
+                budgets.clear();
+            }
+            Arc::clone(budgets.entry(self.dir.clone()).or_default())
+        };
+        // Only serialize pruning for this account, never for unrelated servers.
+        let Ok(mut state) = state.lock() else {
+            return self.prune().map(|_| ());
+        };
+        if let Some(budget) = state.as_mut()
+            && !budget.needs_scan(added)
+        {
+            budget.bytes = budget.bytes.saturating_add(added);
+            budget.added_bytes = budget.added_bytes.saturating_add(added);
+            budget.writes += 1;
+            return Ok(());
+        }
+        *state = None;
+        let start = Instant::now();
+        let result = self.prune();
+        crate::perf::record("cache_raw_prune", None, start.elapsed(), result.is_ok());
+        let bytes = result?;
+        *state = Some(RawBudget {
+            bytes,
+            writes: 0,
+            added_bytes: 0,
+            scanned: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn prune(&self) -> std::io::Result<u64> {
         let mut files = Vec::new();
         let mut total = 0u64;
         for entry in fs::read_dir(&self.dir)? {
@@ -109,7 +173,7 @@ impl RawStore {
                 }
             }
         }
-        Ok(())
+        Ok(total)
     }
 }
 
@@ -132,4 +196,27 @@ fn identical_raw(path: &Path, raw: &[u8]) -> bool {
     }
     // A concurrent replacement must not be mistaken for an equal longer file.
     file.read(&mut buffer[..1]).is_ok_and(|n| n == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_prune_budget_batches_small_writes_but_rescans_near_cap() {
+        let mut budget = RawBudget {
+            bytes: 1024,
+            writes: 0,
+            added_bytes: 0,
+            scanned: Instant::now(),
+        };
+        assert!(!budget.needs_scan(1024));
+        budget.writes = RAW_PRUNE_AFTER_WRITES - 1;
+        assert!(budget.needs_scan(1024));
+        budget.writes = 0;
+        budget.bytes = MAX_RAW_CACHE_BYTES;
+        assert!(budget.needs_scan(1));
+        budget.bytes = 1024;
+        assert!(budget.needs_scan(RAW_PRUNE_AFTER_BYTES));
+    }
 }

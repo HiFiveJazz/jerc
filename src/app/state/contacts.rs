@@ -2,6 +2,154 @@
 
 use super::*;
 
+/// Store only affected contacts, never an entire address book per action.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct ContactChange {
+    before: Vec<crate::contacts::Contact>,
+    after: Vec<crate::contacts::Contact>,
+}
+
+// Bound retained contact snapshots as well as action count. Never discard
+// the most recent action just because it is a large bulk edit.
+const CONTACT_HISTORY_BYTES: usize = 2 * 1024 * 1024;
+
+impl ContactChange {
+    fn retained_bytes(&self) -> usize {
+        [&self.before, &self.after]
+            .into_iter()
+            .map(|contacts| {
+                contacts.capacity() * std::mem::size_of::<crate::contacts::Contact>()
+                    + contacts
+                        .iter()
+                        .map(|contact| contact.name.capacity() + contact.email.capacity())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+}
+
+impl App {
+    pub(super) fn trim_contact_history(&mut self) {
+        let mut bytes = self
+            .contact_undo
+            .iter()
+            .chain(&self.contact_redo)
+            .map(ContactChange::retained_bytes)
+            .sum::<usize>();
+        while bytes > CONTACT_HISTORY_BYTES && self.contact_undo.len() + self.contact_redo.len() > 1
+        {
+            // Preserve the nearest undo and redo when possible; older entries
+            // are at the front of each stack.
+            let removed = if self.contact_undo.len() > 1 || self.contact_redo.is_empty() {
+                self.contact_undo.pop_front()
+            } else {
+                self.contact_redo.pop_front()
+            };
+            if let Some(change) = removed {
+                bytes = bytes.saturating_sub(change.retained_bytes());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remember_contact_change(
+        &mut self,
+        before: Vec<crate::contacts::Contact>,
+        after: Vec<crate::contacts::Contact>,
+    ) {
+        if before.is_empty() || before == after {
+            return;
+        }
+        if self.contact_undo.len() >= 32 {
+            self.contact_undo.pop_front();
+        }
+        self.contact_undo.push_back(ContactChange { before, after });
+        self.contact_redo.clear();
+        self.trim_contact_history();
+    }
+
+    fn replay_contact_change(&mut self, modal: &mut ContactsModal, redo: bool) {
+        if !self.contacts_writable {
+            return;
+        }
+        let history = if redo {
+            &mut self.contact_redo
+        } else {
+            &mut self.contact_undo
+        };
+        let Some(change) = history.pop_back() else {
+            self.status = StatusLine::temporary(
+                if redo {
+                    "nothing to redo"
+                } else {
+                    "nothing to undo"
+                },
+                Duration::from_secs(2),
+            );
+            return;
+        };
+        let (expected, replacement) = if redo {
+            (&change.before, &change.after)
+        } else {
+            (&change.after, &change.before)
+        };
+        // Don't overwrite a learned or manually edited contact that has changed
+        // since this action. Validate the whole selection before mutating any.
+        let affected = change
+            .before
+            .iter()
+            .chain(&change.after)
+            .map(|c| c.email.to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        let actual = self
+            .contacts
+            .entries
+            .iter()
+            .filter(|c| affected.contains(&c.email.to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        if actual.len() != expected.len()
+            || actual.iter().any(|c| !expected.contains(c))
+            || self
+                .contacts
+                .entries
+                .len()
+                .saturating_sub(actual.len())
+                .saturating_add(replacement.len())
+                > crate::contacts::MAX_CONTACTS
+        {
+            history.push_back(change);
+            self.status = StatusLine::error("contacts changed; cannot replay this action");
+            return;
+        }
+        self.contacts
+            .entries
+            .retain(|c| !affected.contains(&c.email.to_ascii_lowercase()));
+        self.contacts.entries.extend(replacement.iter().cloned());
+        let destination = if redo {
+            &mut self.contact_undo
+        } else {
+            &mut self.contact_redo
+        };
+        if destination.len() >= 32 {
+            destination.pop_front();
+        }
+        destination.push_back(change);
+        self.mark_contacts_dirty();
+        modal.clear_selection();
+        modal.matches = self.contacts.filtered(&modal.query);
+        modal.ensure_visible(modal.matches.len());
+        self.status = StatusLine::temporary(
+            if redo {
+                "contact action redone"
+            } else {
+                "contact action undone"
+            },
+            Duration::from_secs(2),
+        );
+    }
+}
+
 impl App {
     /// On-disk writes are delayed to batch incoming pages; no I/O in drawing.
     pub(super) fn mark_contacts_dirty(&mut self) {
@@ -453,10 +601,15 @@ impl App {
                         let mut ids = modal.action_ids(&self.contacts);
                         // Remove highest indices first so earlier indices stay valid.
                         ids.sort_unstable_by(|a, b| b.cmp(a));
+                        let before = ids
+                            .iter()
+                            .map(|&id| self.contacts.entries[id].clone())
+                            .collect();
                         for id in &ids {
                             self.contacts.entries.remove(*id);
                         }
                         if !ids.is_empty() {
+                            self.remember_contact_change(before, Vec::new());
                             self.mark_contacts_dirty();
                         }
                         modal.clear_selection();
@@ -527,6 +680,7 @@ impl App {
                 // Ctrl+Enter instead of Ctrl+Char('j').
                 KeyCode::Char('j' | 'J') | KeyCode::Enter => modal.smooth(len, SMOOTH_SCROLL_ROWS),
                 KeyCode::Char('k' | 'K') => modal.smooth(len, -SMOOTH_SCROLL_ROWS),
+                KeyCode::Char('y') => self.replay_contact_change(modal, true),
                 _ => {}
             }
             return true;
@@ -595,7 +749,8 @@ impl App {
                     );
                 }
             }
-            KeyCode::Char('p') => {
+            KeyCode::Char('u') => self.replay_contact_change(modal, false),
+            KeyCode::Char('f') => {
                 if !self.contacts_writable {
                     self.status = StatusLine::error(
                         "contacts are read-only: fix the contacts.json load error",
@@ -604,10 +759,19 @@ impl App {
                     let ids = modal.action_ids(&self.contacts);
                     if !ids.is_empty() {
                         let focused = modal.matches.get(modal.selected).copied();
+                        let before = ids
+                            .iter()
+                            .map(|&id| self.contacts.entries[id].clone())
+                            .collect();
                         let all_favorite = ids.iter().all(|&id| self.contacts.entries[id].favorite);
                         for &id in &ids {
                             self.contacts.entries[id].favorite = !all_favorite;
                         }
+                        let after = ids
+                            .iter()
+                            .map(|&id| self.contacts.entries[id].clone())
+                            .collect();
+                        self.remember_contact_change(before, after);
                         self.mark_contacts_dirty();
                         modal.clear_selection();
                         modal.matches = self.contacts.filtered(&modal.query);

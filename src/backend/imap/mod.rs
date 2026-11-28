@@ -13,8 +13,12 @@ use io_imap::client::{
     ImapMailboxWatchStreamOptions,
 };
 use io_imap::rfc3501::{
-    append::ImapMessageAppendOptions, copy::ImapMessageCopyOptions, fetch::ImapMessageFetchOptions,
-    login::ImapLoginOptions, select::ImapMailboxSelectOptions, store::ImapMessageStoreOptions,
+    append::ImapMessageAppendOptions,
+    copy::{ImapCopyUid, ImapMessageCopyOptions},
+    fetch::ImapMessageFetchOptions,
+    login::ImapLoginOptions,
+    select::ImapMailboxSelectOptions,
+    store::ImapMessageStoreOptions,
 };
 use io_imap::rfc6851::r#move::ImapMessageMoveOptions;
 use io_imap::rfc7628::auth_oauthbearer::ImapAuthOauthbearerOptions;
@@ -34,7 +38,8 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use url::Url;
 
-use crate::backend::{MailBackend, MailboxSyncHint, MailboxView};
+use crate::backend::{MailBackend, MailboxSyncHint, MailboxView, MoveUndo};
+mod body;
 mod threads;
 use self::threads as imap_threads;
 use crate::mail::{
@@ -909,6 +914,97 @@ impl ImapBackend {
             .context("IMAP native conversation request failed")
     }
 
+    fn gmail_global_ids(&mut self, ids: &[MessageId]) -> Result<Vec<u64>> {
+        let requested = ids
+            .iter()
+            .map(Self::uid_from_id)
+            .collect::<Result<HashSet<_>>>()?;
+        if requested.len() != ids.len() || ids.is_empty() {
+            bail!("invalid Gmail undo selection");
+        }
+        let sequence = requested
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let response = self.thread_raw(&format!("UID FETCH {sequence} (UID X-GM-MSGID)"))?;
+        let groups = imap_threads::gmail_numeric_groups(
+            &imap_threads::checked_response(&response)?,
+            "X-GM-MSGID",
+        )?;
+        if groups.len() != ids.len()
+            || groups.values().any(|uids| uids.len() != 1)
+            || groups.values().flatten().copied().collect::<HashSet<_>>() != requested
+        {
+            bail!("incomplete Gmail message identity response; refusing unsafe archive");
+        }
+        Ok(groups.into_keys().collect())
+    }
+
+    fn gmail_labels(&mut self, ids: &[MessageId]) -> Result<Vec<(u64, Vec<String>)>> {
+        self.check_many_uid_generations(ids)?;
+        let requested = ids
+            .iter()
+            .map(Self::uid_from_id)
+            .collect::<Result<HashSet<_>>>()?;
+        anyhow::ensure!(
+            !requested.is_empty() && requested.len() == ids.len() && requested.len() <= 512,
+            "invalid Gmail label selection"
+        );
+        let sequence = requested
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let response = self.thread_raw(&format!(
+            "UID FETCH {sequence} (UID X-GM-MSGID X-GM-LABELS)"
+        ))?;
+        imap_threads::gmail_label_snapshot(&imap_threads::checked_response(&response)?, &requested)
+    }
+
+    fn gmail_lookup(&mut self, mailbox: &str, global_ids: &[u64]) -> Result<Vec<MessageId>> {
+        anyhow::ensure!(
+            !global_ids.is_empty()
+                && global_ids.len() <= 512
+                && global_ids.iter().all(|id| *id != 0),
+            "invalid Gmail undo identity"
+        );
+        self.select(mailbox)?;
+        let validity = self
+            .selected_uid_validity
+            .context("missing Gmail UIDVALIDITY")?;
+        let mut ids = Vec::new();
+        for chunk in global_ids.chunks(32) {
+            let query = format!(
+                "UID SEARCH {}{}",
+                "OR ".repeat(chunk.len().saturating_sub(1)),
+                chunk
+                    .iter()
+                    .map(|id| format!("X-GM-MSGID {id}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            let response = self.thread_raw(&query)?;
+            let found = imap_threads::search_uids(&imap_threads::checked_response(&response)?)?;
+            anyhow::ensure!(
+                found.len() == chunk.len(),
+                "Gmail message identity missing or ambiguous"
+            );
+            ids.extend(
+                found
+                    .into_iter()
+                    .map(|uid| MessageId(format!("imap-uid:{validity}:{uid}"))),
+            );
+        }
+        let verified = self.gmail_global_ids(&ids)?;
+        anyhow::ensure!(
+            verified.into_iter().collect::<HashSet<_>>()
+                == global_ids.iter().copied().collect::<HashSet<_>>(),
+            "Gmail message identity changed"
+        );
+        Ok(ids)
+    }
+
     fn query_conversations(
         &mut self,
         name: &str,
@@ -1170,20 +1266,28 @@ impl ImapBackend {
             .with_context(|| format!("reading status for {name:?}"));
         crate::perf::record("imap_status", None, started.elapsed(), items_result.is_ok());
         let items = complete_imap_output(items_result?, "STATUS")?;
-        let mut total = 0usize;
-        let mut unread = 0usize;
+        let (mut total, mut unread) = (None, None);
         let (mut validity, mut next) = (None, None);
         for item in items {
             match item {
-                StatusDataItem::Messages(value) => total = value as usize,
-                StatusDataItem::Unseen(value) => unread = value as usize,
+                StatusDataItem::Messages(value) => total = Some(value as usize),
+                StatusDataItem::Unseen(value) => unread = Some(value as usize),
                 StatusDataItem::UidNext(value) => next = Some(value.get()),
                 StatusDataItem::UidValidity(value) => validity = Some(value.get()),
                 _ => {}
             }
         }
-        Ok(((total, unread), validity, next))
+        Ok((validate_status_counts(total, unread)?, validity, next))
     }
+}
+
+fn validate_status_counts(total: Option<usize>, unread: Option<usize>) -> Result<(usize, usize)> {
+    let total = total.context("IMAP STATUS omitted MESSAGES")?;
+    let unread = unread.context("IMAP STATUS omitted UNSEEN")?;
+    if unread > total {
+        bail!("IMAP STATUS returned more unread messages than total messages");
+    }
+    Ok((total, unread))
 }
 
 impl MailBackend for ImapBackend {
@@ -1565,7 +1669,7 @@ impl MailBackend for ImapBackend {
     }
 
     fn notification_raw(&mut self, mailbox: &str, id: &MessageId) -> Result<Vec<u8>> {
-        self.fetch_raw_limited(mailbox, id, MAX_BODY_MESSAGE_BYTES)
+        self.reader_notification(mailbox, id)
     }
 
     fn mailbox_uid_next(&self, name: &str) -> Option<u32> {
@@ -1589,8 +1693,33 @@ impl MailBackend for ImapBackend {
     }
 
     fn fetch_body(&mut self, mailbox: &str, id: &MessageId) -> Result<MessageBody> {
-        let raw = self.fetch_raw_limited(mailbox, id, MAX_BODY_MESSAGE_BYTES)?;
-        parse_body_compact(id.clone(), &raw).context("parsing IMAP message body")
+        self.reader_body(mailbox, id, None)
+    }
+
+    fn fetch_body_sized(
+        &mut self,
+        mailbox: &str,
+        id: &MessageId,
+        size: Option<u64>,
+    ) -> Result<MessageBody> {
+        self.reader_body(mailbox, id, size)
+    }
+
+    fn list_native_attachments(
+        &mut self,
+        mailbox: &str,
+        id: &MessageId,
+    ) -> Result<Option<Vec<super::RemoteAttachment>>> {
+        self.large_attachments(mailbox, id)
+    }
+
+    fn download_native_attachment_into(
+        &mut self,
+        mailbox: &str,
+        attachment: &super::RemoteAttachment,
+        writer: &mut dyn Write,
+    ) -> Result<()> {
+        self.stream_large_attachment(mailbox, attachment, writer)
     }
 
     fn fetch_raw(&mut self, mailbox: &str, id: &MessageId) -> Result<Vec<u8>> {
@@ -1663,6 +1792,35 @@ impl MailBackend for ImapBackend {
             .store(sequence, kind, vec![Flag::Seen], opts)
             .context("updating IMAP seen flag")?;
         Ok(())
+    }
+
+    fn set_seen_batch(
+        &mut self,
+        mailbox: &str,
+        ids: &[MessageId],
+        seen: bool,
+    ) -> Option<Result<Vec<bool>>> {
+        Some((|| {
+            self.ensure_selected(mailbox)?;
+            for id in ids {
+                self.check_uid_generation(id)?;
+            }
+            let sequence = Self::uid_sequence_many(ids)?;
+            let kind = if seen {
+                StoreType::Add
+            } else {
+                StoreType::Remove
+            };
+            self.session()?
+                .store(
+                    sequence,
+                    kind,
+                    vec![Flag::Seen],
+                    ImapMessageStoreOptions { uid: true },
+                )
+                .context("updating IMAP seen flags")?;
+            Ok(vec![true; ids.len()])
+        })())
     }
 
     fn delete(&mut self, mailbox: &str, id: &MessageId) -> Result<()> {
@@ -1817,6 +1975,377 @@ impl MailBackend for ImapBackend {
         self.note_removed(source, ids.len());
         Ok(())
     }
+    fn move_many_with_undo(
+        &mut self,
+        source: &str,
+        destination: &str,
+        ids: &[MessageId],
+    ) -> Result<Option<MoveUndo>> {
+        if ids.is_empty() || source == destination {
+            return Ok(None);
+        }
+        // Re-select, even if cached as selected, to validate the source generation.
+        self.select(source)?;
+        self.check_many_uid_generations(ids)?;
+        let source_validity = self.selected_uid_validity;
+        let gmail_special = if gmail_host(&self.source.host) {
+            self.list_mailboxes()?.iter().any(|m| {
+                (m.name == source || m.name == destination)
+                    && (m.name.to_ascii_lowercase().starts_with("[gmail]/")
+                        || m.name.to_ascii_lowercase().starts_with("[googlemail]/"))
+                    && matches!(m.role, MailboxRole::Trash | MailboxRole::Junk)
+            })
+        } else {
+            false
+        };
+        let requested = ids
+            .iter()
+            .map(Self::uid_from_id)
+            .collect::<Result<HashSet<_>>>()?;
+        let destination_mailbox = mailbox_from_name(destination)?;
+        let sequence = Self::uid_sequence_many(ids)?;
+        // Do not retry COPY after an ambiguous MOVE failure. Choose the
+        // supported operation before sending any mutation.
+        let response = self.thread_raw("CAPABILITY")?;
+        let lines = imap_threads::checked_response(&response)?;
+        let has = |name: &str| {
+            lines.iter().any(|line| {
+                let mut words = line.split_ascii_whitespace();
+                words.next() == Some("*")
+                    && words
+                        .next()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("CAPABILITY"))
+                    && words.any(|w| w.eq_ignore_ascii_case(name))
+            })
+        };
+        let native_move = has("MOVE") || has("IMAP4rev2");
+        if gmail_special && !native_move {
+            bail!("Gmail Trash/Spam move requires native MOVE; refusing unsafe expunge fallback");
+        }
+        let before = if gmail_special {
+            self.gmail_labels(ids).ok()
+        } else {
+            None
+        };
+        let copyuid = if native_move {
+            self.session()?
+                .r#move(
+                    sequence,
+                    destination_mailbox,
+                    ImapMessageMoveOptions { uid: true },
+                )
+                .context("moving IMAP messages")?
+        } else {
+            // Without UIDPLUS we cannot safely expunge only the chosen UIDs.
+            if !has("UIDPLUS") {
+                bail!("IMAP server has neither MOVE nor UIDPLUS; cannot safely move messages");
+            }
+            let copyuid = self
+                .session()?
+                .copy(
+                    sequence.clone(),
+                    destination_mailbox,
+                    ImapMessageCopyOptions { uid: true },
+                )
+                .context("copying IMAP messages")?;
+            self.session()?
+                .store(
+                    sequence.clone(),
+                    StoreType::Add,
+                    vec![Flag::Deleted],
+                    ImapMessageStoreOptions { uid: true },
+                )
+                .context("marking moved IMAP messages deleted")?;
+            self.session()?
+                .uid_expunge(sequence)
+                .context("expunging moved IMAP messages")?;
+            copyuid
+        };
+        self.note_removed(source, ids.len());
+        // Gmail has one message with multiple labels. Never trust a reverse
+        // COPYUID alone. Capture the observed post-move labels and global IDs.
+        if gmail_host(&self.source.host) {
+            if let (Some(before), Some(source_validity)) = (before, source_validity) {
+                let global_ids = before.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                // Move completed; failure to obtain a receipt must not repeat it.
+                if let Ok(destination_ids) = self.gmail_lookup(destination, &global_ids)
+                    && let Some(destination_validity) = self.selected_uid_validity
+                    && let Ok(after) = self.gmail_labels(&destination_ids)
+                {
+                    return Ok(Some(MoveUndo::GmailSpecial {
+                        source: source.to_owned(),
+                        destination: destination.to_owned(),
+                        source_validity,
+                        destination_validity,
+                        before,
+                        after,
+                        undone: false,
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(source_validity.and_then(|source_validity| {
+            let destination_ids = verified_copyuid(&requested, copyuid)?;
+            Some(MoveUndo::Imap {
+                source: source.to_owned(),
+                destination: destination.to_owned(),
+                source_validity,
+                destination_ids,
+            })
+        }))
+    }
+
+    fn archive_many_with_undo(
+        &mut self,
+        source: &str,
+        destination: &str,
+        ids: &[MessageId],
+    ) -> Result<Option<MoveUndo>> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        if !is_gmail_archive(&self.source.host, source, destination) {
+            return self.move_many_with_undo(source, destination, ids);
+        }
+        self.select(source)?;
+        self.check_many_uid_generations(ids)?;
+        let source_validity = self.selected_uid_validity;
+        // X-GM-MSGID is Gmail's stable message identity, not the RFC
+        // Message-ID header or X-GM-THRID (which identifies a conversation).
+        // If this optional preflight cannot prove all identities, refuse to
+        // create a misleading undo receipt, but do not invent a mapping.
+        let global_ids = self.gmail_global_ids(ids)?;
+        self.archive_many(source, destination, ids)?;
+        Ok(
+            source_validity.map(|source_validity| MoveUndo::GmailArchive {
+                source: source.to_owned(),
+                destination: destination.to_owned(),
+                source_validity,
+                global_ids,
+                undone: false,
+            }),
+        )
+    }
+
+    fn undo_move(&mut self, receipt: &MoveUndo) -> Result<Option<MoveUndo>> {
+        match receipt {
+            MoveUndo::Imap {
+                source,
+                destination,
+                source_validity,
+                destination_ids,
+            } => {
+                if gmail_host(&self.source.host) {
+                    bail!("Gmail label moves require a Gmail undo receipt");
+                }
+                self.select(source)?;
+                if self.selected_uid_validity != Some(*source_validity) {
+                    bail!("original mailbox generation changed; refusing undo");
+                }
+                self.select(destination)?;
+                self.check_many_uid_generations(destination_ids)?;
+                // The selected UIDs must still exist. A successful UID MOVE
+                // for nonexistent UIDs otherwise reports success without moving.
+                let requested = destination_ids
+                    .iter()
+                    .map(Self::uid_from_id)
+                    .collect::<Result<HashSet<_>>>()?;
+                let response = self.thread_raw(&format!(
+                    "UID SEARCH UID {}",
+                    requested
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))?;
+                let found = imap_threads::search_uids(&imap_threads::checked_response(&response)?)?;
+                if found.into_iter().collect::<HashSet<_>>() != requested {
+                    bail!("some moved messages no longer exist in the destination; refusing undo");
+                }
+                self.move_many_with_undo(destination, source, destination_ids)
+            }
+            MoveUndo::GmailArchive {
+                source,
+                destination,
+                source_validity,
+                global_ids,
+                undone,
+            } => {
+                if !is_gmail_archive(&self.source.host, source, destination) {
+                    bail!("Gmail archive identity changed; refusing undo");
+                }
+                self.select(source)?;
+                if self.selected_uid_validity != Some(*source_validity) {
+                    bail!("original Gmail mailbox generation changed; refusing undo");
+                }
+                let lookup = if *undone { source } else { destination };
+                self.select(lookup)?;
+                let validity = self
+                    .selected_uid_validity
+                    .context("missing Gmail UIDVALIDITY")?;
+                let mut ids = Vec::new();
+                // Bounded OR searches avoid one round trip per message and
+                // avoid a mailbox-wide scan. Verify all results before COPY.
+                for chunk in global_ids.chunks(32) {
+                    let query = format!(
+                        "UID SEARCH {}{}",
+                        "OR ".repeat(chunk.len().saturating_sub(1)),
+                        chunk
+                            .iter()
+                            .map(|id| format!("X-GM-MSGID {id}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                    let response = self.thread_raw(&query)?;
+                    let found =
+                        imap_threads::search_uids(&imap_threads::checked_response(&response)?)?;
+                    if found.len() != chunk.len() {
+                        bail!("archived Gmail messages are missing or ambiguous; refusing undo");
+                    }
+                    ids.extend(
+                        found
+                            .into_iter()
+                            .map(|uid| MessageId(format!("imap-uid:{validity}:{uid}"))),
+                    );
+                }
+                let verified = self.gmail_global_ids(&ids)?;
+                if verified.into_iter().collect::<HashSet<_>>()
+                    != global_ids.iter().copied().collect::<HashSet<_>>()
+                {
+                    bail!("Gmail message identity changed; refusing undo");
+                }
+                // Gmail All Mail is a virtual view. COPY adds INBOX; MOVE
+                // would remove unrelated membership from All Mail.
+                if *undone {
+                    self.archive_many(source, destination, &ids)?;
+                } else {
+                    self.unarchive_many(destination, source, &ids)?;
+                }
+                Ok(Some(MoveUndo::GmailArchive {
+                    source: source.clone(),
+                    destination: destination.clone(),
+                    source_validity: *source_validity,
+                    global_ids: global_ids.clone(),
+                    undone: !*undone,
+                }))
+            }
+            MoveUndo::GmailSpecial {
+                source,
+                destination,
+                source_validity,
+                destination_validity,
+                before,
+                after,
+                undone,
+            } => {
+                anyhow::ensure!(
+                    gmail_host(&self.source.host),
+                    "Gmail account changed; refusing replay"
+                );
+                let (from, to, from_validity, to_validity, expected, target) = if *undone {
+                    (
+                        source,
+                        destination,
+                        source_validity,
+                        destination_validity,
+                        before,
+                        after,
+                    )
+                } else {
+                    (
+                        destination,
+                        source,
+                        destination_validity,
+                        source_validity,
+                        after,
+                        before,
+                    )
+                };
+                // Both folders must still refer to the same generation.
+                self.select(to)?;
+                anyhow::ensure!(
+                    self.selected_uid_validity == Some(*to_validity),
+                    "Gmail destination generation changed; refusing replay"
+                );
+                let globals = expected.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                let ids = self.gmail_lookup(from, &globals)?;
+                anyhow::ensure!(
+                    self.selected_uid_validity == Some(*from_validity)
+                        && self.gmail_labels(&ids)? == *expected,
+                    "Gmail labels changed since the action; refusing replay"
+                );
+                let response = self.thread_raw("CAPABILITY")?;
+                let native = imap_threads::checked_response(&response)?
+                    .iter()
+                    .any(|line| {
+                        let mut words = line.split_ascii_whitespace();
+                        words.next() == Some("*")
+                            && words
+                                .next()
+                                .is_some_and(|w| w.eq_ignore_ascii_case("CAPABILITY"))
+                            && words.any(|w| {
+                                w.eq_ignore_ascii_case("MOVE")
+                                    || w.eq_ignore_ascii_case("IMAP4rev2")
+                            })
+                    });
+                anyhow::ensure!(
+                    native,
+                    "Gmail replay requires native MOVE; no expunge fallback"
+                );
+                let sequence = Self::uid_sequence_many(&ids)?;
+                self.session()?
+                    .r#move(
+                        sequence,
+                        mailbox_from_name(to)?,
+                        ImapMessageMoveOptions { uid: true },
+                    )
+                    .context("reversing Gmail special-folder move")?;
+                self.note_removed(from, ids.len());
+                let restored = self.gmail_lookup(to, &globals)?;
+                // Do not overwrite labels that another client may have changed.
+                // If Gmail did not restore the exact original membership, report
+                // the partial result and do not produce a misleading redo receipt.
+                anyhow::ensure!(
+                    self.selected_uid_validity == Some(*to_validity)
+                        && self.gmail_labels(&restored)? == *target,
+                    "Gmail moved the messages but did not restore all original labels; check the destination"
+                );
+                Ok(Some(MoveUndo::GmailSpecial {
+                    source: source.clone(),
+                    destination: destination.clone(),
+                    source_validity: *source_validity,
+                    destination_validity: *destination_validity,
+                    before: before.clone(),
+                    after: after.clone(),
+                    undone: !*undone,
+                }))
+            }
+            _ => bail!("undo receipt is not for this IMAP backend"),
+        }
+    }
+}
+
+fn verified_copyuid(
+    requested: &HashSet<u32>,
+    copyuid: Option<ImapCopyUid>,
+) -> Option<Vec<MessageId>> {
+    let copyuid = copyuid?;
+    let validity = copyuid.uid_validity;
+    if validity == 0 || copyuid.count() != requested.len() as u64 {
+        return None;
+    }
+    let mut source = HashSet::with_capacity(requested.len());
+    let mut destination = HashSet::with_capacity(requested.len());
+    let mut ids = Vec::with_capacity(requested.len());
+    for (from, to) in copyuid.pairs() {
+        let (from, to) = (from.get(), to.get());
+        if !requested.contains(&from) || !source.insert(from) || !destination.insert(to) {
+            return None;
+        }
+        ids.push(MessageId(format!("imap-uid:{validity}:{to}")));
+    }
+    (source.len() == requested.len()).then_some(ids)
 }
 
 // Gmail's All Mail is a view, not a separate message store. Do not apply
@@ -2026,3 +2555,53 @@ fn mailbox_sort_key(name: &str, role: &MailboxRole) -> (u8, String) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod undo_mapping_tests {
+    use super::*;
+
+    fn copyuid(source: &[u32], destination: &[u32]) -> ImapCopyUid {
+        let ranges = |uids: &[u32]| {
+            uids.iter()
+                .map(|&uid| {
+                    let uid = NonZeroU32::new(uid).unwrap();
+                    uid..=uid
+                })
+                .collect()
+        };
+        ImapCopyUid {
+            uid_validity: 42,
+            source: ranges(source),
+            destination: ranges(destination),
+        }
+    }
+
+    #[test]
+    fn undo_receipt_requires_complete_unique_copyuid_mapping() {
+        let requested = HashSet::from([1, 2]);
+        assert_eq!(
+            verified_copyuid(&requested, Some(copyuid(&[1, 2], &[10, 11]))),
+            Some(vec![
+                MessageId("imap-uid:42:10".into()),
+                MessageId("imap-uid:42:11".into()),
+            ])
+        );
+        assert!(verified_copyuid(&requested, Some(copyuid(&[1], &[10]))).is_none());
+        assert!(verified_copyuid(&requested, Some(copyuid(&[1, 2], &[10, 10]))).is_none());
+        assert!(verified_copyuid(&requested, Some(copyuid(&[1, 3], &[10, 11]))).is_none());
+        assert!(verified_copyuid(&requested, Some(copyuid(&[1, 1], &[10, 11]))).is_none());
+        assert!(verified_copyuid(&requested, None).is_none());
+    }
+
+    #[test]
+    fn undo_receipt_rejects_huge_copyuid_ranges_before_expansion() {
+        let requested = HashSet::from([1, 2]);
+        let range = NonZeroU32::MIN..=NonZeroU32::MAX;
+        let receipt = ImapCopyUid {
+            uid_validity: 42,
+            source: vec![range.clone()],
+            destination: vec![range],
+        };
+        assert!(verified_copyuid(&requested, Some(receipt)).is_none());
+    }
+}

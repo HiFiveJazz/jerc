@@ -93,13 +93,19 @@ default_mailbox = "INBOX"
 
 [ui]
 # Browser layout. Drag the mailbox divider, or press Alt-h / Alt-l to resize.
-# Width is persisted to [ui] here in config.toml after an adjustment.
-# `b` toggles the sidebar; `p` toggles the message preview.
+# Alt-h at minimum hides the sidebar; Alt-l restores it.
+# Use 0 to hide the sidebar across launches; visible widths are 12–50%.
+# Width is persisted here after resizing or toggling with `b`.
+# `p` toggles the message preview.
 mailbox_width_percent = 22
 # When `p` enables the split reader, drag its left divider or use
 # Alt-Shift-h / Alt-Shift-l to make the reader wider/narrower.
 # Width is saved here in config.toml after an adjustment.
 preview_width_percent = 57
+
+# Automatically updated after saving a received attachment. Defaults to
+# Downloads (or home/current directory) when unset or no longer accessible.
+# attachment_save_directory = "/home/user/Downloads"
 
 # Active theme. Press `T` in the TUI to preview/switch themes live; the chosen
 # theme is saved back into [ui].theme in this config.toml.
@@ -194,3 +200,12 @@ notification_icon_style = "unicode" # "unicode" or "nerd"
 # JERC_GOOGLE_CLIENT_SECRET, and JERC_MICROSOFT_CLIENT_ID.
 # OAuth desktop clients must be registered (and possibly verified) by the
 # publisher. OAuth is not available with a made-up client ID.
+
+# Optional local Git patch destinations. Without these entries, P opens the
+# existing directory browser. Git must be installed separately.
+# [patches]
+# three_way = true
+#
+# [[patches.repositories]]
+# name = "Linux"
+# path = "~/GitHub/linux"

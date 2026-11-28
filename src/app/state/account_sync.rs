@@ -26,6 +26,7 @@ pub(super) struct StatusRequest {
 struct StatusInFlight {
     request_id: u64,
     request: StatusRequest,
+    invalidated: bool,
 }
 
 /// At most one queued request per mailbox, regardless of the number of IDLE
@@ -39,6 +40,18 @@ pub(super) struct MailboxStatusQueue {
 
 impl MailboxStatusQueue {
     fn enqueue(&mut self, name: String, reason: StatusReason) {
+        if (reason != StatusReason::Refresh
+            && self
+                .pending
+                .iter()
+                .any(|request| request.name == name && request.reason == reason))
+            || self
+                .pending
+                .front()
+                .is_some_and(|request| request.name == name && request.reason == reason)
+        {
+            return;
+        }
         let existing = self
             .pending
             .iter()
@@ -95,7 +108,24 @@ impl MailboxStatusQueue {
         self.in_flight = Some(StatusInFlight {
             request_id,
             request,
+            invalidated: false,
         });
+    }
+
+    /// STATUS runs on a different session than writes. A request already
+    /// posted when a local count changes cannot establish a new baseline.
+    pub(super) fn invalidate(&mut self, name: &str) {
+        if let Some(in_flight) = self.in_flight.as_mut()
+            && in_flight.request.name == name
+        {
+            in_flight.invalidated = true;
+        }
+    }
+
+    pub(super) fn invalidated(&self, request_id: u64) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|request| request.request_id == request_id && request.invalidated)
     }
 
     /// Stale completions from another request must not clear the live request.
@@ -291,10 +321,14 @@ impl AccountState {
     /// counts; keep the last known values while scheduling STATUS separately.
     /// Protocols supplying authoritative counts (e.g. JMAP) need no count fanout.
     pub(super) fn reconcile_mailbox_list(&mut self, mut discovered: Vec<Mailbox>) {
+        self.count_baselines
+            .retain(|name, _| discovered.iter().any(|mailbox| &mailbox.name == name));
         self.status_requests.pending.retain(|request| {
             discovered.iter().any(|mailbox| {
                 mailbox.name == request.name
-                    && (!mailbox.counts_known || request.reason == StatusReason::Refresh)
+                    && (!mailbox.counts_known
+                        || request.reason == StatusReason::Refresh
+                        || self.count_baselines.contains_key(&mailbox.name))
             })
         });
         let previous: HashMap<_, _> = self
@@ -304,7 +338,10 @@ impl AccountState {
             .map(|mailbox| (mailbox.name.as_str(), (mailbox.total, mailbox.unread)))
             .collect();
         for mailbox in &mut discovered {
-            if mailbox.counts_known {
+            // A LIST/JMAP snapshot may have been issued before a local write.
+            // Keep the optimistic display until a correlated STATUS replaces it.
+            let dirty = self.count_baselines.contains_key(&mailbox.name);
+            if mailbox.counts_known && !dirty {
                 continue;
             }
             if let Some(&(total, unread)) = previous.get(mailbox.name.as_str()) {
@@ -347,15 +384,65 @@ impl AccountState {
         }
     }
 
+    /// Retain the last server snapshot before changing optimistic counts.
+    /// This is bounded by the number of discovered mailboxes, not messages.
+    pub(super) fn note_optimistic_counts(&mut self, name: &str) {
+        if let Some(mailbox) = self
+            .mailboxes
+            .iter()
+            .find(|m| m.name == name && m.counts_known)
+        {
+            self.count_baselines
+                .entry(name.to_owned())
+                .or_insert((mailbox.total, mailbox.unread));
+        }
+        self.queue_count_reconciliation(name);
+    }
+
+    pub(super) fn has_inflight_count_writes(&self) -> bool {
+        !self.pending_seen.is_empty()
+            || !self.pending_seen_counts.is_empty()
+            || !self.inflight_deferred_seen.is_empty()
+            || !self.pending_mutation_labels.is_empty()
+    }
+
+    /// A dirty folder can have never-submitted offline operations. Until they
+    /// finish or are cancelled, a bare server count cannot include them.
+    pub(super) fn has_queued_count_changes(&self, name: &str) -> bool {
+        self.count_baselines.contains_key(name)
+            && (self.deferred_seen.iter().any(|entry| {
+                entry.mailbox == name && Some(entry.validity) == self.imap_uid_validity(name)
+            }) || self.deferred_mutations.iter().any(|entry| {
+                entry.state == cache::DeferredMutationState::Queued
+                    && (entry.mailbox == name
+                        || match &entry.kind {
+                            cache::DeferredMutationKind::Delete => false,
+                            cache::DeferredMutationKind::Move { destination }
+                            | cache::DeferredMutationKind::Archive { destination }
+                            | cache::DeferredMutationKind::Unarchive { destination } => {
+                                destination == name
+                            }
+                        })
+            }))
+    }
+
     /// A mutation invalidates freshness, not the last known display value.
     pub(super) fn queue_count_reconciliation(&mut self, name: &str) {
+        self.status_requests.invalidate(name);
         if let Some(mailbox) = self.mailboxes.iter().find(|mailbox| mailbox.name == name) {
             let reason = if mailbox.counts_known {
                 StatusReason::Reconcile
             } else {
                 StatusReason::Initial
             };
-            self.status_requests.enqueue(name.to_owned(), reason);
+            if !self
+                .status_requests
+                .pending
+                .iter()
+                .any(|request| request.name == name && request.reason == reason)
+            {
+                self.status_requests.enqueue(name.to_owned(), reason);
+            }
         }
     }
 
@@ -430,7 +517,7 @@ impl App {
             || account.mailboxes_loading
             || account.messages_loading
             || !account.pending_bodies.is_empty()
-            || !account.pending_mutation_labels.is_empty()
+            || account.has_inflight_count_writes()
         {
             return;
         }

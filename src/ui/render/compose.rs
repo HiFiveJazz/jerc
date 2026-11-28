@@ -79,6 +79,7 @@ pub(super) fn clipped_wrap_text(value: &str, width: usize, max_rows: usize) -> V
 pub(super) struct ComposePickerOptions {
     pub(super) selected: Option<usize>,
     pub(super) show_numbers: bool,
+    pub(super) show_gutter: bool,
     pub(super) visual: Option<(usize, usize)>,
     pub(super) mode: VisualSelectionStyle,
 }
@@ -94,6 +95,7 @@ pub(super) fn compose_picker_rows(
     let ComposePickerOptions {
         selected,
         show_numbers,
+        show_gutter,
         visual,
         mode,
     } = options;
@@ -145,19 +147,21 @@ pub(super) fn compose_picker_rows(
             UnicodeWidthStr::width(number.as_str()) + UnicodeWidthStr::width(marker) + 1;
         let available = usize::from(rect.width).saturating_sub(left_width);
         let name = truncate_display_width(&entry.name, available);
-        let line = Line::from(vec![
-            browser_gutter(theme, visually_selected, false),
-            Span::styled(
-                number,
-                if is_selected {
-                    theme.accent()
-                } else {
-                    theme.muted()
-                },
-            ),
-            Span::styled(marker.to_owned(), style),
-            Span::styled(name, style),
-        ]);
+        let mut spans = Vec::new();
+        if show_gutter {
+            spans.push(browser_gutter(theme, visually_selected, false));
+        }
+        spans.push(Span::styled(
+            number,
+            if is_selected {
+                theme.accent()
+            } else {
+                theme.muted()
+            },
+        ));
+        spans.push(Span::styled(marker.to_owned(), style));
+        spans.push(Span::styled(name, style));
+        let line = Line::from(spans);
         let item = ListItem::new(line).style(browser_row_style(
             theme,
             mode,
@@ -249,6 +253,7 @@ pub(super) fn draw_compose_file_picker(frame: &mut Frame<'_>, app: &mut App) {
             ComposePickerOptions {
                 selected: Some(picker.parent_selected),
                 show_numbers: false,
+                show_gutter: true,
                 visual: None,
                 mode: app.visual_selection_style,
             },
@@ -275,6 +280,7 @@ pub(super) fn draw_compose_file_picker(frame: &mut Frame<'_>, app: &mut App) {
             ComposePickerOptions {
                 selected: Some(picker.selected),
                 show_numbers: true,
+                show_gutter: true,
                 visual: picker.visual_anchor.map(|anchor| (anchor, picker.selected)),
                 mode: app.visual_selection_style,
             },
@@ -609,6 +615,8 @@ pub(super) struct ComposeHeaderDisplay {
     pub(super) cursor_row: usize,
     pub(super) cursor_col: usize,
     pub(super) active: bool,
+    // Source character ranges and prefix widths for physical header rows.
+    hit_rows: Vec<(usize, usize, usize)>,
 }
 
 pub(super) fn compose_header_display(
@@ -637,6 +645,9 @@ pub(super) fn compose_header_display(
     let mut cursor_row = 0;
     let mut cursor_col = column;
     let mut index = 0usize;
+    let mut hit_rows = Vec::new();
+    let mut row_start = 0;
+    let mut row_prefix = prefix_width;
 
     for grapheme in UnicodeSegmentation::graphemes(value, true) {
         let glyph_width = UnicodeWidthStr::width(grapheme);
@@ -644,6 +655,14 @@ pub(super) fn compose_header_display(
             || (width > 0 && column > continuation && column.saturating_add(glyph_width) > width)
         {
             lines.push(Line::from(std::mem::take(&mut row)));
+            hit_rows.push((row_start, index, row_prefix));
+            row_start = index
+                + if grapheme == "\n" {
+                    grapheme.chars().count()
+                } else {
+                    0
+                };
+            row_prefix = continuation;
             row.push(Span::raw(" ".repeat(continuation)));
             column = continuation;
         }
@@ -663,6 +682,9 @@ pub(super) fn compose_header_display(
     if active && composer.cursor >= index {
         if width > 0 && column >= width {
             lines.push(Line::from(std::mem::take(&mut row)));
+            hit_rows.push((row_start, index, row_prefix));
+            row_start = index;
+            row_prefix = continuation;
             row.push(Span::raw(" ".repeat(continuation)));
             column = continuation;
         }
@@ -673,11 +695,13 @@ pub(super) fn compose_header_display(
         row.extend(spans[index..].iter().cloned());
     }
     lines.push(Line::from(row));
+    hit_rows.push((row_start, index, row_prefix));
     ComposeHeaderDisplay {
         lines,
         cursor_row,
         cursor_col,
         active,
+        hit_rows,
     }
 }
 
@@ -755,6 +779,154 @@ pub(super) fn render_compose_header(
     }
 }
 
+fn compose_field_regions(inside: Rect, requested: [usize; 4], attachment_rows: u16) -> [Rect; 7] {
+    let heights = compose_header_heights(requested, inside.height, attachment_rows);
+    let regions = Layout::vertical([
+        Constraint::Length(heights[0]),
+        Constraint::Length(heights[1]),
+        Constraint::Length(heights[2]),
+        Constraint::Length(heights[3]),
+        Constraint::Length(attachment_rows),
+        Constraint::Length(1),
+        Constraint::Min(3),
+    ])
+    .split(inside);
+    std::array::from_fn(|i| regions[i])
+}
+
+fn compose_cursor_at_cell(value: &str, start: usize, end: usize, cell: usize) -> usize {
+    let text = value
+        .chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect::<String>();
+    let mut cursor = start;
+    let mut remaining = cell;
+    for grapheme in UnicodeSegmentation::graphemes(text.as_str(), true) {
+        let width = if grapheme == "\t" {
+            crate::app::COMPOSE_TAB_SPACES.len()
+        } else {
+            UnicodeWidthStr::width(grapheme)
+        };
+        if remaining < width {
+            break;
+        }
+        remaining = remaining.saturating_sub(width);
+        cursor += grapheme.chars().count();
+    }
+    cursor
+}
+
+pub(crate) fn compose_mouse_field(
+    app: &App,
+    viewport: Rect,
+    x: u16,
+    y: u16,
+) -> Option<(ComposeField, usize)> {
+    let composer = app.composer.as_ref()?;
+    let area = centered_rect(viewport, 96, 82);
+    let inside = Block::default().borders(Borders::ALL).inner(area);
+    let width = usize::from(inside.width).max(1);
+    let specs = [
+        (ComposeField::To, "To", composer.to.as_str()),
+        (ComposeField::Cc, "Cc", composer.cc.as_str()),
+        (ComposeField::Bcc, "Bcc", composer.bcc.as_str()),
+        (ComposeField::Subject, "Subject", composer.subject.as_str()),
+    ];
+    let headers = specs.map(|(field, name, value)| {
+        compose_header_display(field, name, value, composer, app.theme(), width)
+    });
+    let names = compose_attachment_names(composer);
+    let summary = if names.is_empty() {
+        " none".to_owned()
+    } else {
+        format!(" {}", names.join("  ·  "))
+    };
+    let attachment_rows = clipped_wrap_text(
+        &format!(
+            "  Attachments ({}):{summary}",
+            composer.total_attachment_count()
+        ),
+        width,
+        3,
+    )
+    .len()
+    .max(1) as u16;
+    let fields = compose_field_regions(
+        inside,
+        std::array::from_fn(|i| headers[i].lines.len()),
+        attachment_rows,
+    );
+    let contains = |area: Rect| x >= area.x && x < area.right() && y >= area.y && y < area.bottom();
+    for (i, (field, _, value)) in specs.into_iter().enumerate() {
+        let area = fields[i];
+        if !contains(area) {
+            continue;
+        }
+        let header = &headers[i];
+        let scroll = if header.active {
+            header
+                .cursor_row
+                .saturating_sub(usize::from(area.height).saturating_sub(1))
+        } else {
+            0
+        };
+        let (start, end, prefix) = *header.hit_rows.get(scroll + usize::from(y - area.y))?;
+        return Some((
+            field,
+            compose_cursor_at_cell(
+                value,
+                start,
+                end,
+                usize::from(x - area.x).saturating_sub(prefix),
+            ),
+        ));
+    }
+    if contains(fields[5]) {
+        return Some((
+            ComposeField::Body,
+            if composer.field == ComposeField::Body {
+                composer.cursor
+            } else {
+                composer
+                    .body_saved_cursor
+                    .unwrap_or_else(|| composer.body.chars().count())
+            },
+        ));
+    }
+    let area = fields[6];
+    if !contains(area) {
+        return None;
+    }
+    let rows = crate::app::compose_body_rows(
+        &composer.body,
+        composer_body_view_width(usize::from(area.width.saturating_sub(4))),
+    );
+    let index = composer.body_scroll + usize::from(y - area.y);
+    let Some(row) = rows.get(index) else {
+        return Some((ComposeField::Body, composer.body.chars().count()));
+    };
+    let mut cursor = compose_cursor_at_cell(
+        &composer.body,
+        row.start,
+        row.end,
+        usize::from(x - area.x).saturating_sub(4),
+    );
+    if rows
+        .get(index + 1)
+        .is_some_and(|next| next.start == row.end)
+        && cursor == row.end
+        && cursor > row.start
+    {
+        // A wrapped row's end is the next row's start. Stay in this row.
+        let prefix = composer.body.chars().take(cursor).collect::<String>();
+        if let Some(last) = UnicodeSegmentation::graphemes(prefix.as_str(), true).next_back() {
+            cursor = cursor.saturating_sub(last.chars().count());
+        }
+    }
+    Some((ComposeField::Body, cursor))
+}
+
 pub(super) fn draw_composer(frame: &mut Frame<'_>, app: &mut App) {
     let theme = app.theme().clone();
     let quoted_diff_highlighting = app.quoted_diff_highlighting;
@@ -798,19 +970,7 @@ pub(super) fn draw_composer(frame: &mut Frame<'_>, app: &mut App) {
         })
         .collect::<Vec<_>>();
     let requested = std::array::from_fn(|i| headers[i].lines.len());
-    let header_heights = compose_header_heights(requested, inside.height, attachment_rows);
-    let fields = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(header_heights[0]),
-            Constraint::Length(header_heights[1]),
-            Constraint::Length(header_heights[2]),
-            Constraint::Length(header_heights[3]),
-            Constraint::Length(attachment_rows),
-            Constraint::Length(1),
-            Constraint::Min(3),
-        ])
-        .split(inside);
+    let fields = compose_field_regions(inside, requested, attachment_rows);
 
     for (i, header) in headers.into_iter().enumerate() {
         render_compose_header(frame, fields[i], header, composer, &theme);

@@ -113,12 +113,30 @@ impl App {
                 self.show_remote_attachments(attachments);
             }
             WorkerEventKind::RemoteAttachmentCompleted(result) => {
+                // A save can finish after the attachment viewer has closed.
+                // Remember actual successful writes, not merely queued requests.
+                let preference_error =
+                    if let Ok(crate::worker::RemoteAttachmentResult::Saved {
+                        count, directory, ..
+                    }) = &result
+                        && *count > 0
+                    {
+                        self.remember_attachment_save_directory(directory).err()
+                    } else {
+                        None
+                    };
                 if self
                     .attachment_source
                     .as_ref()
                     .is_some_and(|(owner, _, _, _)| *owner == event.account)
                 {
                     self.finish_remote_attachment(event.request_id, result);
+                }
+                if let Some(error) = preference_error {
+                    self.status = StatusLine::error(format!(
+                        "{}; could not save attachment directory preference: {error:#}",
+                        self.status.text
+                    ));
                 }
             }
             WorkerEventKind::AttachmentsLoaded {
