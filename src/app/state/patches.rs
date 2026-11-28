@@ -1375,6 +1375,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
         checked(git(path).args(["init", "-q", "-b", "main"])).unwrap();
+        // Keep fixture checkouts byte-identical on every platform.
+        checked(git(path).args(["config", "--local", "core.autocrlf", "false"])).unwrap();
+        checked(git(path).args(["config", "--local", "core.eol", "lf"])).unwrap();
         checked(git(path).args(["config", "user.name", "Test Committer"])).unwrap();
         checked(git(path).args(["config", "user.email", "committer@example.org"])).unwrap();
         checked(git(path).args(["config", "commit.gpgSign", "false"])).unwrap();
