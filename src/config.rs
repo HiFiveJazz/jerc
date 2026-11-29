@@ -233,6 +233,28 @@ pub enum NotificationIconStyle {
     Unicode,
 }
 
+/// Flag glyphs default to Unicode; Nerd Fonts and letters are alternatives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlagIconStyle {
+    Nerd,
+    #[default]
+    Unicode,
+    Letter,
+}
+
+/// Local flag appearance only; never changes the server's color identifiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlagPalette {
+    #[default]
+    Default,
+    Protanopia,
+    Deuteranopia,
+    Tritanopia,
+    Monochrome,
+}
+
 /// How `/` filters messages in the mail list. Fuzzy matching ranks ordered
 /// character matches first, while strict preserves the original substring filter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -283,6 +305,15 @@ pub struct UiConfig {
     /// Selected theme, authoritative on startup and updated by the picker.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Local presentation names for RFC 9979 colors, in protocol order.
+    #[serde(default = "default_flag_labels")]
+    pub flag_labels: [String; 7],
+    /// `nerd` (default), `unicode` (standard glyph), or `letter` (mnemonic).
+    #[serde(default)]
+    pub flag_icon_style: FlagIconStyle,
+    /// Local color-vision accessibility palette for flags.
+    #[serde(default)]
+    pub flag_palette: FlagPalette,
     /// Last successful received-attachment save directory.
     #[serde(default)]
     pub attachment_save_directory: Option<PathBuf>,
@@ -326,6 +357,10 @@ pub struct UiConfig {
     pub new_mail_sound_file: Option<String>,
 }
 
+fn default_flag_labels() -> [String; 7] {
+    crate::model::FlagColor::ALL.map(|color| color.name().to_owned())
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
@@ -334,6 +369,9 @@ impl Default for UiConfig {
             mailbox_width_percent: default_mailbox_width_percent(),
             preview_width_percent: default_preview_width_percent(),
             theme: default_theme(),
+            flag_labels: default_flag_labels(),
+            flag_icon_style: FlagIconStyle::default(),
+            flag_palette: FlagPalette::default(),
             attachment_save_directory: None,
             remote_images: false,
             inbox_poll_seconds: default_inbox_poll_seconds(),
@@ -918,6 +956,54 @@ mod tests {
         assert!(config.accounts.is_empty());
         assert_eq!(config.ui.theme, "default");
         assert_eq!(config.config_path.as_deref(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn flag_icon_style_defaults_to_unicode_and_accepts_nerd() {
+        use super::FlagIconStyle;
+        assert_eq!(
+            super::UiConfig::default().flag_icon_style,
+            FlagIconStyle::Unicode
+        );
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Unicode);
+        let config: Config = toml::from_str("[ui]").unwrap();
+        assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Unicode);
+        let config: Config = toml::from_str("[ui]\nflag_icon_style = \"unicode\"").unwrap();
+        assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Unicode);
+        let config: Config = toml::from_str("[ui]\nflag_icon_style = \"nerd\"").unwrap();
+        assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Nerd);
+        let config: Config = toml::from_str(
+            "[ui]\nnotification_icon_style = \"nerd\"\nflag_icon_style = \"unicode\"",
+        )
+        .unwrap();
+        assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Unicode);
+    }
+
+    #[test]
+    fn flag_palette_config_defaults_and_accepts_accessibility_modes() {
+        use super::{FlagIconStyle, FlagPalette};
+        assert_eq!(
+            super::UiConfig::default().flag_palette,
+            FlagPalette::Default
+        );
+        let config: Config = toml::from_str("[ui]").unwrap();
+        assert_eq!(config.ui.flag_palette, FlagPalette::Default);
+        for (name, expected) in [
+            ("default", FlagPalette::Default),
+            ("protanopia", FlagPalette::Protanopia),
+            ("deuteranopia", FlagPalette::Deuteranopia),
+            ("tritanopia", FlagPalette::Tritanopia),
+            ("monochrome", FlagPalette::Monochrome),
+        ] {
+            let config: Config = toml::from_str(&format!(
+                "[ui]\nflag_palette = \"{name}\"\nflag_icon_style = \"letter\""
+            ))
+            .unwrap();
+            assert_eq!(config.ui.flag_palette, expected);
+            assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Letter);
+        }
+        assert!(toml::from_str::<Config>("[ui]\nflag_palette = \"invalid\"").is_err());
     }
 
     #[test]

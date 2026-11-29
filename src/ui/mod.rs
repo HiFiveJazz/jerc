@@ -158,6 +158,28 @@ pub(crate) fn attachment_destination_regions(
     (popup, parent, files, preview, footer)
 }
 
+/// Centered color picker; mouse and renderer use the exact same scroll window.
+pub(crate) fn flag_picker_region(
+    viewport: ratatui::layout::Rect,
+    selected: usize,
+) -> (ratatui::layout::Rect, usize) {
+    let width = viewport.width.min(34);
+    let height = viewport.height.min(10);
+    let rows = usize::from(height.saturating_sub(2));
+    let first = selected
+        .saturating_sub(rows.saturating_sub(1))
+        .min(8usize.saturating_sub(rows));
+    (
+        ratatui::layout::Rect::new(
+            viewport.x + (viewport.width - width) / 2,
+            viewport.y + (viewport.height - height) / 2,
+            width,
+            height,
+        ),
+        first,
+    )
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;

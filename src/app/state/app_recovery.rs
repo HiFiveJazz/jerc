@@ -148,6 +148,8 @@ impl App {
             }
             if account.capabilities.is_none() {
                 account.request_connect();
+            } else {
+                account.pump_deferred_flags();
             }
         }
     }

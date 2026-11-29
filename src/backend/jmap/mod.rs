@@ -1578,6 +1578,31 @@ impl MailBackend for JmapBackend {
         self.append(mailbox, raw, json!({"$seen": true, "$draft": true}))
     }
 
+    fn validate_flag_identity(&mut self, mailbox: &str, identity: &CacheIdentity) -> Result<()> {
+        let mailbox_id = self.mailbox_id(mailbox)?;
+        let account_id = &self.session()?.account_id;
+        anyhow::ensure!(
+            matches!(identity, CacheIdentity::Jmap { account_id: expected_account, mailbox_id: expected_mailbox, .. }
+            if expected_account == account_id && expected_mailbox == &mailbox_id),
+            "flag mailbox identity changed"
+        );
+        Ok(())
+    }
+
+    fn set_flag_color(
+        &mut self,
+        mailbox: &str,
+        id: &MessageId,
+        color: Option<crate::model::FlagColor>,
+    ) -> Result<()> {
+        let _ = self.mailbox_id(mailbox)?;
+        let patch = flag_color_patch(color);
+        let mut updates = serde_json::Map::new();
+        updates.insert(id.0.clone(), patch);
+        self.set_emails(Value::Object(updates), Vec::new())?
+            .finish()
+    }
+
     fn set_seen(&mut self, mailbox: &str, id: &MessageId, seen: bool) -> Result<()> {
         let _ = self.mailbox_id(mailbox)?;
         let mut updates = serde_json::Map::new();
@@ -2718,6 +2743,30 @@ fn message_ids(email: &Value, field: &str) -> Result<Vec<String>> {
     }
 }
 
+fn flag_color_patch(color: Option<crate::model::FlagColor>) -> Value {
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "keywords/$flagged".into(),
+        if color.is_some() {
+            Value::Bool(true)
+        } else {
+            Value::Null
+        },
+    );
+    // JMAP keyword names are lowercase, unlike the registered IMAP spelling.
+    for (i, keyword) in crate::model::FlagColor::KEYWORDS.into_iter().enumerate() {
+        patch.insert(
+            format!("keywords/{}", keyword.to_ascii_lowercase()),
+            if color.is_some_and(|color| color.bit(i)) {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        );
+    }
+    Value::Object(patch)
+}
+
 fn summary_from_email(email: &Value) -> Result<MessageSummary> {
     let id = value_string(email, "id")?;
     let parsed_date = email["receivedAt"]
@@ -2750,6 +2799,13 @@ fn summary_from_email(email: &Value) -> Result<MessageSummary> {
         ("$forwarded", MessageFlags::FORWARDED),
     ] {
         flags.set(bit, keywords[keyword].as_bool() == Some(true));
+    }
+    if let Some(keywords) = keywords.as_object() {
+        for (name, value) in keywords {
+            if value.as_bool() == Some(true) {
+                flags.set_color_keyword(name);
+            }
+        }
     }
     Ok(MessageSummary {
         headers: Arc::new(MessageHeaders {

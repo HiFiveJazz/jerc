@@ -1559,6 +1559,7 @@ fn purge_local_account_data_in(
         for suffix in [
             ".json",
             ".mutations.json",
+            ".flags.json",
             ".navigation.json",
             ".index.lock",
         ] {

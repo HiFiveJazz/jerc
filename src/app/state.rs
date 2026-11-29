@@ -81,6 +81,7 @@ mod compose_actions;
 mod composer;
 mod contacts;
 mod file_picker;
+mod flag_colors;
 mod initialization;
 mod input_dispatch;
 mod mail_actions;
@@ -954,6 +955,9 @@ pub struct AccountState {
     pub bodies: HashMap<MessageId, MessageBody>,
     pub pending_bodies: HashSet<MessageId>,
     pub pending_seen: HashMap<MessageId, u64>,
+    pending_flag_colors: Vec<flag_colors::PendingFlagColor>,
+    flag_store: Option<cache::FlagStore>,
+    deferred_flags: Vec<cache::FlagIntent>,
     // Non-journaled Seen writes survive navigation for count reconciliation.
     pending_seen_counts: HashMap<u64, (String, MessageId, bool)>,
     // Only dirty folders need a separate server snapshot. The mailbox fields
@@ -1212,6 +1216,10 @@ pub struct NewMailNotice {
 pub struct App {
     pub accounts: Vec<AccountState>,
     pub(crate) patch_dialog: Option<Box<PatchDialog>>,
+    pub(crate) flag_picker: Option<flag_colors::FlagPicker>,
+    pub(crate) flag_labels: [String; 7],
+    pub(crate) flag_icon_style: crate::config::FlagIconStyle,
+    pub(crate) flag_palette: crate::config::FlagPalette,
     patch_config: crate::config::PatchesConfig,
     pub account_index: usize,
     pub focus: Focus,

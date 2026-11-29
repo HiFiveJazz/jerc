@@ -4,6 +4,14 @@ use super::*;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.flag_picker.is_some() {
+            if self.help_visible {
+                self.handle_help_key(key);
+                return;
+            }
+            self.handle_flag_picker_key(key);
+            return;
+        }
         self.text_mouse_drag = None;
         if self.text_mouse_menu.take().is_some() && key.code == KeyCode::Esc {
             return;
@@ -191,6 +199,10 @@ impl App {
                 return;
             }
         }
+        if key.modifiers.is_empty() && key.code == KeyCode::Char('z') {
+            self.open_flag_picker();
+            return;
+        }
         if self.message_open && self.handle_reader_key(key) {
             return;
         }
@@ -236,7 +248,7 @@ impl App {
                     self.status = StatusLine::info("message still sending");
                 } else if self.accounts.iter().any(|account| {
                     !account.pending_mutation_labels.is_empty()
-                        || account.worker.has_unacknowledged_writes()
+                        || account.has_blocking_quit_writes()
                 }) {
                     self.status = StatusLine::info("mailbox change still running");
                 } else {

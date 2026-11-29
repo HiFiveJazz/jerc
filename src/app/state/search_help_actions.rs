@@ -112,13 +112,19 @@ impl App {
         self.help_scroll = 0;
     }
 
-    #[must_use]
-    pub fn help_matches(&self) -> Vec<usize> {
-        let entries = if self.attachment_picker_visible {
+    pub(crate) fn active_help_entries(&self) -> &'static [crate::app::HelpEntry] {
+        if self.flag_picker.is_some() {
+            super::flag_colors::FLAG_PICKER_HELP
+        } else if self.attachment_picker_visible {
             ATTACHMENT_HELP_ENTRIES
         } else {
             HELP_ENTRIES
-        };
+        }
+    }
+
+    #[must_use]
+    pub fn help_matches(&self) -> Vec<usize> {
+        let entries = self.active_help_entries();
         ranked_help_matches(entries, &self.help_query)
     }
 
@@ -136,11 +142,7 @@ impl App {
     }
 
     pub(super) fn handle_help_key(&mut self, key: KeyEvent) {
-        let entries = if self.attachment_picker_visible {
-            ATTACHMENT_HELP_ENTRIES
-        } else {
-            HELP_ENTRIES
-        };
+        let entries = self.active_help_entries();
         if crate::app::help_palette::handle_help_key(
             key,
             entries,

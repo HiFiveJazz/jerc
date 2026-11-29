@@ -291,6 +291,7 @@ impl App {
                 account.plan_mailbox_warming();
                 account.pump_mailbox_warming();
                 account.pump_deferred_mutations();
+                account.pump_deferred_flags();
                 account.pump_outbox();
             }
             WorkerEventKind::AccountChanged => {
@@ -930,6 +931,7 @@ impl App {
                 account.last_scan_micros = Some(elapsed_micros);
                 account.overlay_deferred_seen();
                 account.pump_deferred_seen();
+                account.pump_deferred_flags();
                 account.persist_current_cache();
                 account.clamp_selection();
                 account.normalize_search_selection();

@@ -42,6 +42,7 @@ impl App {
                     .as_ref()
                     .filter(|_| remote_cache)
                     .map(cache::Writer::raw_store);
+                let (flag_store, deferred_flags) = cache::FlagStore::open(config);
                 let deferred_seen = snapshot.deferred_seen.clone();
                 let deferred_mutations = snapshot.deferred_mutations.clone();
                 let (outbox_store, outbox) = crate::outgoing::outbox::Store::open(config);
@@ -155,6 +156,9 @@ impl App {
                     bodies: HashMap::new(),
                     pending_bodies: HashSet::new(),
                     pending_seen: HashMap::new(),
+                    pending_flag_colors: Vec::new(),
+                    flag_store,
+                    deferred_flags,
                     pending_seen_counts: HashMap::new(),
                     count_baselines: HashMap::new(),
                     mutation_count_adjustments: HashMap::new(),
@@ -300,6 +304,14 @@ impl App {
             show_header_details: false,
             theme_config_path: config.config_path.clone(),
             patch_dialog: None,
+            flag_picker: None,
+            flag_icon_style: config.ui.flag_icon_style,
+            flag_palette: config.ui.flag_palette,
+            flag_labels: config
+                .ui
+                .flag_labels
+                .clone()
+                .map(|label| label.chars().filter(|c| !c.is_control()).take(24).collect()),
             patch_config: config.patches.clone(),
             attachment_picker_visible: false,
             attachment_selection: 0,

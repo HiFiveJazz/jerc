@@ -430,6 +430,23 @@ pub trait MailBackend: Send {
         self.append_message(mailbox, raw, true)
     }
     fn set_seen(&mut self, mailbox: &str, id: &MessageId, seen: bool) -> Result<()>;
+    /// Validate the original server identity before replaying a saved flag write.
+    fn validate_flag_identity(
+        &mut self,
+        _mailbox: &str,
+        _identity: &crate::model::CacheIdentity,
+    ) -> Result<()> {
+        Err(anyhow!("backend does not support durable colored flags"))
+    }
+    /// RFC 9979 flag color, not a provider folder or independent label.
+    fn set_flag_color(
+        &mut self,
+        _mailbox: &str,
+        _id: &MessageId,
+        _color: Option<crate::model::FlagColor>,
+    ) -> Result<()> {
+        Err(anyhow!("backend does not support colored flags"))
+    }
     /// Optional native batch. None means the caller must keep single writes.
     /// A successful reply contains one confirmation flag per requested ID.
     /// On error no individual success is assumed; Seen is idempotent.

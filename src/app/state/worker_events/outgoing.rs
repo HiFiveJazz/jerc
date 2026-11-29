@@ -18,6 +18,118 @@ impl App {
             return;
         };
         match event.kind {
+            WorkerEventKind::FlagColorChanged {
+                mailbox,
+                identity,
+                ids,
+                requested,
+                color,
+                error,
+            } => {
+                // Only acknowledged writes for the original generation may
+                // change cached rows. JMAP email IDs are account-scoped.
+                let retry = error.as_ref().is_some_and(|error| {
+                    error.kind.is_connection_failure()
+                        || error.kind == crate::backend::ErrorKind::RateLimited
+                });
+                let journal_result = account.finish_flag_request(event.request_id, retry);
+                let checkpoint_ok = journal_result.is_ok();
+                if error
+                    .as_ref()
+                    .is_some_and(|error| error.kind.is_connection_failure())
+                {
+                    account.mark_disconnected();
+                }
+                let completed = ids.len();
+                let valid = account
+                    .cache_identities
+                    .get(&mailbox)
+                    .is_some_and(|current| current.same_generation(&identity));
+                if valid && !ids.is_empty() {
+                    let ids: HashSet<_> = ids.into_iter().collect();
+                    let same_account = |candidate: &CacheIdentity| match (&identity, candidate) {
+                        (
+                            CacheIdentity::Jmap { account_id: a, .. },
+                            CacheIdentity::Jmap { account_id: b, .. },
+                        ) => a == b,
+                        _ => false,
+                    };
+                    let current = account.current_mailbox.clone();
+                    if let Some(current) = current
+                        && (current == mailbox
+                            || account
+                                .cache_identities
+                                .get(&current)
+                                .is_some_and(same_account))
+                    {
+                        for message in &mut account.messages {
+                            if ids.contains(&message.id) {
+                                message.flags.set_flag_color(color);
+                            }
+                        }
+                        account.invalidate_sync_checkpoint(&current);
+                        account.persist_current_cache();
+                    }
+                    for (name, cached) in &mut account.mailbox_cache {
+                        if !cached.identity.as_ref().is_some_and(|cached_id| {
+                            (name == &mailbox && cached_id.same_generation(&identity))
+                                || same_account(cached_id)
+                        }) {
+                            continue;
+                        }
+                        let mut changed = false;
+                        for message in cached
+                            .messages
+                            .iter_mut()
+                            .chain(&mut cached.thread_messages)
+                        {
+                            if ids.contains(&message.id) {
+                                message.flags.set_flag_color(color);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            if let Some(identity) = cached.identity.as_mut() {
+                                identity.invalidate_checkpoint();
+                            }
+                            if let Some(writer) = &account.cache_writer {
+                                writer.send(cache::Change::Folder(
+                                    name.clone(),
+                                    cached.for_persistence(),
+                                ));
+                            }
+                        }
+                    }
+                    account.invalidate_sync_checkpoint(&mailbox);
+                    if account.jmap {
+                        account.pending_account_refresh = true;
+                    }
+                }
+                self.status = if let Err(error) = journal_result {
+                    StatusLine::error(format!("could not checkpoint flag queue: {error}"))
+                } else if let Some(error) = error {
+                    if retry && !account.deferred_flags.is_empty() {
+                        StatusLine::temporary_error(
+                            format!("flag change saved; retrying after reconnect: {error}"),
+                            Duration::from_secs(5),
+                        )
+                    } else {
+                        StatusLine::error(format!(
+                            "flagged {completed}/{requested}: {error}; refresh to verify"
+                        ))
+                    }
+                } else if !valid {
+                    StatusLine::error("mailbox changed during flag update; refresh to verify")
+                } else {
+                    StatusLine::temporary(
+                        format!("updated {completed} message flag(s)"),
+                        Duration::from_secs(2),
+                    )
+                };
+                if checkpoint_ok && !retry && account.capabilities.is_some() {
+                    account.pump_deferred_flags();
+                }
+            }
             WorkerEventKind::SeenChanged { id, seen } => {
                 // A pending write can finish after switching to another
                 // mailbox, which clears the visible pending_seen map. Its

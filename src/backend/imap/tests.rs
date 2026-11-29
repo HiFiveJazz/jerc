@@ -399,3 +399,17 @@ fn status_counts_require_both_fields_and_allow_real_zero() {
     assert!(validate_status_counts(None, Some(0)).is_err());
     assert!(validate_status_counts(Some(2), Some(3)).is_err());
 }
+
+#[test]
+fn colored_flag_keywords_decode_case_insensitively() {
+    use super::{Flag, FlagFetch, flags_from_imap};
+    use crate::model::{FlagColor, MessageFlags};
+    let flags = flags_from_imap(&[
+        FlagFetch::Flag(Flag::Flagged),
+        FlagFetch::Flag(Flag::Seen),
+        FlagFetch::Flag(Flag::Keyword("$mailflagbit0".try_into().unwrap())),
+        FlagFetch::Flag(Flag::Keyword("$MailFlagBit2".try_into().unwrap())),
+    ]);
+    assert_eq!(flags.flag_color(), Some(FlagColor::Purple));
+    assert!(flags.contains(MessageFlags::SEEN));
+}

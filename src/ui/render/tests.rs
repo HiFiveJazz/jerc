@@ -610,7 +610,7 @@ fn compact_headers_hide_addresses_but_preserve_all_recipient_names() {
         flags: MessageFlags::empty(),
     };
     let text = |show_details| {
-        super::reader_header_lines(&message, show_details, &theme)
+        super::reader_header_lines(&message, show_details, &theme, None)
             .into_iter()
             .map(|line| {
                 line.spans
@@ -623,6 +623,19 @@ fn compact_headers_hide_addresses_but_preserve_all_recipient_names() {
     };
     let compact = text(false);
     let expanded = text(true);
+    let mut flags = MessageFlags::empty();
+    flags.set_flag_color(Some(crate::model::FlagColor::Blue));
+    let flag = super::flag_icon_span(
+        flags,
+        crate::config::FlagIconStyle::Nerd,
+        crate::config::FlagPalette::Default,
+        &theme,
+    );
+    let lines = super::reader_header_lines(&message, false, &theme, flag);
+    let subject = &lines[3];
+    assert_eq!(subject.spans[1].content.as_ref(), "\u{F023B}");
+    assert_eq!(subject.spans[1].style.fg, Some(Color::Rgb(122, 162, 247)));
+    assert_eq!(subject.spans[3].content.as_ref(), "Hello");
     assert!(compact.contains("From: Alex Sender\n"));
     assert!(!compact.contains("alex@example.org"));
     assert!(!compact.contains("Message-ID:"));

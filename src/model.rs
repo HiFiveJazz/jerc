@@ -95,6 +95,49 @@ impl CacheIdentity {
     }
 }
 
+/// RFC 9979 section 3: the three keyword bits encode one flag color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum FlagColor {
+    Red = 0,
+    Orange = 1,
+    Yellow = 2,
+    Green = 3,
+    Blue = 4,
+    Purple = 5,
+    Gray = 6,
+}
+
+impl FlagColor {
+    pub const ALL: [Self; 7] = [
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Blue,
+        Self::Purple,
+        Self::Gray,
+    ];
+    pub const KEYWORDS: [&'static str; 3] = ["$MailFlagBit0", "$MailFlagBit1", "$MailFlagBit2"];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Red => "Red",
+            Self::Orange => "Orange",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+            Self::Purple => "Purple",
+            Self::Gray => "Gray",
+        }
+    }
+
+    pub const fn bit(self, index: usize) -> bool {
+        (self as u8) & (1 << index) != 0
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MessageFlags(u16);
 
@@ -105,6 +148,48 @@ impl MessageFlags {
     pub const DELETED: u16 = 1 << 3;
     pub const DRAFT: u16 = 1 << 4;
     pub const FORWARDED: u16 = 1 << 5;
+    // Spare bits in the existing serialized u16; old cache entries still decode.
+    const COLOR_BITS: [u16; 3] = [1 << 6, 1 << 7, 1 << 8];
+
+    pub fn set_color_keyword(&mut self, keyword: &str) {
+        for (index, name) in FlagColor::KEYWORDS.iter().enumerate() {
+            if keyword.eq_ignore_ascii_case(name) {
+                self.set(Self::COLOR_BITS[index], true);
+            }
+        }
+    }
+
+    pub fn flag_color(self) -> Option<FlagColor> {
+        if !self.contains(Self::FLAGGED) {
+            return None;
+        }
+        let mut index = 0;
+        for (i, bit) in Self::COLOR_BITS.into_iter().enumerate() {
+            if self.contains(bit) {
+                index |= 1 << i;
+            }
+        }
+        // 111 is reserved, not a red flag.
+        FlagColor::ALL.get(index).copied()
+    }
+
+    pub fn set_flag_color(&mut self, color: Option<FlagColor>) {
+        self.set(Self::FLAGGED, color.is_some());
+        for (index, bit) in Self::COLOR_BITS.into_iter().enumerate() {
+            self.set(bit, color.is_some_and(|color| color.bit(index)));
+        }
+    }
+
+    /// Compare all three color bits, including stale bits on unflagged mail.
+    pub fn matches_flag_color(self, color: Option<FlagColor>) -> bool {
+        self.contains(Self::FLAGGED) == color.is_some()
+            && Self::COLOR_BITS
+                .into_iter()
+                .enumerate()
+                .all(|(index, bit)| {
+                    self.contains(bit) == color.is_some_and(|color| color.bit(index))
+                })
+    }
 
     #[must_use]
     pub const fn empty() -> Self {
@@ -787,6 +872,49 @@ mod tests {
     use super::{
         HtmlImageCandidate, HtmlLine, HtmlSpan, HtmlSpanStyle, MessageBody, MessageFlags, MessageId,
     };
+
+    #[test]
+    fn rfc9979_colors_round_trip_and_preserve_unrelated_flags() {
+        use super::FlagColor;
+        for (index, color) in FlagColor::ALL.into_iter().enumerate() {
+            let mut flags = MessageFlags::empty();
+            flags.set(MessageFlags::SEEN, true);
+            flags.set(MessageFlags::ANSWERED, true);
+            flags.set_flag_color(Some(color));
+            assert_eq!(flags.flag_color(), Some(color));
+            assert!(flags.matches_flag_color(Some(color)));
+            let mut decoded = MessageFlags::empty();
+            decoded.set(MessageFlags::FLAGGED, true);
+            for (bit, keyword) in FlagColor::KEYWORDS.into_iter().enumerate() {
+                if index & (1 << bit) != 0 {
+                    decoded.set_color_keyword(&keyword.to_ascii_lowercase());
+                }
+            }
+            assert_eq!(decoded.flag_color(), Some(color));
+            assert!(decoded.matches_flag_color(Some(color)));
+            flags.set_flag_color(None);
+            assert!(flags.matches_flag_color(None));
+            assert!(flags.contains(MessageFlags::SEEN));
+            assert!(flags.contains(MessageFlags::ANSWERED));
+        }
+    }
+
+    #[test]
+    fn rfc9979_ignores_unflagged_and_reserved_colors() {
+        use super::FlagColor;
+        let mut flags = MessageFlags::empty();
+        for keyword in FlagColor::KEYWORDS {
+            flags.set_color_keyword(keyword);
+        }
+        assert_eq!(flags.flag_color(), None);
+        assert!(!flags.matches_flag_color(None));
+        flags.set(MessageFlags::FLAGGED, true);
+        assert_eq!(flags.flag_color(), None);
+        flags.set_flag_color(Some(FlagColor::Red));
+        assert!(flags.matches_flag_color(Some(FlagColor::Red)));
+        flags.set_flag_color(None);
+        assert_eq!(flags, MessageFlags::empty());
+    }
 
     #[test]
     fn maildir_flags_round_trip() {

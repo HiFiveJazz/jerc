@@ -83,6 +83,7 @@ impl AccountState {
             }
         }
         self.capabilities = None;
+        // Keep flag request IDs until their ACK; the durable intent survives disconnect.
         self.inline_thread_requests.clear();
         if self.native_view.is_some() {
             self.restore_thread_fallback();

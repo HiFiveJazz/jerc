@@ -2903,6 +2903,191 @@ fn bulk_seen_fixture() -> (tempfile::TempDir, super::App) {
 }
 
 #[test]
+fn offline_flag_is_visible_and_quit_keeps_durable_intent() {
+    use crate::cache;
+    use crate::model::FlagColor;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let (root, mut app) = bulk_seen_fixture();
+    let path = root.path().join("flags.json");
+    let (store, _) = cache::FlagStore::open_path(path.clone());
+    app.account_mut().unwrap().flag_store = Some(store);
+    app.undo_checkpoint_path = None;
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(app.flag_picker.is_some());
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+    let account = app.account().unwrap();
+    assert_eq!(
+        account
+            .display_flag_colors(&account.messages[0])
+            .flag_color(),
+        Some(FlagColor::Orange)
+    );
+    assert_eq!(account.deferred_flags.len(), 1);
+    assert!(account.pending_flag_colors.is_empty());
+    assert_eq!(cache::FlagStore::open_path(path).1, account.deferred_flags);
+    app.handle_command(crate::app::Command::Quit);
+    assert!(app.should_quit);
+}
+
+#[test]
+fn bulk_flag_and_clear_exit_visual_mode_after_local_acceptance() {
+    use crate::model::FlagColor;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (root, mut app) = bulk_seen_fixture();
+    let (store, _) = crate::cache::FlagStore::open_path(root.path().join("flags.json"));
+    app.account_mut().unwrap().flag_store = Some(store);
+    let marked = app.account().unwrap().messages[3].id.clone();
+    for (key, expected) in [('r', Some(FlagColor::Red)), ('c', None)] {
+        app.visual_anchor = Some(0);
+        app.message_marked.insert(marked.clone());
+        app.account_mut().unwrap().message_index = 2;
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(app.flag_picker.is_some());
+        assert_eq!(app.visual_anchor, Some(0));
+        app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        assert!(app.flag_picker.is_none());
+        assert!(app.visual_anchor.is_none());
+        assert!(app.message_marked.is_empty());
+        let account = app.account().unwrap();
+        assert_eq!(account.message_index, 2);
+        assert_eq!(account.deferred_flags.last().unwrap().ids.len(), 4);
+        for message in &account.messages[..4] {
+            assert_eq!(account.display_flag_colors(message).flag_color(), expected);
+        }
+        assert_eq!(
+            account
+                .display_flag_colors(&account.messages[4])
+                .flag_color(),
+            None
+        );
+    }
+}
+
+#[test]
+fn bulk_flag_cancel_or_failed_save_preserves_selection() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (root, mut app) = bulk_seen_fixture();
+    let path = root.path().join("flags.json");
+    std::fs::write(&path, b"invalid journal").unwrap();
+    let (store, _) = crate::cache::FlagStore::open_path(path);
+    app.account_mut().unwrap().flag_store = Some(store);
+    app.visual_anchor = Some(0);
+    app.account_mut().unwrap().message_index = 2;
+    let marked = app.account().unwrap().messages[3].id.clone();
+    app.message_marked.insert(marked.clone());
+    for key in [KeyCode::Esc, KeyCode::Char('r')] {
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(app.flag_picker.is_some());
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert!(app.flag_picker.is_none());
+        assert_eq!(app.visual_anchor, Some(0));
+        assert!(app.message_marked.contains(&marked));
+        assert_eq!(app.account().unwrap().message_index, 2);
+        assert!(app.account().unwrap().deferred_flags.is_empty());
+    }
+    assert!(app.status.is_error);
+}
+
+#[test]
+fn pending_flag_display_is_generation_scoped_and_not_persisted() {
+    use super::flag_colors::PendingFlagColor;
+    use crate::model::FlagColor;
+    let (_root, mut app) = bulk_seen_fixture();
+    let account = app.account_mut().unwrap();
+    let id = account.messages[0].id.clone();
+    account.messages[0]
+        .flags
+        .set_flag_color(Some(FlagColor::Red));
+    account.pending_flag_colors.push(PendingFlagColor {
+        request_id: 101,
+        mailbox: "INBOX".into(),
+        identity: CacheIdentity::Imap(100),
+        ids: vec![id.clone()],
+        color: Some(FlagColor::Blue),
+    });
+    assert_eq!(
+        account
+            .display_flag_colors(&account.messages[0])
+            .flag_color(),
+        Some(FlagColor::Blue)
+    );
+    assert_eq!(account.messages[0].flags.flag_color(), Some(FlagColor::Red));
+    account.pending_flag_colors.push(PendingFlagColor {
+        request_id: 102,
+        mailbox: "INBOX".into(),
+        identity: CacheIdentity::Imap(100),
+        ids: vec![id.clone()],
+        color: None,
+    });
+    assert_eq!(
+        account
+            .display_flag_colors(&account.messages[0])
+            .flag_color(),
+        None
+    );
+    account
+        .cache_identities
+        .insert("INBOX".into(), CacheIdentity::Imap(101));
+    assert_eq!(
+        account
+            .display_flag_colors(&account.messages[0])
+            .flag_color(),
+        Some(FlagColor::Red)
+    );
+    account
+        .cache_identities
+        .insert("INBOX".into(), CacheIdentity::Imap(100));
+    app.handle_worker_event(crate::worker::WorkerEvent {
+        account: 0,
+        request_id: 101,
+        kind: crate::worker::WorkerEventKind::FlagColorChanged {
+            mailbox: "INBOX".into(),
+            identity: CacheIdentity::Imap(100),
+            ids: vec![id],
+            requested: 1,
+            color: Some(FlagColor::Blue),
+            error: None,
+        },
+    });
+    let account = app.account_mut().unwrap();
+    assert_eq!(
+        account.messages[0].flags.flag_color(),
+        Some(FlagColor::Blue)
+    );
+    assert_eq!(
+        account
+            .display_flag_colors(&account.messages[0])
+            .flag_color(),
+        None
+    );
+    assert_eq!(account.pending_flag_colors.len(), 1);
+    // The second write fails; the optimistic clear must revert to the first
+    // acknowledged color, without losing the server-confirmed result.
+    app.handle_worker_event(crate::worker::WorkerEvent {
+        account: 0,
+        request_id: 102,
+        kind: crate::worker::WorkerEventKind::FlagColorChanged {
+            mailbox: "INBOX".into(),
+            identity: CacheIdentity::Imap(100),
+            ids: vec![],
+            requested: 1,
+            color: None,
+            error: Some("server rejected flag update".into()),
+        },
+    });
+    let account = app.account().unwrap();
+    assert_eq!(
+        account
+            .display_flag_colors(&account.messages[0])
+            .flag_color(),
+        Some(FlagColor::Blue)
+    );
+    assert!(account.pending_flag_colors.is_empty());
+}
+
+#[test]
 fn bulk_seen_visual_marks_mixed_selection_read_then_all_read_selection_unread() {
     let (_root, mut app) = bulk_seen_fixture();
     app.visual_anchor = Some(0);
@@ -5586,22 +5771,126 @@ fn mouse_thread_arrow_toggles_without_entering_reader() {
     }
     account.messages[0].thread_id = Some("thread-test".into());
     account.messages[1].thread_id = Some("thread-test".into());
+    for width in [100, 160] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let x = (0..width)
+            .find(|&x| buffer[(x, 1)].symbol() == "▸")
+            .unwrap();
+        test_left_click(&mut app, x, 1, width, 24);
+        assert!(app.account().unwrap().selected_inline_expanded());
+        assert!(!app.message_open);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(x, 1)].symbol(), "▾");
+        test_left_click(&mut app, x, 1, width, 24);
+        assert!(!app.account().unwrap().selected_inline_expanded());
+        assert!(!app.message_open);
+    }
+}
+
+#[test]
+fn colored_flags_leave_a_blank_cell_without_moving_thread_or_subject() {
+    use crate::config::FlagIconStyle;
+    use crate::model::FlagColor;
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
+
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.sidebar_visible = false;
+    app.preview_split = false;
+    app.flag_icon_style = FlagIconStyle::Nerd;
+    let account = app.account_mut().unwrap();
+    account.threading_enabled = true;
+    for (index, message) in account.messages.iter_mut().enumerate() {
+        message.timestamp = 100 - index as i64;
+    }
+    account.messages[0].thread_id = Some("thread-test".into());
+    account.messages[1].thread_id = Some("thread-test".into());
+    account.messages[1].has_attachment_hint = true;
+    // Even a sender that fills the entire column must leave room for the icon.
+    account.messages[0].from_name = "Very long sender name that exceeds the sender column".into();
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::draw(frame, &mut app))
-        .unwrap();
-    let buffer = terminal.backend().buffer();
-    let x = (0..100).find(|&x| buffer[(x, 1)].symbol() == "▸").unwrap();
-    test_left_click(&mut app, x, 1, 100, 24);
-    assert!(app.account().unwrap().selected_inline_expanded());
-    assert!(!app.message_open);
-    terminal
-        .draw(|frame| crate::ui::draw(frame, &mut app))
-        .unwrap();
-    assert_eq!(terminal.backend().buffer()[(x, 1)].symbol(), "▾");
-    test_left_click(&mut app, x, 1, 100, 24);
-    assert!(!app.account().unwrap().selected_inline_expanded());
-    assert!(!app.message_open);
+
+    for expanded in [false, true] {
+        let account = app.account_mut().unwrap();
+        for message in &mut account.messages {
+            message.flags.set_flag_color(None);
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let before = terminal.backend().buffer().clone();
+        let arrow = if expanded { "▾" } else { "▸" };
+        let arrow_x = (0..100)
+            .find(|&x| before[(x, 1)].symbol() == arrow)
+            .unwrap();
+        let flag_x = arrow_x - 2;
+        let account = app.account_mut().unwrap();
+        for (message, color) in
+            account
+                .messages
+                .iter_mut()
+                .zip([FlagColor::Red, FlagColor::Blue, FlagColor::Green])
+        {
+            message.flags.set_flag_color(Some(color));
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let after = terminal.backend().buffer();
+        let account = app.account().unwrap();
+        let mut y = 1;
+        let mut flag_count = 0;
+        for index in account.visible_message_indices() {
+            let message = &account.messages[index];
+            if index == 2 {
+                // A standalone subject starts exactly at the thread-arrow column.
+                assert_eq!(before[(arrow_x, y)].symbol(), "M");
+            }
+            let expected = match index {
+                0 => Some(Color::Rgb(247, 118, 142)),
+                1 => Some(Color::Rgb(122, 162, 247)),
+                2 => Some(Color::Rgb(158, 206, 106)),
+                _ => None,
+            };
+            assert_eq!(before[(flag_x, y)].symbol(), " ");
+            assert_eq!(before[(flag_x + 1, y)].symbol(), " ");
+            assert_eq!(after[(flag_x + 1, y)].symbol(), " ");
+            if let Some(color) = expected {
+                assert_eq!(after[(flag_x, y)].symbol(), "\u{F023B}");
+                assert_eq!(after[(flag_x, y)].fg, color);
+                assert_eq!(after[(flag_x, y)].bg, before[(flag_x, y)].bg);
+                flag_count += 1;
+            } else {
+                assert_eq!(after[(flag_x, y)], before[(flag_x, y)]);
+            }
+            let height = if message.has_attachment(account.bodies.get(&message.id)) {
+                2
+            } else {
+                1
+            };
+            for row in y..y + height {
+                for x in 0..100 {
+                    if x != flag_x || row != y {
+                        assert_eq!(after[(x, row)], before[(x, row)], "cell ({x}, {row}) moved");
+                    }
+                }
+            }
+            y += height;
+        }
+        assert_eq!(flag_count, if expanded { 3 } else { 2 });
+        assert_eq!(after[(arrow_x, 1)].symbol(), arrow);
+        // The original mouse target remains clickable even on a flagged root.
+        test_left_click(&mut app, arrow_x, 1, 100, 24);
+        assert_eq!(app.account().unwrap().selected_inline_expanded(), !expanded);
+        assert!(!app.message_open);
+    }
 }
 
 #[test]

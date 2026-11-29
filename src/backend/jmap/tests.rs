@@ -1188,3 +1188,34 @@ fn inbox_query_delta_counts_membership_additions_not_reordering() {
         "added":[{"id":"new", "index":0}, {"id":"new", "index":1}]});
     assert!(inbox_query_delta("a", &duplicate).is_none());
 }
+
+#[test]
+fn colored_flag_patch_only_touches_registered_keywords() {
+    use crate::model::FlagColor;
+    assert_eq!(
+        flag_color_patch(Some(FlagColor::Purple)),
+        json!({
+            "keywords/$flagged": true,
+            "keywords/$mailflagbit0": true,
+            "keywords/$mailflagbit1": null,
+            "keywords/$mailflagbit2": true,
+        })
+    );
+    assert_eq!(
+        flag_color_patch(None),
+        json!({
+            "keywords/$flagged": null,
+            "keywords/$mailflagbit0": null,
+            "keywords/$mailflagbit1": null,
+            "keywords/$mailflagbit2": null,
+        })
+    );
+    let mut email = fixture_email("flag-color", "test");
+    email["keywords"] =
+        json!({"$flagged": true, "$mailflagbit1": true, "$mailflagbit2": true, "$seen": true});
+    let flags = summary_from_email(&email).unwrap().flags;
+    assert_eq!(flags.flag_color(), Some(FlagColor::Gray));
+    assert!(flags.contains(MessageFlags::SEEN));
+    email["keywords"] = json!({"$mailflagbit1": true});
+    assert_eq!(summary_from_email(&email).unwrap().flags.flag_color(), None);
+}

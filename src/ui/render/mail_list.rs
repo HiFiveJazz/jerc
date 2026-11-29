@@ -255,17 +255,22 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // Resolve the visual range once; calling message_is_visual_selected() for
     // every row previously rebuilt and searched the entire filtered index list.
     let visual_range = message_list_visual_range(&visible, app.visual_anchor, selected_position);
-    let in_junk = account.current_mailbox.as_ref().is_some_and(|source| {
-        account.mailboxes.iter().any(|mailbox| {
-            mailbox.name == *source && mailbox.role == crate::model::MailboxRole::Junk
-        })
-    });
     let shown = &visible[start..end];
     let number_width = relative_number_width(visible.len());
-    let message_columns = mail_columns(visible.len());
+    let message_columns = mail_columns(visible.len(), list_area.width);
     let column_areas = Layout::horizontal(message_columns)
         .spacing(1)
         .split(list_area);
+    // Borrow the final sender cell for the flag; leave the existing separator
+    // empty so terminals can render a wider Nerd Font glyph. Keep the subject
+    // and all thread/mouse coordinates unchanged.
+    let sender_area = column_areas[2];
+    let subject_area = column_areas[3];
+    let flag_x = (sender_area.width > 0
+        && subject_area.width > 0
+        && subject_area.x.saturating_sub(sender_area.right()) == 1)
+        .then(|| sender_area.right() - 1);
+    let sender_width = usize::from(sender_area.width).saturating_sub(usize::from(flag_x.is_some()));
     // Use the actual subject width to preserve wide emoji graphemes.
     let subject_width = column_areas
         .get(3)
@@ -300,16 +305,6 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     current,
                 ),
             ),
-            if in_junk {
-                Span::styled(
-                    "!",
-                    Style::default()
-                        .fg(theme.error)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::raw(" ")
-            },
             if attachment_mark {
                 Span::styled(
                     "⧉",
@@ -343,22 +338,19 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .map_or(crate::threading::ThreadRow::Plain, |(_, marker)| *marker),
             subject_width,
         );
-        let remaining =
-            subject_width.saturating_sub(unicode_width::UnicodeWidthStr::width(prefix.as_str()));
+        let remaining = subject_width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
         let subject = match subject_for_list_cow(&message.subject) {
             std::borrow::Cow::Borrowed(subject) => truncate_display_width_cow(subject, remaining),
             std::borrow::Cow::Owned(normalized) => std::borrow::Cow::Owned(
                 truncate_display_width_cow(&normalized, remaining).into_owned(),
             ),
         };
-        let subject_line = if prefix.is_empty() {
-            Line::raw(subject)
-        } else {
-            Line::from(vec![
-                Span::styled(prefix, theme.accent()),
-                Span::raw(subject),
-            ])
-        };
+        let mut spans = Vec::with_capacity(2);
+        if !prefix.is_empty() {
+            spans.push(Span::styled(prefix, theme.accent()));
+        }
+        spans.push(Span::raw(subject));
+        let subject_line = Line::from(spans);
         let subject_cell = if attachment_mark {
             let subtitle = account.bodies.get(&message.id).map_or_else(
                 || {
@@ -401,7 +393,7 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         Row::new(vec![
             number_cell,
             Cell::from(mark),
-            Cell::from(sender),
+            Cell::from(truncate_display_width_cow(sender, sender_width)),
             subject_cell,
             Cell::from(message.date_label.as_ref()),
         ])
@@ -457,6 +449,33 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
     }
     frame.render_widget(table, list_area);
+    // Paint after the table so row styles cannot replace the flag foreground.
+    // The cell immediately to its right remains the original empty separator.
+    if let Some(x) = flag_x {
+        let mut y = list_area.y;
+        for &index in shown {
+            if y >= list_area.bottom() {
+                break;
+            }
+            let message = &account.messages[index];
+            if let Some(flag) = flag_icon_span(
+                account.display_flag_colors(message),
+                app.flag_icon_style,
+                app.flag_palette,
+                theme,
+            ) {
+                frame.buffer_mut()[(x, y)]
+                    .set_symbol(flag.content.as_ref())
+                    .set_style(flag.style);
+            }
+            let row_height = if message.has_attachment(account.bodies.get(&message.id)) {
+                2
+            } else {
+                1
+            };
+            y = y.saturating_add(row_height);
+        }
+    }
     if let Some(account) = app.account_mut() {
         account.message_view_offset = start;
     }
@@ -502,11 +521,18 @@ pub(super) fn message_list_viewport(
     (start, end)
 }
 
-fn mail_columns(len: usize) -> [Constraint; 5] {
+fn mail_columns(len: usize, width: u16) -> [Constraint; 5] {
+    // Preserve the proportional sender column on narrow panes, but give
+    // extra space to subjects rather than senders on wide panes.
+    let sender = if width > 100 {
+        Constraint::Length(28)
+    } else {
+        Constraint::Percentage(28)
+    };
     [
         Constraint::Length(relative_number_width(len).saturating_add(1)),
-        Constraint::Length(3),
-        Constraint::Percentage(28),
+        Constraint::Length(2),
+        sender,
         Constraint::Min(12),
         Constraint::Length(6),
     ]
@@ -562,7 +588,7 @@ pub(crate) fn thread_arrow_at(app: &App, area: Rect, column: u16, row: u16) -> b
         return false;
     };
     let visible = account.visible_message_indices_shared();
-    let columns = Layout::horizontal(mail_columns(visible.len()))
+    let columns = Layout::horizontal(mail_columns(visible.len(), area.width))
         .spacing(1)
         .split(area);
     let subject = columns[3];
@@ -612,7 +638,28 @@ pub(super) fn attachment_subtitle(names: &[String]) -> String {
 
 #[cfg(test)]
 mod thread_badge_tests {
-    use super::thread_subject_prefix;
+    use super::{mail_columns, thread_subject_prefix};
+    use ratatui::layout::{Layout, Rect};
+
+    #[test]
+    fn wide_mail_panes_give_extra_width_to_subjects() {
+        let columns = |width| {
+            Layout::horizontal(mail_columns(42, width))
+                .spacing(1)
+                .split(Rect::new(5, 0, width, 1))
+        };
+        let narrow = columns(80);
+        let normal = columns(140);
+        let wide = columns(220);
+
+        assert!(narrow[2].width < 28);
+        assert_eq!(normal[2].width, 28);
+        assert_eq!(wide[2].width, 28);
+        assert_eq!(wide[3].x, normal[3].x);
+        assert_eq!(wide[3].width, normal[3].width + 80);
+        assert_eq!(wide[3].x, wide[2].right() + 1);
+        assert_eq!(wide[4].width, normal[4].width);
+    }
 
     #[test]
     fn arrows_and_known_counts_fit_the_subject_column() {

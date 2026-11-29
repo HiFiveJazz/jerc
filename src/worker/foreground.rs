@@ -133,6 +133,7 @@ pub(super) fn run_worker(
             ActionKind::FetchAttachments { .. } => "worker_fetch_attachments",
             ActionKind::RemoteAttachment { .. } => "worker_remote_attachment",
             ActionKind::ExportRaw { .. } => "worker_export_raw",
+            ActionKind::SetFlagColor { .. } => "worker_set_flag_color",
             ActionKind::SetSeen { .. } => "worker_set_seen",
             ActionKind::Delete { .. } | ActionKind::DeleteMany { .. } => "worker_delete",
             ActionKind::Move { .. } | ActionKind::MoveMany { .. } | ActionKind::UndoMove { .. } => {
@@ -255,6 +256,24 @@ pub(super) fn run_worker(
                     }
                     backend.export_raw_into(&mailbox, &id, output)
                 }).map(|()| WorkerEventKind::MessageExported { path }),
+            ActionKind::SetFlagColor { mailbox, identity, ids, color } => {
+                let requested = ids.len();
+                let mut changed = Vec::with_capacity(requested);
+                let mut error = backend.validate_flag_identity(&mailbox, &identity).err().map(WorkerError::from_error);
+                for id in ids {
+                    if error.is_some() { break; }
+                    match backend.set_flag_color(&mailbox, &id, color) {
+                        Ok(()) => changed.push(id),
+                        Err(err) => {
+                            error = Some(WorkerError::from_error(err));
+                            break;
+                        }
+                    }
+                }
+                Ok(WorkerEventKind::FlagColorChanged {
+                    mailbox, identity, ids: changed, requested, color, error,
+                })
+            }
             ActionKind::SetSeen { mailbox, id, seen } => backend
                 .set_seen(&mailbox, &id, seen)
                 .map(|()| WorkerEventKind::SeenChanged { id, seen }),
@@ -354,6 +373,7 @@ pub(super) fn run_worker(
             !matches!(
                 &event,
                 WorkerEventKind::Error(_)
+                    | WorkerEventKind::FlagColorChanged { error: Some(_), .. }
                     | WorkerEventKind::DraftSaveFailed { .. }
                     | WorkerEventKind::MailboxOpenFailed { .. }
                     | WorkerEventKind::BodyLoadFailed { .. }

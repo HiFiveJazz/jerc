@@ -357,11 +357,15 @@ impl WorkerHandle {
     /// event epoch. This retires only the old worker threads; it does not
     /// abandon a possibly committed server mutation.
     pub fn has_unacknowledged_writes(&self) -> bool {
-        !self
-            .unacknowledged_writes
+        self.has_unacknowledged_writes_except(&[])
+    }
+
+    pub(crate) fn has_unacknowledged_writes_except(&self, durable: &[u64]) -> bool {
+        self.unacknowledged_writes
             .lock()
             .expect("write journal lock")
-            .is_empty()
+            .iter()
+            .any(|id| !durable.contains(id))
     }
 
     pub fn retire_for_reload(&mut self) {

@@ -152,7 +152,8 @@ impl App {
             | WorkerEventKind::DraftPrepared { .. }
             | WorkerEventKind::ComposePrepared { .. }
             | WorkerEventKind::MessageExported { .. } => EventGroup::Content,
-            WorkerEventKind::SeenChanged { .. }
+            WorkerEventKind::FlagColorChanged { .. }
+            | WorkerEventKind::SeenChanged { .. }
             | WorkerEventKind::MutationComplete
             | WorkerEventKind::MutationMoved { .. }
             | WorkerEventKind::DraftSaveFailed { .. }

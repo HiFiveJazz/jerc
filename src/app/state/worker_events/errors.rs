@@ -9,6 +9,7 @@ impl App {
         };
         match event.kind {
             WorkerEventKind::Error(error) => {
+                let _ = account.finish_flag_request(event.request_id, true);
                 // A superseded LIST may finish *after* a newer connection.
                 // Ignore its error rather than disconnecting the new session.
                 if account.is_abandoned_list_request(event.request_id) {

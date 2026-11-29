@@ -105,7 +105,13 @@ pub(super) fn reader_header_lines(
     message: &crate::model::MessageSummary,
     show_details: bool,
     theme: &Theme,
+    flag: Option<Span<'static>>,
 ) -> Vec<Line<'static>> {
+    let mut subject = reader_labeled_line("Subject: ", message.subject.clone(), theme.accent());
+    if let Some(flag) = flag {
+        subject.spans.insert(1, flag);
+        subject.spans.insert(2, Span::raw(" "));
+    }
     let from = sender_header_value(&message.from_name, &message.from_address, show_details);
     let mut lines = vec![
         reader_labeled_line("From: ", from, theme.accent()),
@@ -135,7 +141,7 @@ pub(super) fn reader_header_lines(
             },
             theme.accent(),
         ),
-        reader_labeled_line("Subject: ", message.subject.clone(), theme.accent()),
+        subject,
     ];
     if !message.cc.is_empty() {
         lines.push(reader_labeled_line(
@@ -228,6 +234,7 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         && app.remove_account_confirmation.is_none()
         && app.detach_confirmation.is_none()
         && app.patch_dialog.is_none()
+        && app.flag_picker.is_none()
         && !app.draft_resume_prompt_open()
         && app.text_mouse_menu_view(frame.area()).is_none();
     if graphics_visible {
@@ -264,7 +271,13 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let account = app.account().expect("account exists");
         let message = account.selected_message().expect("message checked above");
 
-        let mut lines = reader_header_lines(message, app.show_header_details, &theme);
+        let flag = flag_icon_span(
+            account.display_flag_colors(message),
+            app.flag_icon_style,
+            app.flag_palette,
+            &theme,
+        );
+        let mut lines = reader_header_lines(message, app.show_header_details, &theme, flag);
         if let Some(body) = account.selected_body() {
             if body.attachment_count > 0 {
                 let preview = body

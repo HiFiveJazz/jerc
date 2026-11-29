@@ -92,6 +92,14 @@ default_mailbox = "INBOX"
 # A configured SMTP URI instead enables fallback only if JMAP submission is absent.
 
 [ui]
+# Optional local names for the seven RFC 9979 flag colors, in fixed order:
+# red, orange, yellow, green, blue, purple, gray.
+# flag_labels = ["Urgent", "Follow up", "Research", "Personal", "Work", "University", "Later"]
+# Colored flag icon: "unicode" (⚑, default), "nerd",  or "letter" (R/O/Y/G/B/P/A).
+# flag_icon_style = "nerd"
+# Flag-only palette: "default", "protanopia", "deuteranopia", "tritanopia",
+# or "monochrome" (theme text color and letters regardless of icon style).
+# flag_palette = "default"
 # Browser layout. Drag the mailbox divider, or press Alt-h / Alt-l to resize.
 # Alt-h at minimum hides the sidebar; Alt-l restores it.
 # Use 0 to hide the sidebar across launches; visible widths are 12–50%.

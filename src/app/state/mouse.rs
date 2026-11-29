@@ -40,6 +40,14 @@ impl App {
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) {
         let viewport = ratatui::layout::Rect::new(0, 0, width, height);
+        if self.flag_picker.is_some() {
+            if self.help_visible {
+                // Help is read-only here: global shortcuts must not apply a color.
+                return;
+            }
+            self.handle_flag_picker_mouse(mouse, viewport);
+            return;
+        }
         if self.handle_text_mouse_menu(mouse, viewport) {
             return;
         }

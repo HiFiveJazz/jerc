@@ -18,6 +18,8 @@ use crate::config::AccountConfig;
 use crate::model::{CacheIdentity, Mailbox, MessageBody, MessageId, MessageSummary};
 
 mod body_store;
+mod flag_store;
+pub(crate) use flag_store::{FlagIntent, FlagStore};
 mod index_store;
 mod raw_store;
 mod writer;

@@ -10,9 +10,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
-    ATTACHMENT_HELP_ENTRIES, App, CONTACT_HELP_ENTRIES, ComposeField, ComposeMode,
-    DESTINATION_HELP_ENTRIES, HELP_ENTRIES, HelpEntry, MailReviewItem, NOTICE_HELP_ENTRIES,
-    PICKER_HELP_ENTRIES, ReaderSelection, ranked_help_matches,
+    App, CONTACT_HELP_ENTRIES, ComposeField, ComposeMode, DESTINATION_HELP_ENTRIES, HelpEntry,
+    MailReviewItem, NOTICE_HELP_ENTRIES, PICKER_HELP_ENTRIES, ReaderSelection, ranked_help_matches,
 };
 use crate::config::VisualSelectionStyle;
 use crate::model::{HtmlLine, HtmlSpanStyle, MessageFlags};
@@ -43,8 +42,10 @@ mod common;
 mod compose;
 mod contacts;
 mod dialogs;
+mod flag_colors;
 mod help;
 mod mail_list;
+use self::flag_colors::{draw_flag_picker, flag_icon_span};
 mod notices;
 mod patches;
 use self::patches::draw_patch_dialog;
@@ -100,6 +101,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         if app.attachment_destination_picker.is_some() {
             draw_attachment_destination_picker(frame, app);
         }
+    }
+    if app.flag_picker.is_some() {
+        draw_flag_picker(frame, app);
     }
     if app.help_visible {
         // Above the attachment viewer; otherwise `?` was hidden behind it.

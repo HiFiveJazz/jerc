@@ -29,6 +29,9 @@ pub struct HelpEntry {
     pub description: &'static str,
 }
 
+/// Color picker order follows FlagColor::ALL, then the clear action.
+pub(crate) const FLAG_PICKER_SHORTCUTS: [char; 8] = ['r', 'o', 'y', 'g', 'b', 'p', 'a', 'c'];
+
 /// Terminals send Option as Alt/Meta when configured to do so. Only the
 /// presentation changes; command matching remains platform independent.
 pub(crate) fn platform_shortcut(key: &str) -> std::borrow::Cow<'_, str> {
@@ -175,6 +178,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         category: "Mail actions",
         key: "v / V",
         description: "select an inclusive message range",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "z",
+        description: "choose colored flag",
     },
     HelpEntry {
         category: "Message",

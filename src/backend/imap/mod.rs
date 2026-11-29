@@ -1778,6 +1778,88 @@ impl MailBackend for ImapBackend {
         Ok(())
     }
 
+    fn validate_flag_identity(
+        &mut self,
+        mailbox: &str,
+        identity: &crate::model::CacheIdentity,
+    ) -> Result<()> {
+        self.ensure_selected(mailbox)?;
+        anyhow::ensure!(
+            self.mailbox_cache_identity(mailbox)
+                .is_some_and(|current| current.same_generation(identity)),
+            "flag mailbox UIDVALIDITY changed"
+        );
+        Ok(())
+    }
+
+    fn set_flag_color(
+        &mut self,
+        mailbox: &str,
+        id: &MessageId,
+        color: Option<crate::model::FlagColor>,
+    ) -> Result<()> {
+        use crate::model::FlagColor;
+        self.ensure_selected(mailbox)?;
+        self.check_uid_generation(id)?;
+        // Only mutate the four relevant flags. Never replace the entire flag list.
+        // Add the system flag before (or together with) any color keywords.
+        let mut add = Vec::new();
+        let mut remove = Vec::new();
+        if color.is_some() {
+            add.push(Flag::Flagged);
+        } else {
+            remove.push(Flag::Flagged);
+        }
+        for (i, keyword) in FlagColor::KEYWORDS.into_iter().enumerate() {
+            let flag = Flag::Keyword(keyword.try_into().context("invalid flag color keyword")?);
+            if color.is_some_and(|color| color.bit(i)) {
+                add.push(flag);
+            } else {
+                remove.push(flag);
+            }
+        }
+        for (kind, flags) in [(StoreType::Add, add), (StoreType::Remove, remove)] {
+            if !flags.is_empty() {
+                let sequence = Self::uid_sequence(id)?;
+                let output = self.session()?.store(
+                    sequence,
+                    kind,
+                    flags,
+                    ImapMessageStoreOptions { uid: true },
+                )?;
+                complete_imap_output(output, "colored flag STORE")?;
+            }
+        }
+        // Some servers silently ignore unsupported keywords. Verify the
+        // actual UID and flags before the UI displays a successful change.
+        let sequence = Self::uid_sequence(id)?;
+        let output = self.session()?.fetch(
+            sequence,
+            vec![MessageDataItemName::Uid, MessageDataItemName::Flags].into(),
+            ImapMessageFetchOptions {
+                uid: true,
+                ..Default::default()
+            },
+        )?;
+        let fetched = complete_imap_output(output, "colored flag FETCH")?;
+        let expected_uid = Self::uid_from_id(id)?;
+        for items in fetched.values() {
+            let items = items.as_ref();
+            if items
+                .iter()
+                .any(|item| matches!(item, MessageDataItem::Uid(uid) if uid.get() == expected_uid))
+                && let Some(flags) = items.iter().find_map(|item| match item {
+                    MessageDataItem::Flags(flags) => Some(flags_from_imap(flags.as_ref())),
+                    _ => None,
+                })
+                && flags.matches_flag_color(color)
+            {
+                return Ok(());
+            }
+        }
+        bail!("server did not confirm the requested flag color; refresh to see the actual flags")
+    }
+
     fn set_seen(&mut self, mailbox: &str, id: &MessageId, seen: bool) -> Result<()> {
         self.ensure_selected(mailbox)?;
         self.check_uid_generation(id)?;
@@ -2501,6 +2583,7 @@ fn flags_from_imap(flags: &[FlagFetch<'_>]) -> MessageFlags {
             Flag::Keyword(name) if name.as_ref().eq_ignore_ascii_case("$Forwarded") => {
                 out.set(MessageFlags::FORWARDED, true);
             }
+            Flag::Keyword(name) => out.set_color_keyword(name.as_ref()),
             _ => {}
         }
     }

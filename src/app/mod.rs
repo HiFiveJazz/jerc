@@ -9,7 +9,7 @@ pub use input::{
     DESTINATION_HELP_ENTRIES, Focus, HELP_ENTRIES, HelpEntry, NOTICE_HELP_ENTRIES,
     PICKER_HELP_ENTRIES, SEND_PREVIEW_HELP_ENTRIES, command_for_key, ranked_help_matches,
 };
-pub(crate) use input::{PATCH_DIRECTORY_HELP, platform_shortcut};
+pub(crate) use input::{FLAG_PICKER_SHORTCUTS, PATCH_DIRECTORY_HELP, platform_shortcut};
 pub(crate) use state::reader_text::url_at_cursor;
 pub use state::{
     AccountState, App, ComposeField, ComposeFileEntry, ComposeFilePicker, ComposeFilePreview,

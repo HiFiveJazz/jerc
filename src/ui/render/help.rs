@@ -4,16 +4,14 @@ use super::*;
 
 pub(super) fn draw_help(frame: &mut Frame<'_>, app: &App) {
     let attachment_help = app.attachment_picker_visible;
-    let entries = if attachment_help {
-        ATTACHMENT_HELP_ENTRIES
-    } else {
-        HELP_ENTRIES
-    };
+    let entries = app.active_help_entries();
     let matches = app.help_matches();
     draw_help_palette(
         frame,
         app.theme(),
-        if attachment_help {
+        if app.flag_picker.is_some() {
+            " Flag color keybindings "
+        } else if attachment_help {
             " Attachment keybindings "
         } else {
             " Keybindings "

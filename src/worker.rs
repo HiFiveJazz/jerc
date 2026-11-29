@@ -130,6 +130,12 @@ pub enum ActionKind {
         /// Retain a private patch export directory until the worker is finished.
         keepalive: Option<Arc<tempfile::TempDir>>,
     },
+    SetFlagColor {
+        mailbox: String,
+        identity: CacheIdentity,
+        ids: Vec<MessageId>,
+        color: Option<crate::model::FlagColor>,
+    },
     SetSeen {
         mailbox: String,
         id: MessageId,
@@ -360,6 +366,14 @@ pub enum WorkerEventKind {
     MessageExported {
         path: PathBuf,
     },
+    FlagColorChanged {
+        mailbox: String,
+        identity: CacheIdentity,
+        ids: Vec<MessageId>,
+        requested: usize,
+        color: Option<crate::model::FlagColor>,
+        error: Option<WorkerError>,
+    },
     SeenChanged {
         id: MessageId,
         seen: bool,
@@ -563,7 +577,8 @@ struct ForegroundRecovery {
 fn is_foreground_write(kind: &ActionKind) -> bool {
     matches!(
         kind,
-        ActionKind::SetSeen { .. }
+        ActionKind::SetFlagColor { .. }
+            | ActionKind::SetSeen { .. }
             | ActionKind::Delete { .. }
             | ActionKind::DeleteMany { .. }
             | ActionKind::Move { .. }
