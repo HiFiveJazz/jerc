@@ -141,19 +141,14 @@ pub(super) fn contact_gutter(theme: &Theme, visual: bool, marked: bool) -> Span<
     }
 }
 
-/// With the mailbox sidebar visible, the marker is on the *right* of its
-/// divider, in the message number column; unselected rows add no extra rule.
-pub(super) fn mail_gutter(
-    theme: &Theme,
-    visual: bool,
-    marked: bool,
-    sidebar: bool,
-) -> Span<'static> {
-    let mut marker = browser_gutter(theme, visual, marked);
-    if sidebar && !visual && !marked {
-        marker.content = " ".into();
+/// Reserve the marker cell in the message number column, but never draw
+/// a rule through unselected rows, even when the mailbox sidebar is hidden.
+pub(super) fn mail_gutter(theme: &Theme, visual: bool, marked: bool) -> Span<'static> {
+    if visual || marked {
+        browser_gutter(theme, visual, marked)
+    } else {
+        Span::raw(" ")
     }
-    marker
 }
 
 /// Use terminal-width-safe arrows, with no additional column or row. Counts
@@ -373,19 +368,14 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         // Keep the mailbox border intact. The thin purple selection marker
         // occupies the first cell to its right, followed by aligned numbers.
         let number_line = Line::from(vec![
-            mail_gutter(theme, visual_selected, marked, app.sidebar_visible),
+            mail_gutter(theme, visual_selected, marked),
             Span::raw(format!(
                 "{number:>width$}",
                 width = usize::from(number_width)
             )),
         ]);
         let number_cell = if attachment_mark {
-            let subtitle_gutter = Line::from(mail_gutter(
-                theme,
-                visual_selected,
-                marked,
-                app.sidebar_visible,
-            ));
+            let subtitle_gutter = Line::from(mail_gutter(theme, visual_selected, marked));
             Cell::from(Text::from(vec![number_line, subtitle_gutter]))
         } else {
             Cell::from(number_line)

@@ -5616,6 +5616,63 @@ fn test_left_click(app: &mut super::App, x: u16, y: u16, width: u16, height: u16
 }
 
 #[test]
+fn mail_gutter_stays_blank_on_unselected_rows_when_sidebar_is_hidden() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (_root, mut app) = bulk_seen_fixture();
+    app.setup = None;
+    app.show_startup_warnings = false;
+    app.mailbox_width_percent = 20;
+    app.account_mut().unwrap().messages[1].has_attachment_hint = true;
+    let marked_id = app.account().unwrap().messages[2].id.clone();
+    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+
+    for split in [false, true] {
+        app.preview_split = split;
+        for sidebar in [true, false, true] {
+            app.sidebar_visible = sidebar;
+            app.visual_anchor = None;
+            app.message_marked.clear();
+            app.account_mut().unwrap().message_index = 0;
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let x = if sidebar {
+                crate::ui::mailbox_column_width(120, app.mailbox_width_percent)
+            } else {
+                0
+            };
+            let buffer = terminal.backend().buffer();
+            // Five messages, including one attachment subtitle. Keep the
+            // first cell blank on all six rows, even on the current message.
+            for y in 1..=6 {
+                assert_eq!(buffer[(x, y)].symbol(), " ");
+            }
+            if sidebar {
+                assert_eq!(buffer[(x - 1, 1)].symbol(), "│");
+            }
+
+            app.visual_anchor = Some(1);
+            app.account_mut().unwrap().message_index = 1;
+            app.message_marked.insert(marked_id.clone());
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(x, 1)].symbol(), " ");
+            for y in [2, 3] {
+                assert_eq!(buffer[(x, y)].symbol(), "▍");
+                assert_eq!(buffer[(x, y)].style().fg, Some(app.theme().visual));
+            }
+            assert_eq!(buffer[(x, 4)].symbol(), "▍");
+            assert_eq!(buffer[(x, 4)].style().fg, Some(app.theme().accent));
+            assert_eq!(buffer[(x, 5)].symbol(), " ");
+            assert_eq!(buffer[(x, 6)].symbol(), " ");
+        }
+    }
+}
+
+#[test]
 fn mouse_opens_message_on_attachment_subtitle_with_or_without_sidebar() {
     use ratatui::{Terminal, backend::TestBackend};
     for (sidebar, split) in [(false, false), (true, false), (true, true), (false, true)] {

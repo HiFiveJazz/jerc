@@ -230,26 +230,24 @@ fn preview_resize_highlights_the_existing_divider_only_while_dragging() {
 }
 
 #[test]
-fn mail_marker_is_thin_and_stays_right_of_sidebar_divider() {
+fn mail_gutter_only_draws_markers_on_selected_rows() {
     let theme = load_themes()
         .into_iter()
         .find(|theme| theme.id == "tokyo-night")
         .unwrap();
-    let visual = super::mail_gutter(&theme, true, false, true);
-    assert_eq!(visual.content.as_ref(), "▍");
-    assert_eq!(visual.style.fg, Some(theme.visual));
     assert_eq!(
-        super::mail_gutter(&theme, false, false, true)
-            .content
-            .as_ref(),
+        super::mail_gutter(&theme, false, false).content.as_ref(),
         " "
     );
-    assert_eq!(
-        super::mail_gutter(&theme, false, false, false)
-            .content
-            .as_ref(),
-        "▏"
-    );
+    let visual = super::mail_gutter(&theme, true, false);
+    assert_eq!(visual.content.as_ref(), "▍");
+    assert_eq!(visual.style.fg, Some(theme.visual));
+    let marked = super::mail_gutter(&theme, false, true);
+    assert_eq!(marked.content.as_ref(), "▍");
+    assert_eq!(marked.style.fg, Some(theme.accent));
+    let both = super::mail_gutter(&theme, true, true);
+    assert_eq!(both.content.as_ref(), "▍");
+    assert_eq!(both.style.fg, Some(theme.visual));
 }
 
 #[test]
