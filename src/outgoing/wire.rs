@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use lettre::Message;
 use lettre::message::{
     Attachment, Mailbox, Mailboxes, MultiPart, SinglePart,
     header::{ContentType, HeaderName, HeaderValue},
 };
 use mail_parser::MessageParser;
-use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::model::OutgoingMessage;
 

@@ -199,6 +199,16 @@ fn nativeclient_callback_requires_expected_origin_path_and_state() {
 }
 
 #[test]
+fn pkce_s256_matches_rfc7636_appendix_b() {
+    // A fixed external test vector, rather than hashing twice with the same
+    // provider, protects compatibility with existing OAuth servers.
+    assert_eq!(
+        pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    );
+}
+
+#[test]
 fn authorization_url_binds_pkce_to_configured_redirect() {
     let settings = OAuthSettings::from_config(
         "Work",

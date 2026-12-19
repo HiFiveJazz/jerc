@@ -1030,6 +1030,29 @@ fn jmap_body_and_raw_mime_keys_share_account_but_isolate_accounts() {
 }
 
 #[test]
+fn sha256_cache_keys_remain_compatible_across_crypto_providers() {
+    // Fixed SHA-256/128-prefix fixtures for the existing, NUL-delimited
+    // on-disk cache keys. Changing the provider must not orphan cached mail.
+    let imap_id = MessageId("imap-uid:42:7".into());
+    assert_eq!(
+        cache_message_key("INBOX", &CacheIdentity::Imap(42), &imap_id),
+        "a34bee0aebfea20f49e251befe8a0540"
+    );
+
+    let jmap_identity = CacheIdentity::Jmap {
+        account_id: "account-a".into(),
+        mailbox_id: "inbox".into(),
+        email_state: None,
+        query_state: None,
+    };
+    let jmap_id = MessageId("email-7".into());
+    assert_eq!(
+        cache_message_key("INBOX", &jmap_identity, &jmap_id),
+        "185d4226eb06dda6223c6a4cbfcc24e1"
+    );
+}
+
+#[test]
 fn legacy_numeric_cache_keys_and_snapshot_fields_remain_readable() {
     let cached = folder(42, 1);
     let value = serde_json::to_value(&cached).unwrap();
@@ -1037,7 +1060,7 @@ fn legacy_numeric_cache_keys_and_snapshot_fields_remain_readable() {
     let restored: CachedMailbox = serde_json::from_value(value).unwrap();
     assert_eq!(restored, cached);
     let id = &cached.messages[0].id;
-    use ring::digest::{SHA256, digest};
+    use aws_lc_rs::digest::{SHA256, digest};
     let expected = digest(&SHA256, format!("INBOX\0{}\0{}", 42, id.0).as_bytes());
     let expected: String = expected.as_ref()[..16]
         .iter()

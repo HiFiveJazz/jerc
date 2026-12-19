@@ -653,7 +653,7 @@ struct BodyFileRef<'a> {
 // blobs therefore have one key per (account, Email ID), regardless of labels.
 // IMAP keeps the original folder+UIDVALIDITY+UID isolation unchanged.
 fn cache_message_key(mailbox: &str, identity: &CacheIdentity, id: &MessageId) -> String {
-    use ring::digest::{SHA256, digest};
+    use aws_lc_rs::digest::{SHA256, digest};
     let key = match identity {
         CacheIdentity::Imap(value) => format!("{mailbox}\0{value}\0{}", id.0),
         CacheIdentity::Jmap { account_id, .. } => format!("jmap\0{account_id}\0{}", id.0),
@@ -672,7 +672,7 @@ fn legacy_jmap_message_key(
     identity: &CacheIdentity,
     id: &MessageId,
 ) -> Option<String> {
-    use ring::digest::{SHA256, digest};
+    use aws_lc_rs::digest::{SHA256, digest};
     if !matches!(identity, CacheIdentity::Jmap { .. }) {
         return None;
     }

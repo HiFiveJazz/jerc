@@ -14,11 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::{
+use aws_lc_rs::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -31,6 +31,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const MICROSOFT_NATIVE_REDIRECT: &str =
     "https://login.microsoftonline.com/common/oauth2/nativeclient";
+
+// RFC 7636 S256 hashes the ASCII verifier, not the original random bytes.
+// Keep this wire format unchanged when migrating cryptographic providers.
+fn pkce_s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()).as_ref())
+}
 
 /// Application-publisher defaults embedded at compile time. The user may
 /// override them per-account, but ordinary users should not need to register
@@ -1031,8 +1037,7 @@ impl OAuthSettings {
             .map_err(|_| anyhow!("generating OAuth state"))?;
         let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
         let state = URL_SAFE_NO_PAD.encode(state_bytes);
-        let challenge =
-            URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()).as_ref());
+        let challenge = pkce_s256_challenge(&verifier);
         let mut authorization = Url::parse(&self.auth_endpoint)?;
         {
             let mut params = authorization.query_pairs_mut();

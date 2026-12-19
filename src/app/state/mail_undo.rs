@@ -794,7 +794,7 @@ pub(super) fn checkpoint_path(config: &Config) -> Option<PathBuf> {
         .config_path
         .clone()
         .unwrap_or_else(crate::config::default_config_path);
-    let hash = ring::digest::digest(&ring::digest::SHA256, path.to_string_lossy().as_bytes());
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, path.to_string_lossy().as_bytes());
     let key = hash.as_ref()[..16]
         .iter()
         .map(|b| format!("{b:02x}"))

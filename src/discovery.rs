@@ -577,7 +577,7 @@ pub(crate) fn parse_pacc(email: &str, json: &str) -> Result<MailConfiguration> {
 /// must be parsed separately; adjacent character-string segments within a
 /// single record are concatenated without separators.
 fn pacc_digest_matches(contents: &[u8], txt_records: &[String]) -> bool {
-    use ring::digest::{SHA256, digest};
+    use aws_lc_rs::digest::{SHA256, digest};
     let actual = digest(&SHA256, contents);
     txt_records.iter().any(|raw| {
         let record = raw.trim();
@@ -1327,9 +1327,10 @@ mod tests {
 
     #[test]
     fn pacc_digest_uses_decoded_bytes_and_requires_valid_txt() {
+        use aws_lc_rs::digest::{SHA256, digest};
         use base64::Engine as _;
         let expected = base64::engine::general_purpose::STANDARD
-            .encode(ring::digest::digest(&ring::digest::SHA256, PACC_OAUTH.as_bytes()).as_ref());
+            .encode(digest(&SHA256, PACC_OAUTH.as_bytes()).as_ref());
         let correct = format!("\"v=UAAC1; a=sha256; d={expected}\"");
         assert!(super::pacc_digest_matches(
             PACC_OAUTH.as_bytes(),

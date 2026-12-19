@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AccountConfig;
@@ -83,7 +83,7 @@ struct FileFormatRef<'a> {
 /// Dedicated local outgoing queue for this IMAP identity.
 /// Queued sends are deleted on explicit account removal, never server-side mail.
 pub(crate) fn path_for_account(account: &AccountConfig, data_root: &Path) -> PathBuf {
-    use ring::digest::{SHA256, digest};
+    use aws_lc_rs::digest::{SHA256, digest};
     let identity = format!(
         "{}\0{}",
         account.name,
