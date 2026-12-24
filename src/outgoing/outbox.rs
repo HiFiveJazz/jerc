@@ -33,9 +33,29 @@ pub(crate) struct QueuedSend {
     pub draft_source: Option<(String, MessageId)>,
     #[serde(default)]
     pub state: SendState,
+    /// A send confirmed just before quit still honors its original undo deadline.
+    #[serde(default)]
+    pub not_before_ms: Option<u64>,
 }
 
 impl QueuedSend {
+    pub(crate) fn remaining_delay(&self) -> std::time::Duration {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let remaining = self.not_before_ms.map_or(0, |due| u128::from(due).saturating_sub(now));
+        std::time::Duration::from_millis(remaining.min(u128::from(u64::MAX)) as u64)
+    }
+
+    pub(crate) fn defer_until(&mut self, due: std::time::Instant) {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_add(due.saturating_duration_since(std::time::Instant::now()));
+        self.not_before_ms = Some(wall.as_millis().min(u128::from(u64::MAX)) as u64);
+    }
+
     pub fn new(
         message: OutgoingMessage,
         sent_mailbox: Option<String>,
@@ -57,6 +77,7 @@ impl QueuedSend {
             copy_to,
             draft_source,
             state: SendState::Queued,
+            not_before_ms: None,
         })
     }
 }

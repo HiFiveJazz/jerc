@@ -152,6 +152,12 @@ impl App {
                     // Keep the detached draft regardless of the currently
                     // selected account. Never modify an unrelated editor.
                     self.pending_send = None;
+                    self.pending_send_recovery = None;
+                    if outbox_was_inflight {
+                        // The original send now has a durable record, whether
+                        // requeued or uncertain. Do not make a second copy.
+                        self.detached_send = None;
+                    }
                 }
                 if mutation_failed && let Some(name) = account.current_mailbox.clone() {
                     account.invalidate_current_cache();
@@ -186,7 +192,7 @@ impl App {
                 } else {
                     StatusLine::temporary_error(message, Duration::from_secs(10))
                 };
-                if send_failed && safe_to_requeue {
+                if send_failed && safe_to_requeue && !outbox_was_inflight {
                     // Only a known pre-submission failure can automatically
                     // fall back to the durable Outbox. Use the original owner,
                     // not whichever account the user is browsing now.
@@ -197,14 +203,25 @@ impl App {
                 // There will be no further acknowledgement from this worker.
                 // Its Outbox entries already durably say NeedsReview; remove
                 // only the live IDs so progress ends and review is available.
+                let journaled_send = self.pending_send
+                    .is_some_and(|(owner, request)| owner == event.account
+                        && account.inflight_outbox.contains_key(&request));
                 account.inflight_outbox.clear();
                 account.connecting = false;
                 account.connect_request_id = None;
                 account.mark_disconnected();
                 self.status = if self.pending_send.is_some_and(|(owner, _)| owner == event.account) {
                     self.pending_send = None;
+                    self.pending_send_recovery = None;
+                    if journaled_send {
+                        self.detached_send = None;
+                    }
                     StatusLine::temporary_error(
-                        "Email delivery uncertain: mail worker stopped. Check Sent before retrying; Ctrl+n restores your draft",
+                        if journaled_send {
+                            "Email delivery uncertain: mail worker stopped. Check Sent and Outbox review"
+                        } else {
+                            "Email delivery uncertain: mail worker stopped. Check Sent before retrying; Ctrl+n restores your draft"
+                        },
                         Duration::from_secs(10),
                     )
                 } else {

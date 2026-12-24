@@ -1168,6 +1168,7 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "roxmltree",
+ "rustix 1.1.6",
  "rustls",
  "rustls-platform-verifier",
  "serde",

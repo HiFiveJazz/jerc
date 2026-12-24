@@ -33,8 +33,9 @@ impl AccountState {
         let ready = self
             .outbox
             .iter()
-            .filter(|message| message.state == crate::outgoing::outbox::SendState::Queued)
-            .take(1)
+            .find(|message| message.state == crate::outgoing::outbox::SendState::Queued)
+            .filter(|message| message.remaining_delay().is_zero())
+            .into_iter()
             .cloned()
             .collect::<Vec<_>>();
         for message in ready {
@@ -1520,6 +1521,50 @@ impl App {
         }
     }
 
+    /// Before releasing the terminal, preserve a staged or already submitted
+    /// send in the existing outbox. Never turn a submitted message into an
+    /// automatically retryable record.
+    pub(super) fn checkpoint_send_for_background_quit(&mut self) -> anyhow::Result<()> {
+        use crate::outgoing::outbox::{QueuedSend, SendState};
+        if let Some((owner, request)) = self.pending_send {
+            let account = &mut self.accounts[owner];
+            if account.inflight_outbox.contains_key(&request) {
+                return Ok(());
+            }
+            let mut recovery = self.pending_send_recovery.clone()
+                .context("submitted email has no durable recovery snapshot")?;
+            recovery.state = SendState::NeedsReview;
+            let id = recovery.id.clone();
+            account.queue_outgoing(recovery)?;
+            account.inflight_outbox.insert(request, id);
+            return Ok(());
+        }
+        let Some(due) = self.send_grace_deadline() else {
+            anyhow::ensure!(self.detached_send.is_none(), "Recover your unsent email with Ctrl+n before quitting");
+            return Ok(());
+        };
+        let held = self.detached_send.as_ref().context("missing staged email")?;
+        let owner = held.account;
+        let account = &self.accounts[owner];
+        let composer = &held.composer;
+        let message = outgoing_from_composer(composer, &account.from)?;
+        crate::outgoing::build_outgoing(&message, &account.from)?;
+        let sent_mailbox = account.mailboxes.iter()
+            .find(|mailbox| mailbox.role == MailboxRole::Sent)
+            .map(|mailbox| mailbox.name.clone());
+        let copy_to = crate::outgoing::sent_copy_targets(account.copy_to.as_deref());
+        let draft_source = composer.draft_source.as_ref()
+            .map(|source| (source.mailbox.clone(), source.id.clone()));
+        let mut queued = QueuedSend::new(message, sent_mailbox, copy_to, draft_source)?;
+        queued.defer_until(due);
+        self.accounts[owner].queue_outgoing(queued)?;
+        self.accounts[owner].mail_undo.retain(|entry| {
+            !matches!(entry, super::mail_undo::MailUndo::Send { .. })
+        });
+        self.detached_send = None;
+        Ok(())
+    }
+
     // A classified pre-submission failure can take the existing durable
     // offline queue path, even if the user has switched to another account.
     pub(super) fn submit_detached_send(&mut self, force_queue: bool) {
@@ -1573,6 +1618,15 @@ impl App {
             self.status = StatusLine::notify("Email queued; will send when back online");
             return Ok(());
         }
+        let recovery = if self.background_quit_allowed {
+            Some(crate::outgoing::outbox::QueuedSend::new(
+                message.clone(), sent_mailbox.clone(), copy_to.clone(),
+                composer.draft_source.as_ref()
+                    .map(|source| (source.mailbox.clone(), source.id.clone())),
+            )?)
+        } else {
+            None
+        };
         let request_id = account
             .worker
             .post(ActionKind::Send {
@@ -1582,6 +1636,7 @@ impl App {
             })
             .map_err(|_| anyhow::anyhow!("mail worker queue is busy; email was not sent"))?;
         self.pending_send = Some((owner, request_id));
+        self.pending_send_recovery = recovery;
         Ok(())
     }
 }

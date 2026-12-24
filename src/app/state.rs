@@ -80,6 +80,7 @@ use self::notice_ack::{NoticeAcknowledgments, key_digest};
 pub(crate) use self::notices::{NoticeBrowser, NoticeRow};
 mod attachment_actions;
 mod compose_actions;
+mod background_actions;
 mod composer;
 mod contacts;
 mod file_picker;
@@ -1293,6 +1294,8 @@ pub struct App {
     pub manual_review_selected: usize,
     manual_review_pending: Option<ReviewItem>,
     pub should_quit: bool,
+    /// Set only when a supervised CLI process can release its terminal.
+    pub(crate) background_quit_allowed: bool,
     /// In-app first-run or add-account setup, modal over normal mail UI.
     pub setup: Option<SetupWizard>,
     pub remove_account_confirmation: Option<String>,
@@ -1415,6 +1418,9 @@ pub struct App {
     pending_draft_replacements: HashMap<(usize, u64), DraftSource>,
     /// Only the corresponding worker response may resolve the detached send.
     pending_send: Option<(usize, u64)>,
+    // Snapshot the exact submitted message, including attachments, for a
+    // durable NeedsReview handoff if the user closes the terminal mid-send.
+    pending_send_recovery: Option<crate::outgoing::outbox::QueuedSend>,
     detached_send: Option<DetachedSend>,
     undo_checkpoint_path: Option<PathBuf>,
     contact_undo: VecDeque<contacts::ContactChange>,

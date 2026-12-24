@@ -26,6 +26,9 @@ use crate::outgoing;
 use crate::ui;
 use crate::worker::{RuntimeEvent, WorkerHandle};
 
+#[cfg(unix)]
+pub mod background;
+
 // The event enum is deliberately large; preallocating thousands of slots in
 // both the runtime and per-epoch relay channels wastes ~10 MiB on 64-bit Linux.
 // A bounded queue still absorbs bursts while the UI renders.
@@ -42,6 +45,8 @@ pub struct LaunchOptions {
     pub offline: bool,
     pub open_first_message: bool,
     pub compose: Option<StartupCompose>,
+    #[cfg(unix)]
+    pub background: Option<background::Session>,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +70,12 @@ pub fn run_tui(config: Config) -> Result<()> {
 }
 
 pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()> {
+    #[cfg(unix)]
+    let mut background_session = options.background;
+    #[cfg(unix)]
+    let allow_background = background_session.is_some();
+    #[cfg(not(unix))]
+    let allow_background = false;
     let (config, configuration_warnings) = validate_account_configuration(config)?;
     let (runtime_tx, runtime_rx) = sync_channel::<RuntimeEvent>(RUNTIME_EVENT_QUEUE_CAPACITY);
     let active_epoch = Arc::new(AtomicU64::new(0));
@@ -82,6 +93,7 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
         .transpose()?;
     let workers = create_workers(&config, worker_tx, options.offline)?;
     let mut app = App::new(&config, workers);
+    app.background_quit_allowed = allow_background && !options.offline;
     // Optional user assets; failure to create the directory must not prevent mail.
     let _ = std::fs::create_dir_all(sound_directory(&app.setup_config_path));
     if let Some(index) = account_index {
@@ -100,6 +112,12 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
     }
     app.attach_setup_sender(runtime_tx.clone());
     app.startup_warnings.extend(configuration_warnings);
+    #[cfg(unix)]
+    if background_session.is_some() && background::take_interrupted_drain_notice() {
+        app.startup_warnings.push(
+            "Previous background mail changes did not finish. Check affected folders and Outbox before retrying.".into(),
+        );
+    }
     if !app.startup_warnings.is_empty() {
         app.status = crate::app::StatusLine::error(format!(
             "{} account configuration issue(s) — press ! for details",
@@ -133,7 +151,7 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
     terminal.backend_mut().flush()?;
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     app.configure_mail_images(picker, runtime_tx.clone());
-    spawn_input_thread(runtime_tx.clone());
+    let input = spawn_input_thread(runtime_tx.clone());
 
     // The capability probe may have taken long enough for a resize.
     refresh_terminal_size(&mut terminal, &mut app)?;
@@ -148,20 +166,33 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
     let result = event_loop(
         &mut terminal,
         &mut app,
-        runtime_rx,
+        &runtime_rx,
         runtime_tx,
-        active_epoch,
+        Arc::clone(&active_epoch),
         &mut oauth_cleanup_jobs,
         EventLoopOptions {
             offline: options.offline,
             open_first_message: options.open_first_message,
         },
     );
-    app.retry_completed_journal_checkpoints();
-    app.detach_network_workers_for_exit();
+    // Stop the input producer before crossterm restores the TTY. Otherwise a
+    // detached process could steal keystrokes from the shell.
+    input.stop();
     let flush_result = terminal.backend_mut().flush();
     drop(terminal);
     drop(_terminal_guard);
+    #[cfg(unix)]
+    if result.is_ok() && app.should_quit && app.background_quit_allowed
+        && app.has_background_mail_work()
+        && let Some(session) = background_session.as_mut()
+    {
+        // If detaching fails, retain the original process and drain anyway.
+        // Never discard submitted writes merely because handoff failed.
+        let _ = session.detach();
+        drain_mail_work(&mut app, &runtime_rx, &active_epoch);
+    }
+    app.retry_completed_journal_checkpoints();
+    app.detach_network_workers_for_exit();
     for job in oauth_cleanup_jobs {
         let _ = job.join();
     }
@@ -479,25 +510,110 @@ fn create_workers(
     Ok(workers)
 }
 
-fn spawn_input_thread(runtime_tx: SyncSender<RuntimeEvent>) {
-    thread::Builder::new()
+struct InputThread {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl InputThread {
+    fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for InputThread {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_input_thread(runtime_tx: SyncSender<RuntimeEvent>) -> InputThread {
+    use std::sync::mpsc::TrySendError;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled = Arc::clone(&stop);
+    let join = thread::Builder::new()
         .name("terminal-input".into())
         .spawn(move || {
-            loop {
-                match event::read() {
-                    Ok(event) => {
-                        if runtime_tx.send(RuntimeEvent::Input(event)).is_err() {
-                            break;
+            while !cancelled.load(Ordering::Acquire) {
+                let event = match event::poll(Duration::from_millis(100)) {
+                    Ok(false) => continue,
+                    Ok(true) if cancelled.load(Ordering::Acquire) => break,
+                    Ok(true) => event::read().map(RuntimeEvent::Input),
+                    Err(error) => Err(error),
+                };
+                let failed = event.is_err();
+                let mut pending = event.unwrap_or(RuntimeEvent::InputStopped);
+                loop {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match runtime_tx.try_send(pending) {
+                        Ok(()) => break,
+                        Err(TrySendError::Full(event)) => {
+                            pending = event;
+                            thread::sleep(Duration::from_millis(5));
                         }
+                        Err(TrySendError::Disconnected(_)) => return,
                     }
-                    Err(_) => {
-                        let _ = runtime_tx.send(RuntimeEvent::InputStopped);
-                        break;
-                    }
+                }
+                if failed {
+                    break;
                 }
             }
         })
         .expect("failed to spawn terminal input thread");
+    InputThread { stop, join: Some(join) }
+}
+
+/// Process the original worker's acknowledgements without rendering, polling
+/// inboxes, playing sounds, reconnecting, or accepting new terminal input.
+/// A deadline bounds the orphaned process even if a transport has stalled.
+#[cfg(unix)]
+fn drain_mail_work(app: &mut App, rx: &Receiver<RuntimeEvent>, epoch: &AtomicU64) {
+    let end = Instant::now() + Duration::from_secs(90);
+    let mut next_pump = Instant::now();
+    while Instant::now() < end {
+        // A new foreground session may take over durable queued work. Never
+        // yield while a server operation is submitted and unacknowledged.
+        if background::reopen_requested() && !app.has_unacknowledged_background_writes() {
+            break;
+        }
+        let now = Instant::now();
+        app.commit_due_mail_actions(now);
+        if now >= next_pump {
+            app.pump_background_queues();
+            next_pump = now + Duration::from_millis(250);
+        }
+        if !app.has_background_mail_work() {
+            break;
+        }
+        let timeout = end.saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        match rx.recv_timeout(timeout) {
+            Ok(event) => {
+                match unwrap_current_worker_event(event, epoch.load(Ordering::Acquire)) {
+                    Some(RuntimeEvent::Worker(event)) => app.handle_worker_event(event),
+                    Some(RuntimeEvent::ForegroundWorker { generation, event }) => {
+                        app.handle_foreground_worker_event(generation, event);
+                    }
+                    _ => {}
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    app.checkpoint_after_background_drain();
+    if app.has_unacknowledged_background_writes() {
+        background::record_interrupted_drain();
+    }
 }
 
 /// Linux CLOCK_MONOTONIC does not count time suspended, whereas wall time
@@ -529,7 +645,7 @@ impl ResumeGapDetector {
 fn event_loop(
     terminal: &mut AppTerminal,
     app: &mut App,
-    runtime_rx: Receiver<RuntimeEvent>,
+    runtime_rx: &Receiver<RuntimeEvent>,
     runtime_tx: SyncSender<RuntimeEvent>,
     active_epoch: Arc<AtomicU64>,
     oauth_cleanup_jobs: &mut Vec<thread::JoinHandle<()>>,
@@ -551,6 +667,7 @@ fn event_loop(
     let mut next_recovery_check = Instant::now() + Duration::from_secs(2);
     let mut next_size_check = Instant::now() + TERMINAL_SIZE_RECHECK;
     let mut next_notice_maintenance = Instant::now() + Duration::from_secs(30);
+    let mut next_scheduled_outbox = Instant::now();
     let mut resume_detector = ResumeGapDetector::new();
     let mut notification_children = Vec::new();
 
@@ -576,6 +693,10 @@ fn event_loop(
             if refresh_terminal_size(terminal, app)? {
                 render(terminal, app)?;
             }
+        }
+        if !offline && now >= next_scheduled_outbox {
+            app.pump_scheduled_outbox();
+            next_scheduled_outbox = now + Duration::from_millis(250);
         }
         if app.commit_due_mail_actions(now) {
             render(terminal, app)?;
@@ -658,6 +779,12 @@ fn event_loop(
                 .min(next_size_check)
         };
         let deadline = deadline.min(next_notice_maintenance);
+        let deadline = if offline {
+            deadline
+        } else {
+            app.scheduled_outbox_deadline()
+                .map_or(deadline, |due| deadline.min(due.max(next_scheduled_outbox)))
+        };
         let deadline = if app.animation_active() {
             deadline.min(next_animation_frame)
         } else {
@@ -804,6 +931,7 @@ fn event_loop(
                     app.flush_contacts(true);
                     app.retry_completed_journal_checkpoints();
                     let mut fresh = App::new(&config, workers);
+                    fresh.background_quit_allowed = app.background_quit_allowed;
                     fresh.attach_setup_sender(runtime_tx.clone());
                     fresh.account_index = fresh.accounts.len().saturating_sub(1);
                     fresh.startup_warnings.extend(warnings);

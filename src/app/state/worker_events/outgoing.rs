@@ -303,6 +303,7 @@ impl App {
                     self.pending_send == Some((event.account, event.request_id));
                 let completed_draft = if completed_current_send {
                     self.pending_send = None;
+                    self.pending_send_recovery = None;
                     self.detached_send.take()
                 } else {
                     None
@@ -372,9 +373,10 @@ impl App {
                 }
                 Self::pump_mailbox_status(account);
 
-                if let Some(source) = completed_draft
-                    .as_ref()
-                    .and_then(|held| held.composer.draft_source.clone())
+                if queued_outbox.is_none()
+                    && let Some(source) = completed_draft
+                        .as_ref()
+                        .and_then(|held| held.composer.draft_source.clone())
                 {
                     // Retire the server-side draft only after SMTP accepted the
                     // outgoing message. A failure leaves the draft untouched.

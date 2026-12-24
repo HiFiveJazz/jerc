@@ -248,7 +248,9 @@ impl App {
                 // Abrupt process exit could interrupt SMTP after the server
                 // accepted DATA, or cut short a queued move/delete. Wait for
                 // these tracked write operations, not for read-only fetching.
-                if self.pending_send.is_some() || self.send_grace_deadline().is_some() {
+                if self.background_quit_allowed {
+                    self.request_background_quit();
+                } else if self.pending_send.is_some() || self.send_grace_deadline().is_some() {
                     self.status = StatusLine::info("message still sending");
                 } else if self.detached_send.is_some() {
                     self.status = StatusLine::error(

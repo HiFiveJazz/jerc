@@ -236,12 +236,28 @@ fn main() -> Result<()> {
         println!("{}", proposal.to_toml());
         return Ok(());
     }
+    // Persistent interactive sessions get a private launcher; one-shot CLI
+    // commands and temporary readers retain their existing process lifecycle.
+    #[cfg(unix)]
+    let background = if !cli.check_config
+        && !cli.headless_check
+        && cli.oauth_login.is_none()
+        && cli.oauth_inspect.is_none()
+        && cli.oauth_probe.is_none()
+        && cli.input.as_deref().is_none_or(|arg| arg.starts_with("mailto:"))
+    {
+        jerc::runtime::background::launch_or_join()?
+    } else {
+        None
+    };
     // CLI readers use a private temporary Maildir. Hold its guard until the
     // terminal exits so it is never accidentally treated as persistent mail.
     let mut temp_maildir: Option<tempfile::TempDir> = None;
     let mut launch = LaunchOptions {
         account: cli.account.clone(),
         offline: cli.offline,
+        #[cfg(unix)]
+        background,
         ..Default::default()
     };
     let mut config = if cli.check_config {
