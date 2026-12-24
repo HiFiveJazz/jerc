@@ -970,6 +970,9 @@ pub struct AccountState {
     // be automatically retried after an ambiguous IMAP response.
     deferred_mutations: Vec<cache::DeferredMutation>,
     inflight_deferred_mutations: HashMap<u64, cache::DeferredMutation>,
+    // The server ACK is already known. Retry only the local checkpoint, not
+    // the completed operation. A crash still leaves the durable NeedsReview.
+    mutation_checkpoint_error: Option<String>,
     // Only offline/restored operations should produce queue notices. The
     // normal online queue -> in-flight transition is NOT an alert.
     offline_notice_mutations: HashSet<String>,
@@ -981,6 +984,7 @@ pub struct AccountState {
     offline_incident_active: bool,
     offline_incident_number: u64,
     inflight_outbox: HashMap<u64, String>,
+    outbox_checkpoint_error: Option<String>,
     // Correlates Seen ACKs with the original mailbox, including navigation.
     inflight_deferred_seen: HashMap<u64, cache::DeferredSeen>,
     status_requests: MailboxStatusQueue,

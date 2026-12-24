@@ -4076,7 +4076,7 @@ fn offline_delete_notice_is_amber_acknowledgeable_and_reappears_for_new_work() {
 
 #[test]
 fn offline_outbox_notice_clears_only_after_confirmed_send() {
-    use crate::outgoing::outbox::{QueuedSend, SendState};
+    use crate::outgoing::outbox::{QueuedSend, SendState, Store};
     use crate::worker::WorkerHandle;
     use std::sync::mpsc::sync_channel;
     let root = tempfile::tempdir().unwrap();
@@ -4115,6 +4115,9 @@ fn offline_outbox_notice_clears_only_after_confirmed_send() {
     );
     app.accounts[0].capabilities = Some(crate::model::Capabilities::MAILDIR);
     app.accounts[0].outbox[0].state = SendState::NeedsReview;
+    let store = Store::for_test(root.path().join("outbox.json"));
+    store.save(&app.accounts[0].outbox).unwrap();
+    app.accounts[0].outbox_store = Some(store);
     app.accounts[0].inflight_outbox.insert(55, id);
     assert!(
         app.visible_warnings()
@@ -4125,6 +4128,130 @@ fn offline_outbox_notice_clears_only_after_confirmed_send() {
     assert!(
         app.visible_warnings().is_empty(),
         "SMTP ACK clears the notice"
+    );
+}
+
+#[test]
+fn completed_journal_checkpoint_retry_preserves_unresolved_work_and_never_posts() {
+    use crate::cache::{DeferredMutation, DeferredMutationKind, DeferredMutationState, Writer};
+    use crate::outgoing::outbox::{QueuedSend, SendState, Store};
+    use crate::worker::WorkerHandle;
+    use std::sync::mpsc::sync_channel;
+
+    let root = tempfile::tempdir().unwrap();
+    let (tx, _rx) = sync_channel(8);
+    let worker = WorkerHandle::spawn(
+        0,
+        Box::new(crate::backend::MaildirBackend::new(root.path().into())),
+        None,
+        None,
+        tx,
+    );
+    let config = crate::config::Config::single_maildir("Local".into(), root.path().into());
+    let mut app = super::App::new(&config, vec![worker]);
+    let make_mutation = |uid| DeferredMutation {
+        mailbox: "INBOX".into(),
+        validity: 1,
+        ids: vec![MessageId(format!("imap-uid:1:{uid}"))],
+        kind: DeferredMutationKind::Delete,
+        state: DeferredMutationState::NeedsReview,
+    };
+    let make_send = |subject: &str| {
+        let mut entry = QueuedSend::new(
+            crate::model::OutgoingMessage {
+                from: "sender@example.org".into(),
+                to: "friend@example.net".into(),
+                cc: String::new(),
+                bcc: String::new(),
+                subject: subject.into(),
+                body: "Body".into(),
+                html_body: None,
+                attachments: vec![],
+                custom_headers: vec![],
+                in_reply_to: None,
+                references: vec![],
+                forwarded_raw: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        entry.state = SendState::NeedsReview;
+        entry
+    };
+    let completed_mutation = make_mutation(1);
+    let uncertain_mutation = make_mutation(2);
+    let completed_send = make_send("Completed");
+    let uncertain_send = make_send("Uncertain");
+    let mutation_path = root.path().join("mutations.json");
+    let outbox_path = root.path().join("outbox.json");
+    let writer = Writer::for_test_mutations(mutation_path.clone());
+    let store = Store::for_test(outbox_path.clone());
+    let account = &mut app.accounts[0];
+    account.deferred_mutations = vec![completed_mutation.clone(), uncertain_mutation.clone()];
+    account.outbox = vec![completed_send.clone(), uncertain_send.clone()];
+    writer.save_mutations(&account.deferred_mutations).unwrap();
+    store.save(&account.outbox).unwrap();
+    account.cache_writer = Some(writer);
+    account.outbox_store = Some(store);
+    account.inflight_deferred_mutations.insert(42, completed_mutation);
+    account.inflight_outbox.insert(43, completed_send.id.clone());
+
+    // Keep the original durable images and deterministically fail atomic
+    // replacement on every platform, independent of user privileges.
+    let mutation_backup = mutation_path.with_extension("bak");
+    let outbox_backup = outbox_path.with_extension("bak");
+    for (path, backup) in [(&mutation_path, &mutation_backup), (&outbox_path, &outbox_backup)] {
+        std::fs::rename(path, backup).unwrap();
+        std::fs::create_dir(path).unwrap();
+    }
+
+    assert!(app.accounts[0].finish_deferred_mutation(42, true));
+    assert_eq!(
+        app.accounts[0].finish_outbox(43, true).unwrap().id,
+        completed_send.id
+    );
+    assert!(app.accounts[0].mutation_checkpoint_error.is_some());
+    assert!(app.accounts[0].outbox_checkpoint_error.is_some());
+    assert_eq!(app.accounts[0].deferred_mutations, vec![uncertain_mutation.clone()]);
+    assert_eq!(app.accounts[0].outbox.len(), 1);
+    assert_eq!(app.accounts[0].outbox[0].id, uncertain_send.id);
+    assert!(app.accounts[0].inflight_deferred_mutations.is_empty());
+    assert!(app.accounts[0].inflight_outbox.is_empty());
+    assert!(app.all_warnings().iter().any(|warning| warning.contains("journal checkpoint failed")));
+    assert!(app.all_warnings().iter().any(|warning| warning.contains("Outbox checkpoint failed")));
+
+    // Repeated local checkpoint failure must not erase unresolved entries,
+    // resurrect completed entries in memory, or enqueue a network request.
+    app.retry_completed_journal_checkpoints();
+    assert!(app.accounts[0].mutation_checkpoint_error.is_some());
+    assert!(app.accounts[0].outbox_checkpoint_error.is_some());
+    assert!(app.accounts[0].inflight_deferred_mutations.is_empty());
+    assert!(app.accounts[0].inflight_outbox.is_empty());
+
+    for (path, backup) in [(&mutation_path, &mutation_backup), (&outbox_path, &outbox_backup)] {
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+    }
+    assert!(app.retry_completed_journal_checkpoints());
+    assert!(app.accounts[0].mutation_checkpoint_error.is_none());
+    assert!(app.accounts[0].outbox_checkpoint_error.is_none());
+    assert!(!app.retry_completed_journal_checkpoints());
+    assert!(app.accounts[0].inflight_deferred_mutations.is_empty());
+    assert!(app.accounts[0].inflight_outbox.is_empty());
+
+    let mutations: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&mutation_path).unwrap()).unwrap();
+    let outbox: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&outbox_path).unwrap()).unwrap();
+    assert_eq!(
+        mutations["entries"],
+        serde_json::to_value(vec![uncertain_mutation]).unwrap()
+    );
+    assert_eq!(
+        outbox["messages"],
+        serde_json::to_value(vec![uncertain_send]).unwrap()
     );
 }
 

@@ -374,11 +374,20 @@ impl AccountState {
             if let Some(destination) = destination {
                 self.invalidate_remote_folder(destination);
             }
+            self.checkpoint_completed_mutations();
         }
-        // On failure NeedsReview stays on disk. Failure may be a timeout
-        // after a successful COPY, and automatic retries could duplicate mail.
-        let _ = self.save_deferred_mutations();
+        // On failure NeedsReview was already persisted before submission.
+        // Failure may be a timeout after a successful COPY; never retry it.
         true
+    }
+
+    // Retry only the current local queue snapshot. Completed entries were
+    // removed after the server ACK and are never reinserted or posted again.
+    pub(super) fn checkpoint_completed_mutations(&mut self) {
+        self.mutation_checkpoint_error = self
+            .save_deferred_mutations()
+            .err()
+            .map(|error| error.to_string());
     }
 }
 

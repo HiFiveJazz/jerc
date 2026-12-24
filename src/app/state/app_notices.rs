@@ -168,6 +168,24 @@ impl App {
                     message: format!("{}: {} {verb} manual review. Check Sent before retrying: The server may have accepted the email. Jerc will NOT resend automatically.", account.name, notice_count(review_sends.len(), "Outbox email")),
                 });
             }
+            if let Some(error) = &account.mutation_checkpoint_error {
+                notices.push(WarningNotice {
+                    identities: vec![format!("mutation-checkpoint:{}", account.name)],
+                    message: format!(
+                        "{}: server-confirmed mailbox change, but recovery journal checkpoint failed: {error}. Jerc will retry the local save only; do not repeat the operation.",
+                        account.name
+                    ),
+                });
+            }
+            if let Some(error) = &account.outbox_checkpoint_error {
+                notices.push(WarningNotice {
+                    identities: vec![format!("outbox-checkpoint:{}", account.name)],
+                    message: format!(
+                        "{}: server accepted outgoing mail, but Outbox checkpoint failed: {error}. Jerc will retry the local save only; do not resend.",
+                        account.name
+                    ),
+                });
+            }
             if account
                 .cache_writer
                 .as_ref()
@@ -296,6 +314,23 @@ impl App {
         self.acknowledged_warning_keys = keys;
         self.notice_first_seen = first_seen;
         Ok(true)
+    }
+
+    /// Retry only failed local completion checkpoints. This path must never
+    /// call a worker, pump a queue, or change any unresolved operation.
+    pub(crate) fn retry_completed_journal_checkpoints(&mut self) -> bool {
+        let mut changed = false;
+        for account in &mut self.accounts {
+            if let Some(before) = account.mutation_checkpoint_error.clone() {
+                account.checkpoint_completed_mutations();
+                changed |= account.mutation_checkpoint_error.as_ref() != Some(&before);
+            }
+            if let Some(before) = account.outbox_checkpoint_error.clone() {
+                account.checkpoint_completed_outbox();
+                changed |= account.outbox_checkpoint_error.as_ref() != Some(&before);
+            }
+        }
+        changed
     }
 
     /// Periodic UI-state maintenance does not mark any new warning as seen,

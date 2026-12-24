@@ -210,7 +210,7 @@ impl App {
                             Some(destination.clone())
                         }
                     });
-                account.finish_deferred_mutation(event.request_id, true);
+                let completed_journal = account.finish_deferred_mutation(event.request_id, true);
                 let destination = destination.or_else(|| {
                     account
                         .pending_destination_refresh
@@ -224,6 +224,14 @@ impl App {
                 // state. A background server-draft cleanup isn't a user action.
                 if let Some(message) = account.pending_mutation_labels.remove(&event.request_id) {
                     self.status = StatusLine::temporary(message, Duration::from_secs(2));
+                }
+                if completed_journal && let Some(error) = &account.mutation_checkpoint_error {
+                    self.status = StatusLine::temporary_error(
+                        format!(
+                            "mail change accepted; local journal save failed: {error}; do not repeat"
+                        ),
+                        Duration::from_secs(8),
+                    );
                 }
                 account.pump_deferred_mutations();
                 if account.jmap {
@@ -392,7 +400,21 @@ impl App {
                 } else {
                     format!("SMTP accepted ({smtp_status})")
                 };
-                self.status = if let Some(warning) = sent_copy_warning {
+                self.status = if let Some(error) = account
+                    .outbox_checkpoint_error
+                    .as_ref()
+                    .filter(|_| queued_outbox.is_some())
+                {
+                    let warning = sent_copy_warning
+                        .as_ref()
+                        .map_or_else(String::new, |warning| format!("; {warning}"));
+                    StatusLine::temporary_error(
+                        format!(
+                            "{accepted}; local Outbox save failed: {error}; do not resend{warning}"
+                        ),
+                        Duration::from_secs(8),
+                    )
+                } else if let Some(warning) = sent_copy_warning {
                     StatusLine::temporary(format!("{accepted}; {warning}"), Duration::from_secs(8))
                 } else if sent_copy_disabled {
                     StatusLine::temporary(

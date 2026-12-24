@@ -157,6 +157,7 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
             open_first_message: options.open_first_message,
         },
     );
+    app.retry_completed_journal_checkpoints();
     app.detach_network_workers_for_exit();
     let flush_result = terminal.backend_mut().flush();
     drop(terminal);
@@ -584,7 +585,9 @@ fn event_loop(
         }
         if now >= next_notice_maintenance {
             next_notice_maintenance = now + Duration::from_secs(30);
-            if app.prune_stale_notice_metadata() {
+            let checkpoint_changed = app.retry_completed_journal_checkpoints();
+            let notice_changed = app.prune_stale_notice_metadata();
+            if checkpoint_changed || notice_changed {
                 render(terminal, app)?;
             }
         }
@@ -795,6 +798,7 @@ fn event_loop(
                     // Old results already queued are also filtered by epoch.
                     active_epoch.store(next_epoch, Ordering::Release);
                     app.flush_contacts(true);
+                    app.retry_completed_journal_checkpoints();
                     let mut fresh = App::new(&config, workers);
                     fresh.attach_setup_sender(runtime_tx.clone());
                     fresh.account_index = fresh.accounts.len().saturating_sub(1);

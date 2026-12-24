@@ -121,13 +121,19 @@ impl AccountState {
         if accepted {
             self.offline_notice_sends.remove(&id);
             let sent = self.outbox.remove(index);
-            let _ = self.save_outbox();
+            self.checkpoint_completed_outbox();
             Some(sent)
         } else {
             // NeedsReview was persisted BEFORE submission. Keep it until
             // manually resolved because the relay's ACK may have been lost.
             None
         }
+    }
+
+    // SMTP acceptance is authoritative; a disk failure must not turn it
+    // into a send failure or put the completed message back into the queue.
+    pub(super) fn checkpoint_completed_outbox(&mut self) {
+        self.outbox_checkpoint_error = self.save_outbox().err().map(|error| error.to_string());
     }
 }
 
