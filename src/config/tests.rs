@@ -116,7 +116,7 @@ fn parses_account_config() {
     assert_eq!(config.ui.theme, "nord");
     assert!(!config.ui.remote_images);
     assert_eq!(config.ui.inbox_poll_seconds, 20);
-    assert!(!config.ui.new_mail_bell);
+    assert!(config.ui.new_mail_sound_enabled);
     assert!(config.ui.new_mail_notifications);
     assert_eq!(
         config.ui.notification_icon_style,
@@ -124,6 +124,31 @@ fn parses_account_config() {
     );
     assert_eq!(config.ui.search_mode, super::MailSearchMode::Fuzzy);
     assert!(config.ui.new_mail_sound_name.is_empty());
+}
+
+#[test]
+fn new_mail_audio_defaults_on_and_can_be_muted_without_muting_notifications() {
+    assert!(super::UiConfig::default().new_mail_sound_enabled);
+    // The old key controlled an extra BEL and was routinely set to false;
+    // treating it as the audio-only mute would silence existing installations.
+    for legacy in ["false", "true"] {
+        let config: Config = toml::from_str(&format!(
+            "[ui]\nnew_mail_bell = {legacy}\nnew_mail_sound_file = \"sounds/new-mail.oga\""
+        ))
+        .unwrap();
+        assert!(config.ui.new_mail_sound_enabled);
+        assert!(config.ui.new_mail_notifications);
+        assert_eq!(
+            config.ui.new_mail_sound_file.as_deref(),
+            Some("sounds/new-mail.oga")
+        );
+    }
+    let config: Config = toml::from_str(
+        "[ui]\nnew_mail_sound_enabled = false\nnew_mail_notifications = true",
+    )
+    .unwrap();
+    assert!(!config.ui.new_mail_sound_enabled);
+    assert!(config.ui.new_mail_notifications);
 }
 
 #[test]

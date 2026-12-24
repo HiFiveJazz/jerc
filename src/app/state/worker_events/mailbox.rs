@@ -376,9 +376,6 @@ impl App {
                         format!("{} new message(s) in {}", new_count, account.name,),
                         Duration::from_secs(6),
                     );
-                    if self.new_mail_bell_enabled && self.new_mail_notifications_enabled {
-                        self.new_mail_bell_pending = true;
-                    }
                     if self.new_mail_notifications_enabled {
                         // Read-only worker, never change Seen or block the UI.
                         if let Some(notice) =

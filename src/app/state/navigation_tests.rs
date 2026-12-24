@@ -152,7 +152,7 @@ fn alt_a_opens_account_setup_without_stealing_compose_ctrl_a() {
 #[test]
 fn mute_toggle_drops_queued_alerts_and_restores_desktop_notifications() {
     let config: crate::config::Config =
-        toml::from_str("[ui]\nnew_mail_notifications = true\nnew_mail_bell = true")
+        toml::from_str("[ui]\nnew_mail_notifications = true\nnew_mail_sound_enabled = true")
             .expect("valid config");
     let mut app = super::App::new(&config, vec![]);
     app.new_mail_notices.push_back(super::NewMailNotice {
@@ -162,15 +162,51 @@ fn mute_toggle_drops_queued_alerts_and_restores_desktop_notifications() {
         subject: "test".into(),
         excerpt: String::new(),
     });
-    app.new_mail_bell_pending = true;
     app.new_mail_since_launch = 3;
     app.handle_command(super::Command::ToggleNotifications);
     assert!(!app.notifications_enabled());
     assert!(app.take_new_mail_notice().is_none());
-    assert!(!app.take_new_mail_bell());
+    assert!(app.new_mail_sound_enabled());
     assert_eq!(app.new_mail_count(), 0);
     app.handle_command(super::Command::ToggleNotifications);
     assert!(app.notifications_enabled());
+}
+
+#[test]
+fn audio_only_toggle_preserves_queued_notices_and_arrival_count() {
+    let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
+    let mut app = super::App::new(&config, vec![]);
+    app.new_mail_notices.push_back(super::NewMailNotice {
+        account: "University".into(),
+        count: 1,
+        sender: String::new(),
+        subject: "test".into(),
+        excerpt: String::new(),
+    });
+    app.new_mail_since_launch = 1;
+    assert!(app.new_mail_sound_enabled());
+
+    app.handle_command(super::Command::ToggleNotificationSound);
+    assert!(!app.new_mail_sound_enabled());
+    assert!(app.notifications_enabled());
+    assert_eq!(app.new_mail_count(), 1);
+    assert_eq!(app.new_mail_notices.len(), 1);
+    assert_eq!(app.status.text, "new-mail sound muted");
+    assert_eq!(app.take_new_mail_notice().unwrap().subject, "test");
+
+    // The master notification toggle must not reset a user's audio-only mute.
+    app.handle_command(super::Command::ToggleNotifications);
+    app.handle_command(super::Command::ToggleNotifications);
+    assert!(!app.new_mail_sound_enabled());
+    assert!(app.notifications_enabled());
+
+    let mut reloaded = super::App::new(&config, vec![]);
+    reloaded.inherit_notification_sound(&app);
+    assert!(!reloaded.new_mail_sound_enabled());
+    reloaded.handle_command(super::Command::ToggleNotificationSound);
+    assert!(reloaded.new_mail_sound_enabled());
+    assert!(reloaded.notifications_enabled());
+    assert_eq!(reloaded.status.text, "new-mail sound enabled");
 }
 
 #[test]

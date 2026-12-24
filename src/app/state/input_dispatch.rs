@@ -451,7 +451,6 @@ impl App {
                     for account in &mut self.accounts {
                         account.inbox_notifications.clear_pending();
                     }
-                    self.new_mail_bell_pending = false;
                     self.new_mail_since_launch = 0;
                 } else {
                     for account in &mut self.accounts {
@@ -467,14 +466,14 @@ impl App {
                     Duration::from_secs(2),
                 );
             }
-            Command::ToggleBell => {
+            Command::ToggleNotificationSound => {
                 self.count_prefix = None;
-                self.new_mail_bell_enabled = !self.new_mail_bell_enabled;
+                self.new_mail_sound_enabled = !self.new_mail_sound_enabled;
                 self.status = StatusLine::temporary(
-                    if self.new_mail_bell_enabled {
-                        "new-mail bell enabled"
+                    if self.new_mail_sound_enabled {
+                        "new-mail sound enabled"
                     } else {
-                        "new-mail bell muted"
+                        "new-mail sound muted"
                     },
                     Duration::from_secs(2),
                 );

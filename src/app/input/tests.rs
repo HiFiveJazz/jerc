@@ -107,10 +107,10 @@ fn browser_focus_stays_on_messages() {
 }
 
 #[test]
-fn bell_toggles_with_uppercase_b() {
+fn notification_sound_toggles_with_uppercase_b() {
     assert_eq!(
         command_for_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)),
-        Command::ToggleBell
+        Command::ToggleNotificationSound
     );
 }
 

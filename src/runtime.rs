@@ -808,6 +808,7 @@ fn event_loop(
                     fresh.acknowledged_warning_keys = app.acknowledged_warning_keys.clone();
                     let mut old = std::mem::replace(app, fresh);
                     app.inherit_image_runtime(&mut old);
+                    app.inherit_notification_sound(&old);
                     for account in &mut old.accounts {
                         account.worker.retire_for_reload();
                     }
@@ -897,19 +898,25 @@ fn event_loop(
             }
         }
 
-        // User-provided audio and optional desktop sound hints are nonblocking.
-        // Fall back to terminal BEL when neither is available.
+        // Each completed arrival notice selects at most one audio route.
+        // Muting audio never suppresses the desktop notification itself.
         let mut fallback_bell = false;
         while let Some(notice) = app.take_new_mail_notice() {
-            let file = notification_sound_file(&app.setup_config_path, app.new_mail_sound_file());
+            let sound_enabled = app.new_mail_sound_enabled();
+            let file = if sound_enabled {
+                notification_sound_file(&app.setup_config_path, app.new_mail_sound_file())
+            } else {
+                None
+            };
             fallback_bell |= notify_new_mail(
                 &notice,
+                sound_enabled,
                 app.new_mail_sound_name(),
                 file.as_deref(),
                 &mut notification_children,
             );
         }
-        if app.take_new_mail_bell() || fallback_bell {
+        if fallback_bell {
             // Terminal bell: honors the user's terminal bell settings and
             // requires no external audio process or extra dependencies.
             terminal.backend_mut().write_all(b"\x07")?;
@@ -1034,39 +1041,66 @@ fn reap_notification_children(children: &mut Vec<Child>) {
     });
 }
 
-/// Return true when the terminal bell is the appropriate fallback.
-fn notify_new_mail(
-    notice: &NewMailNotice,
+/// Select exactly one audio route for a notice. A successful launch owns
+/// the audio for that arrival; falling back after a child starts could play
+/// a second sound if the child partially succeeds. Keep all launches nonblocking.
+/// The desktop banner is sent exactly once, with sound suppressed unless the
+/// selected route is a desktop sound theme. Return true only for terminal BEL.
+fn dispatch_notification_audio<C>(
+    context: &mut C,
+    sound_enabled: bool,
     sound: &str,
     sound_file: Option<&Path>,
+    play_file: impl FnOnce(&mut C, &Path) -> bool,
+    send_notice: impl FnOnce(&mut C, Option<&str>) -> bool,
+) -> bool {
+    if !sound_enabled {
+        send_notice(context, None);
+        return false;
+    }
+    if sound_file.is_some_and(|file| play_file(context, file)) {
+        send_notice(context, None);
+        return false;
+    }
+    if !sound.trim().is_empty() {
+        return !send_notice(context, Some(sound));
+    }
+    send_notice(context, None);
+    true
+}
+
+fn play_notification_file(children: &mut Vec<Child>, file: &Path) -> bool {
+    for player in ["pw-play", "paplay"] {
+        if let Ok(child) = ProcessCommand::new(player)
+            .arg(file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            children.push(child);
+            return true;
+        }
+    }
+    false
+}
+
+fn notification_sound_hint(sound: Option<&str>) -> String {
+    match sound {
+        Some(sound) => format!("string:sound-name:{sound}"),
+        None => "boolean:suppress-sound:true".into(),
+    }
+}
+
+fn send_desktop_notification(
+    notice: &NewMailNotice,
+    sound: Option<&str>,
     children: &mut Vec<Child>,
 ) -> bool {
     let (title, body) = notification_text(notice);
-    let mut playing_file = false;
-    if let Some(file) = sound_file {
-        for player in ["pw-play", "paplay"] {
-            if let Ok(child) = ProcessCommand::new(player)
-                .arg(file)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                children.push(child);
-                playing_file = true;
-                break;
-            }
-        }
-    }
     let mut command = ProcessCommand::new("notify-send");
     command.args(["--app-name=jerc", "--icon=mail-unread"]);
-    if !playing_file && !sound.trim().is_empty() {
-        command
-            .arg("--hint")
-            .arg(format!("string:sound-name:{sound}"));
-    } else {
-        command.arg("--hint").arg("boolean:suppress-sound:true");
-    }
+    command.arg("--hint").arg(notification_sound_hint(sound));
     // Prevent a subject beginning with '-' from being interpreted as an option.
     command
         .arg("--")
@@ -1075,13 +1109,29 @@ fn notify_new_mail(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let desktop_started = if let Ok(child) = command.spawn() {
+    if let Ok(child) = command.spawn() {
         children.push(child);
         true
     } else {
         false
-    };
-    !playing_file && (sound.trim().is_empty() || !desktop_started)
+    }
+}
+
+fn notify_new_mail(
+    notice: &NewMailNotice,
+    sound_enabled: bool,
+    sound: &str,
+    sound_file: Option<&Path>,
+    children: &mut Vec<Child>,
+) -> bool {
+    dispatch_notification_audio(
+        children,
+        sound_enabled,
+        sound,
+        sound_file,
+        play_notification_file,
+        |children, sound| send_desktop_notification(notice, sound, children),
+    )
 }
 
 fn refresh_terminal_size(terminal: &mut AppTerminal, app: &mut App) -> Result<bool> {

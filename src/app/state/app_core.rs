@@ -46,9 +46,15 @@ impl App {
         self.inbox_poll_interval
     }
 
-    /// Terminal BEL is emitted in the main runtime, never from a worker.
-    pub fn take_new_mail_bell(&mut self) -> bool {
-        std::mem::take(&mut self.new_mail_bell_pending)
+    /// Audio-only mute, independent of the desktop notification toggle.
+    #[must_use]
+    pub fn new_mail_sound_enabled(&self) -> bool {
+        self.new_mail_sound_enabled
+    }
+
+    /// Keep the session mute choice across an in-place account reload.
+    pub(crate) fn inherit_notification_sound(&mut self, previous: &Self) {
+        self.new_mail_sound_enabled = previous.new_mail_sound_enabled;
     }
 
     /// Only known count increases trigger notifications; never notify on initial sync.
@@ -56,7 +62,7 @@ impl App {
         self.new_mail_notices.pop_front()
     }
 
-    /// Desktop banners and their associated sound; independent of the terminal BEL setting.
+    /// Master switch for desktop notifications and their associated audio.
     pub fn notifications_enabled(&self) -> bool {
         self.new_mail_notifications_enabled
     }

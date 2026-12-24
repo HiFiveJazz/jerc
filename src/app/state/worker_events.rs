@@ -86,7 +86,7 @@ impl App {
                             account.is_loading_body(),
                         )
                     });
-                    (active, app.new_mail_count(), app.new_mail_bell_pending)
+                    (active, app.new_mail_count())
                 };
                 let before = counts(self);
                 let before_indicators = indicators(self);

@@ -151,7 +151,6 @@ fn cached_status_reconciliation_updates_counts_without_new_mail_alert() {
     let (_root, mut app, _rx) = fixture();
     online(&mut app);
     app.new_mail_notifications_enabled = true;
-    app.new_mail_bell_enabled = true;
     app.accounts[0].status_requests.start(
         502,
         StatusRequest {
@@ -172,7 +171,6 @@ fn cached_status_reconciliation_updates_counts_without_new_mail_alert() {
     assert!(folder.counts_known);
     assert_eq!((folder.total, folder.unread), (30, 12));
     assert_eq!(app.new_mail_since_launch, 0);
-    assert!(!app.new_mail_bell_pending);
     assert!(app.new_mail_notices.is_empty());
 }
 
@@ -181,7 +179,6 @@ fn first_live_poll_and_optimistic_count_changes_do_not_announce_old_mail() {
     let (_root, mut app, _rx) = fixture();
     online(&mut app);
     app.new_mail_notifications_enabled = true;
-    app.new_mail_bell_enabled = true;
     for (id, total) in [(60_000, 500), (60_001, 500)] {
         // A cached count, or an optimistic local mutation that temporarily
         // changes the displayed total, is not the notification baseline.
@@ -203,9 +200,50 @@ fn first_live_poll_and_optimistic_count_changes_do_not_announce_old_mail() {
             },
         ));
         assert_eq!(app.new_mail_count(), 0);
-        assert!(!app.take_new_mail_bell());
         assert!(app.take_new_mail_notice().is_none());
     }
+}
+
+#[test]
+fn muted_audio_still_queues_one_notice_per_detected_arrival() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    app.accounts[0].capabilities = None; // Isolate correlated count events.
+    app.accounts[0].current_mailbox = None;
+    app.handle_command(Command::ToggleNotificationSound);
+    assert!(!app.new_mail_sound_enabled());
+    assert!(app.notifications_enabled());
+
+    for (request_id, total, arrivals) in [
+        (60_020, 500, 0),
+        (60_021, 501, 1),
+        (60_022, 501, 0),
+        (60_023, 503, 2),
+    ] {
+        app.accounts[0].status_requests.start(
+            request_id,
+            StatusRequest {
+                name: "INBOX".into(),
+                reason: StatusReason::Refresh,
+            },
+        );
+        app.handle_worker_event(event(
+            request_id,
+            WorkerEventKind::MailboxStatus {
+                name: "INBOX".into(),
+                total,
+                unread: 10,
+                inbox: None,
+            },
+        ));
+        if arrivals != 0 {
+            let notice = app.take_new_mail_notice().expect("desktop notice");
+            assert_eq!(notice.count, arrivals);
+        }
+        assert!(app.take_new_mail_notice().is_none());
+        assert!(!app.new_mail_sound_enabled());
+    }
+    assert_eq!(app.new_mail_count(), 3);
 }
 
 #[test]

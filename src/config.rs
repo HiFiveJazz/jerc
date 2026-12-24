@@ -344,9 +344,11 @@ pub struct UiConfig {
     /// watches the Inbox (and the active non-Inbox folder) when supported.
     #[serde(default = "default_inbox_poll_seconds")]
     pub inbox_poll_seconds: u64,
-    /// Optional terminal bell on an actual Inbox count increase.
-    #[serde(default)]
-    pub new_mail_bell: bool,
+    /// Enable audio for new-mail notifications (custom file, sound theme,
+    /// or terminal bell fallback). The legacy new_mail_bell config key is
+    /// ignored: it controlled only an additional, independent terminal bell.
+    #[serde(default = "default_true")]
+    pub new_mail_sound_enabled: bool,
     /// Desktop notification on a new Inbox count (after baseline is known).
     #[serde(default = "default_true")]
     pub new_mail_notifications: bool,
@@ -393,7 +395,7 @@ impl Default for UiConfig {
             attachment_save_directory: None,
             remote_images: false,
             inbox_poll_seconds: default_inbox_poll_seconds(),
-            new_mail_bell: false,
+            new_mail_sound_enabled: true,
             new_mail_notifications: true,
             notification_icon_style: NotificationIconStyle::default(),
             search_mode: MailSearchMode::default(),

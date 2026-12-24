@@ -87,7 +87,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "General",
         key: "B",
-        description: "toggle new-mail terminal bell",
+        description: "toggle new-mail sound",
     },
     HelpEntry {
         category: "General",
@@ -986,7 +986,7 @@ pub enum Command {
     ToggleHtml,
     ToggleQuotedDiff,
     ToggleImages,
-    ToggleBell,
+    ToggleNotificationSound,
     ToggleNotifications,
     OpenOriginal,
     Yank,
@@ -1077,7 +1077,7 @@ pub fn command_for_key(key: KeyEvent) -> Command {
         KeyCode::Char('t') => Command::ToggleHtml,
         KeyCode::Char('C') => Command::ToggleQuotedDiff,
         KeyCode::Char('i') => Command::ToggleImages,
-        KeyCode::Char('B') => Command::ToggleBell,
+        KeyCode::Char('B') => Command::ToggleNotificationSound,
         KeyCode::Char('n') => Command::ToggleNotifications,
         KeyCode::Char('O') => Command::OpenOriginal,
         KeyCode::Char('y') => Command::Yank,
