@@ -7,6 +7,15 @@ use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// A root-level empty login disables all OAuth login hints, including
+    /// provisional accounts in the setup wizard.
+    #[serde(
+        default,
+        rename = "login",
+        alias = "login_hint",
+        deserialize_with = "deserialize_login_hints_disabled"
+    )]
+    pub disable_login_hints: bool,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
     #[serde(default)]
@@ -19,6 +28,13 @@ pub struct Config {
     /// overriding the value with an unrelated state file.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
+}
+
+fn deserialize_login_hints_disabled<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(|login| login.is_empty())
 }
 
 /// Optional local Git repositories for applying received mail.
@@ -460,6 +476,7 @@ impl Config {
                 Ok(config)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                disable_login_hints: false,
                 accounts: Vec::new(),
                 ui: UiConfig::default(),
                 contacts: ContactsConfig::default(),
@@ -476,6 +493,13 @@ impl Config {
     pub fn load_preferences_only(path: Option<&Path>) -> Result<Self> {
         #[derive(Deserialize)]
         struct Preferences {
+            #[serde(
+                default,
+                rename = "login",
+                alias = "login_hint",
+                deserialize_with = "deserialize_login_hints_disabled"
+            )]
+            disable_login_hints: bool,
             #[serde(default)]
             ui: UiConfig,
             #[serde(default)]
@@ -486,6 +510,7 @@ impl Config {
 
         let path = path.map_or_else(default_config_path, Path::to_path_buf);
         let mut config = Self {
+            disable_login_hints: false,
             accounts: Vec::new(),
             ui: UiConfig::default(),
             contacts: ContactsConfig::default(),
@@ -496,6 +521,7 @@ impl Config {
             Ok(contents) if !contents.trim().is_empty() => {
                 let preferences: Preferences = toml::from_str(&contents)
                     .with_context(|| format!("parsing config {}", path.display()))?;
+                config.disable_login_hints = preferences.disable_login_hints;
                 config.ui = preferences.ui;
                 config.contacts = preferences.contacts;
                 config.patches = preferences.patches;
@@ -511,6 +537,7 @@ impl Config {
 
     fn normalize_accounts(&mut self) {
         for account in &mut self.accounts {
+            account.apply_global_login_policy(self.disable_login_hints);
             // Preserve multi-account recovery: a malformed shortcut must not
             // prevent an unrelated valid account from launching. Leave its
             // unexpanded scheme in place so the existing startup validation
@@ -523,6 +550,7 @@ impl Config {
     #[must_use]
     pub fn single_maildir(name: String, path: PathBuf) -> Self {
         Self {
+            disable_login_hints: false,
             accounts: vec![AccountConfig {
                 name,
                 source: format!("maildir://{}", path.display()),
@@ -609,6 +637,15 @@ impl MailPreset {
 }
 
 impl AccountConfig {
+    /// Suppress both inferred and explicitly configured hints at runtime.
+    /// Keep the original account settings on disk so removing the opt-out
+    /// restores the previous behavior without rewriting any accounts.
+    pub(crate) fn apply_global_login_policy(&mut self, disabled: bool) {
+        if disabled && let Some(oauth) = self.oauth.as_mut() {
+            oauth.login_hint = Some(String::new());
+        }
+    }
+
     /// Expand user-friendly shorthand at load time. Everything downstream still
     /// receives the same fully qualified URIs and OAuth settings as before.
     pub(crate) fn normalize_shorthand(&mut self) -> Result<()> {

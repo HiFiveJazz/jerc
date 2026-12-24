@@ -151,8 +151,7 @@ fn missing_or_invalid_derived_identity_is_not_sent_as_a_hint() {
     }
 }
 
-#[test]
-fn setup_wizard_provisional_account_uses_edited_login_before_saving() {
+fn microsoft_wizard() -> crate::setup::SetupWizard {
     use crate::setup::{
         AUTH_METHOD, CLIENT_ID, EMAIL, IMAP_HOST, IMAP_LOGIN, IMAP_PORT, NAME, PROVIDER,
         SMTP_HOST, SMTP_PORT, SetupWizard,
@@ -168,6 +167,109 @@ fn setup_wizard_provisional_account_uses_edited_login_before_saving() {
     wizard.fields[SMTP_PORT] = "587".into();
     wizard.fields[CLIENT_ID] = "example-client".into();
     wizard.fields[IMAP_LOGIN] = "netid@example.edu".into();
+    wizard
+}
+
+#[test]
+fn setup_wizard_provisional_account_uses_edited_login_before_saving() {
+    let wizard = microsoft_wizard();
     let provisional = wizard.preview_account().unwrap();
+    assert_hint(&provisional, Some("netid@example.edu"));
+}
+
+#[test]
+fn global_empty_login_disables_all_configured_oauth_hints() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let google = account("google", "imap", None).name;
+    let microsoft = account("microsoft", "imap", None).name;
+    let accounts = format!(
+        r#"
+[[accounts]]
+name = "{google}"
+email = "alice@gmail.com"
+source = "imap"
+[accounts.oauth]
+provider = "google"
+client_id = "example.apps.googleusercontent.com"
+
+[[accounts]]
+name = "{microsoft}"
+email = "alias@example.edu"
+source = "imaps://netid%40example.edu@outlook.office365.com"
+[accounts.oauth]
+provider = "microsoft"
+client_id = "example-client"
+login_hint = "owner@example.edu"
+"#
+    );
+    let disabled = format!("login = \"\"\n{accounts}");
+    fs::write(&path, &disabled).unwrap();
+    for config in [
+        Config::load(Some(&path)).unwrap(),
+        Config::load_or_empty(Some(&path)).unwrap(),
+    ] {
+        assert!(config.disable_login_hints);
+        assert_eq!(config.accounts.len(), 2);
+        for account in &config.accounts {
+            assert_hint(account, None);
+        }
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), disabled);
+
+    // Removing the global setting restores both automatic and explicit hints
+    // without needing to change the account's settings.
+    fs::write(&path, &accounts).unwrap();
+    let config = Config::load(Some(&path)).unwrap();
+    assert!(!config.disable_login_hints);
+    assert_hint(&config.accounts[0], Some("alice@gmail.com"));
+    assert_hint(&config.accounts[1], Some("owner@example.edu"));
+}
+
+#[test]
+fn first_run_global_opt_out_is_read_again_on_each_login_attempt() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let wizard = microsoft_wizard();
+
+    // A new installation can sign in with the default hint before the config
+    // even exists.
+    let (provisional, duplicate) = wizard.preview_account_for_login(&path).unwrap();
+    assert!(!duplicate);
+    assert_hint(&provisional, Some("netid@example.edu"));
+
+    // The user can create a config containing only the global opt-out, then
+    // retry the same wizard without saving an account or restarting Jerc.
+    for setting in ["login = \"\"\n", "login_hint = \"\"\n"] {
+        fs::write(&path, setting).unwrap();
+        let config = Config::load_or_empty(Some(&path)).unwrap();
+        assert!(config.accounts.is_empty());
+        assert!(config.disable_login_hints);
+        assert!(Config::load_preferences_only(Some(&path))
+            .unwrap()
+            .disable_login_hints);
+        let (provisional, duplicate) = wizard.preview_account_for_login(&path).unwrap();
+        assert!(!duplicate);
+        assert_hint(&provisional, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), setting);
+    }
+
+    // An existing or newly configured account retains the opt-out on login,
+    // but the duplicate-name protection remains active.
+    fs::write(
+        &path,
+        format!(
+            "login = \"\"\n[[accounts]]\nname = \"{}\"\nsource = \"maildir:///tmp/mail\"\n",
+            wizard.fields[crate::setup::NAME]
+        ),
+    )
+    .unwrap();
+    let (provisional, duplicate) = wizard.preview_account_for_login(&path).unwrap();
+    assert!(duplicate);
+    assert_hint(&provisional, None);
+
+    fs::write(&path, "[ui]\n").unwrap();
+    let (provisional, duplicate) = wizard.preview_account_for_login(&path).unwrap();
+    assert!(!duplicate);
     assert_hint(&provisional, Some("netid@example.edu"));
 }

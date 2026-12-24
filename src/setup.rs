@@ -1281,6 +1281,20 @@ impl SetupWizard {
             .ok_or_else(|| anyhow!("missing new account"))
     }
 
+    /// Reload the global login policy before every browser sign-in, including
+    /// first-run setup with no configured accounts. Return whether the new
+    /// account name already exists on disk so setup cannot overwrite its token.
+    pub(crate) fn preview_account_for_login(&self, path: &Path) -> Result<(AccountConfig, bool)> {
+        let mut account = self.preview_account()?;
+        let config = Config::load_or_empty(Some(path))?;
+        let duplicate = config
+            .accounts
+            .iter()
+            .any(|existing| existing.name == account.name);
+        account.apply_global_login_policy(config.disable_login_hints);
+        Ok((account, duplicate))
+    }
+
     /// Preserve all existing settings/comments, then atomically replace the file.
     /// Password credentials go into a separate private file (never config.toml).
     pub fn save(&self, path: &Path) -> Result<AccountConfig> {

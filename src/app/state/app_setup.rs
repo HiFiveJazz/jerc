@@ -84,21 +84,15 @@ impl App {
         if wizard.authenticating || wizard.authenticated || !wizard.uses_oauth() {
             return;
         }
-        match wizard.preview_account() {
-            Ok(account) => {
+        match wizard.preview_account_for_login(&self.setup_config_path) {
+            Ok((account, duplicate_on_disk)) => {
                 // OAuth tokens are keyed by account name, so never let wizard
                 // setup overwrite a configured account's credentials.
                 let duplicate = self
                     .accounts
                     .iter()
                     .any(|existing| existing.name == account.name)
-                    || crate::config::Config::load_or_empty(Some(&self.setup_config_path))
-                        .is_ok_and(|config| {
-                            config
-                                .accounts
-                                .iter()
-                                .any(|existing| existing.name == account.name)
-                        });
+                    || duplicate_on_disk;
                 if duplicate {
                     wizard.step = crate::setup::SetupStep::Settings;
                     wizard.error = true;
