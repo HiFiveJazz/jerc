@@ -1,7 +1,7 @@
 # Maintainer: Jasmeet (Jazz) Bhatia <jasmeet.bhatia.us@gmail.com>
 pkgname=jerc-bin
 pkgver=0.6.78
-pkgrel=1
+pkgrel=2
 pkgdesc='Keyboard-driven terminal email client written in Rust (prebuilt static binary)'
 arch=('x86_64')
 url='https://github.com/HiFiveJazz/jerc'
