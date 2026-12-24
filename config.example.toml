@@ -192,7 +192,9 @@ notification_icon_style = "unicode" # "unicode" or "nerd"
 # callback_path = "/"        # browser flow only; default "/oauth/callback"
 # prompt = "select_account"  # google: consent/select_account/none;
 #                            # microsoft: login/consent/select_account/none
-# login_hint = "you@example.com" # prefill account; does not change consent
+# Login hints are automatic: incoming login, SMTP login, then email.
+# login_hint = "you@example.com" # manual override; does not change consent
+# login_hint = "" # disable the automatic hint for this account
 # credential_namespace = "oauth-lab" # optional isolated token store for a local OAuth experiment
 #                         # does not touch the original account's refresh token
 # scope = "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send"

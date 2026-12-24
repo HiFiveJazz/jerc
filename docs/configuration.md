@@ -62,6 +62,22 @@ provider = "google"
 ```
 
 Sign in with `jerc --oauth-login Personal`.
+
+Browser OAuth and Microsoft native-client sign-in prefill the configured
+incoming login (including a username embedded in an IMAP or JMAP URI).
+When no incoming login is known, Jerc tries the SMTP login, then the email
+address. This also works during the account setup wizard, before saving.
+
+If a provider uses a different sign-in identity, set
+`login_hint = "login@example.net"` under `[accounts.oauth]`. To disable
+prefill for an account, set `login_hint = ""`. The provider may ignore a
+hint, and a hint does not verify the authenticated account. Review the
+account shown by the provider before approving sign-in. Microsoft device-code
+login does not send a hint; sign in to the intended account manually.
+
+`jerc --oauth-inspect Personal` reports whether a hint is automatic, explicit,
+disabled or unavailable, without printing its value.
+
 ### Hide unwanted mailboxes
 
 ```toml

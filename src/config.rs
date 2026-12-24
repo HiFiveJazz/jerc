@@ -163,7 +163,9 @@ pub struct OAuthConfig {
     /// Provider's consent-screen choice (e.g. select_account or consent).
     #[serde(default)]
     pub prompt: Option<String>,
-    /// Optional email hint prefilled on the provider's login page.
+    /// Override the browser sign-in hint. Defaults to the configured protocol
+    /// login identity or email; an empty string disables prefill. A hint is
+    /// not proof of which account was authenticated.
     #[serde(default)]
     pub login_hint: Option<String>,
     /// Override requested OAuth scopes (advanced; must include IMAP/SMTP

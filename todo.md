@@ -1,5 +1,4 @@
 Investigate:
-Will the ! issues accumulate a lot over time for a long term user? what other long term issues can we look into for jerc when it comes to the .cache over time? we want this to stay manageable and not retain unnecessary information over the course of months or years!
 
 Issues to Fix:
 - certain operations still show "mailbox change still running", again preventing closing of jerc, we should find out what these are and discuss whether we should have jerc cache this to be run on next start up, or allow jerc to close in the terminal, and the action continues in the background or something like that?
@@ -15,7 +14,7 @@ Should move towards some type of toast system where issues are shown as a toast 
 Login hints for logins!
 Check login first, automatically fill in email when possible, providing login hint!
 
-compression algorithms for compressing the cache?
+optional end to end encryption
 
 Properly register jerc to use it's own google app and microsoft domain keys with logo!
 

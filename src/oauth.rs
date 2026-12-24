@@ -582,12 +582,93 @@ impl RevocationRequest {
     }
 }
 
+/// Derive a browser prefill hint from an account's actual login identity.
+fn automatic_login_hint(account: &AccountConfig) -> Option<String> {
+    fn valid(value: &str) -> Option<String> {
+        (!value.is_empty()
+            && value.len() <= 254
+            && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
+        .then(|| value.to_owned())
+    }
+
+    fn uri_username(source: &str) -> Option<String> {
+        let url = Url::parse(source).ok()?;
+        let username = percent_encoding::percent_decode_str(url.username())
+            .decode_utf8()
+            .ok()?;
+        valid(username.as_ref())
+    }
+
+    let email = account.email.as_deref().filter(|value| {
+        value.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+    });
+    let source = account.source.trim();
+    let incoming = if crate::backend::ImapSource::supports(source)
+        || crate::backend::JmapSource::supports(source)
+    {
+        // Full URIs take precedence over shorthand IMAP username fields.
+        // Only decode the username, never the password or URL query.
+        uri_username(source)
+    } else if source.is_empty()
+        || source == "imap"
+        || (!source.contains("://")
+            && crate::backend::ImapSource::supports(&format!("{source}://")))
+    {
+        // The setup wizard calls for_account before normalizing shorthand.
+        account
+            .imap_username
+            .as_deref()
+            .or(email)
+            .and_then(valid)
+    } else {
+        None
+    };
+    incoming
+        .or_else(|| {
+            let outgoing = account.outgoing.as_deref()?.trim();
+            if outgoing.contains("://") {
+                let smtp = crate::outgoing::SmtpSource::parse(outgoing).ok()?;
+                if smtp.auth == crate::outgoing::SmtpAuth::None {
+                    return None;
+                }
+                valid(&smtp.username)
+            } else if matches!(
+                outgoing,
+                "smtp"
+                    | "smtps"
+                    | "starttls"
+                    | "smtp+plain"
+                    | "smtps+plain"
+                    | "smtp+login"
+                    | "smtps+login"
+            ) {
+                account
+                    .smtp_username
+                    .as_deref()
+                    .or(email)
+                    .and_then(valid)
+            } else {
+                None
+            }
+        })
+        .or_else(|| email.and_then(valid))
+}
+
 impl OAuthSettings {
     pub fn for_account(account: &AccountConfig) -> Result<Option<Self>> {
         let Some(oauth) = account.oauth.as_ref() else {
             return Ok(None);
         };
-        Ok(Some(Self::from_config(&account.name, oauth)?))
+        let mut settings = Self::from_config(&account.name, oauth)?;
+        // A configured hint wins; an explicitly empty hint disables prefill.
+        // This is only a suggestion to the authorization server. It must not
+        // change the configured mailbox or count as proof of token identity.
+        if oauth.login_hint.is_none() {
+            settings.login_hint = automatic_login_hint(account);
+        }
+        Ok(Some(settings))
     }
 
     fn from_config(name: &str, oauth: &OAuthConfig) -> Result<Self> {
@@ -676,9 +757,13 @@ impl OAuthSettings {
             }
         }
         if let Some(hint) = &oauth.login_hint
-            && (hint.len() > 254 || hint.is_empty() || hint.chars().any(char::is_control))
+            && (hint.len() > 254
+                || (!hint.is_empty() && hint.trim().is_empty())
+                || hint.chars().any(char::is_control))
         {
-            bail!("OAuth login_hint must be a nonempty single-line address or username");
+            bail!(
+                "OAuth login_hint must be a single-line address or username (or empty to disable)"
+            );
         }
         if let Some(namespace) = oauth.credential_namespace.as_deref()
             && (namespace.is_empty()
@@ -731,7 +816,11 @@ impl OAuthSettings {
             callback_host: callback_host.to_owned(),
             callback_path: callback_path.to_owned(),
             prompt: prompt.map(str::to_owned),
-            login_hint: oauth.login_hint.clone(),
+            login_hint: oauth
+                .login_hint
+                .as_ref()
+                .filter(|hint| !hint.is_empty())
+                .cloned(),
             credential_namespace: oauth.credential_namespace.clone(),
             issuer,
             require_issuer_response: false,
@@ -1510,9 +1599,18 @@ pub fn inspect_account(accounts: &[AccountConfig], name: &str) -> Result<()> {
                 "provider default"
             },)
     );
-    if settings.login_hint.is_some() {
-        println!("  Login hint: configured");
-    }
+    let hint_source = account
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.login_hint.as_deref());
+    let hint_status = match (settings.flow, hint_source, settings.login_hint.is_some()) {
+        (LoginFlow::DeviceCode, _, _) => "not sent (device-code flow)",
+        (_, Some(""), _) => "disabled",
+        (_, Some(_), true) => "explicit (value intentionally not printed)",
+        (_, None, true) => "automatic (value intentionally not printed)",
+        _ => "unavailable",
+    };
+    println!("  Login hint: {hint_status}");
     println!(
         "  Token store: {}",
         settings
@@ -1572,5 +1670,7 @@ pub fn login_account(accounts: &[AccountConfig], name: &str) -> Result<()> {
     settings.login()
 }
 
+#[cfg(test)]
+mod login_hint_tests;
 #[cfg(test)]
 mod tests;
