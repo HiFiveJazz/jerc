@@ -334,7 +334,7 @@ pub(super) fn draw_compose_file_picker(frame: &mut Frame<'_>, app: &mut App) {
                     .lines
                     .iter()
                     .map(|fragments| {
-                        // Apply a consistent row background even where tree-sitter
+                        // Apply a consistent row background even where the highlighter
                         // overlays source syntax colors on added code.
                         let patch_background = match fragments.first().map(|f| f.tone) {
                             Some(PatchTone::Add) => diff_line_style(PatchLineKind::Add, theme).bg,

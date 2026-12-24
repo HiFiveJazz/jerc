@@ -105,10 +105,14 @@ pub struct InlineForwardParts {
 /// Text/HTML alternatives without extracting potentially huge attachments.
 /// The untouched original MIME is kept for the actual forwarded message.
 pub fn inline_forward_body(raw: &[u8]) -> Result<InlineForwardParts> {
+    forward_body(raw, "cannot parse original message for forwarding")
+}
+
+fn forward_body(raw: &[u8], parse_error: &'static str) -> Result<InlineForwardParts> {
     use mail_parser::PartKind;
     let message = MessageParser::new()
         .parse(raw)
-        .ok_or_else(|| anyhow!("cannot parse original message for forwarding"))?;
+        .ok_or_else(|| anyhow!(parse_error))?;
     let plain = message.text_body().find_map(|part| match part.kind() {
         PartKind::Text => part.text().map(|text| text.into_owned()),
         _ => None,
@@ -128,26 +132,9 @@ pub fn inline_forward_body(raw: &[u8]) -> Result<InlineForwardParts> {
 }
 
 pub fn inline_forward_parts(raw: &[u8]) -> Result<InlineForwardParts> {
-    use mail_parser::PartKind;
-    let message = MessageParser::new()
-        .parse(raw)
-        .ok_or_else(|| anyhow!("cannot parse original message for inline forwarding"))?;
-    let plain = message.text_body().find_map(|part| match part.kind() {
-        PartKind::Text => part.text().map(|text| text.into_owned()),
-        _ => None,
-    });
-    let html = message.html_body().find_map(|part| match part.kind() {
-        PartKind::Html => part.text().map(|text| text.into_owned()),
-        _ => None,
-    });
-    let plain = plain
-        .or_else(|| html.as_deref().map(mail_parser::html_to_text))
-        .unwrap_or_default();
-    Ok(InlineForwardParts {
-        plain,
-        html,
-        attachments: crate::mail::extract_attachments(raw)?,
-    })
+    let mut parts = forward_body(raw, "cannot parse original message for inline forwarding")?;
+    parts.attachments = crate::mail::extract_attachments(raw)?;
+    Ok(parts)
 }
 
 /// Produce a Gmail-like attribution from the original RFC 5322 headers.

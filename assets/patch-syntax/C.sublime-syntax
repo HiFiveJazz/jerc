@@ -1,0 +1,48 @@
+%YAML 1.2
+---
+name: C
+file_extensions: [c, h]
+scope: source.c
+contexts:
+  main:
+    - match: '//'
+      scope: comment
+      push: line-comment
+    - match: '/\*'
+      scope: comment
+      push: block-comment
+    - match: '^\s*#\s*[[:alpha:]_][[:alnum:]_]*'
+      scope: keyword
+    - match: '\b(?:u8|u|U|L)"|"'
+      scope: string
+      push: quoted-string
+    - match: '(?:u8|u|U|L)?'''
+      scope: string
+      push: character
+    - match: '\b(?:0[xX][0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?(?:[pP][+-]?[0-9]+)?|0[bB][01]+|[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)[uUlLfF]*\b'
+      scope: constant.numeric
+    - match: '\b(?:auto|break|case|const|continue|default|do|else|enum|extern|for|goto|if|inline|register|restrict|return|sizeof|static|struct|switch|typedef|union|volatile|while|_Alignas|_Alignof|_Atomic|_Generic|_Noreturn|_Static_assert|_Thread_local|alignas|alignof|constexpr|false|nullptr|static_assert|thread_local|true|typeof|typeof_unqual)\b'
+      scope: keyword
+    - match: '\b(?:bool|char|double|float|int|long|short|signed|unsigned|void|_Bool|_Complex|_Imaginary|size_t|ssize_t|ptrdiff_t|(?:u?int[0-9]+)_t)\b'
+      scope: storage.type
+    - match: '\b[[:alpha:]_][[:alnum:]_]*(?=\s*\()'
+      scope: entity.name.function
+  line-comment:
+    - meta_scope: comment
+    - match: '\\\n'
+    - match: '\n'
+      pop: true
+  block-comment:
+    - meta_scope: comment
+    - match: '\*/'
+      pop: true
+  quoted-string:
+    - meta_scope: string
+    - match: '\\(?:.|\n)'
+    - match: '"|\n'
+      pop: true
+  character:
+    - meta_scope: string
+    - match: '\\(?:.|\n)'
+    - match: '''|\n'
+      pop: true

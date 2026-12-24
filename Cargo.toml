@@ -26,10 +26,10 @@ pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ targe
 pkg-fmt = "zip"
 
 # Normal release builds retain full syntax-aware patch previews.
-# Use --no-default-features to omit the Tree-sitter grammars for a smaller binary.
+# Use --no-default-features to omit source syntax highlighting for a smaller binary.
 [features]
 default = ["patch-syntax"]
-patch-syntax = ["dep:tree-sitter", "dep:tree-sitter-c", "dep:tree-sitter-rust"]
+patch-syntax = ["dep:syntect"]
 
 [dependencies]
 html2text = { version = "0.17.4", features = ["css"] }
@@ -53,14 +53,16 @@ aws-lc-rs = "1.20.0" # Shared TLS provider, SHA-256 digests, and secure random
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
-tree-sitter = { version = "0.27.3", optional = true }
-tree-sitter-c = { version = "0.24.2", optional = true }
-tree-sitter-rust = { version = "0.24.2", optional = true }
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-fancy"], optional = true }
 toml = "1.2.3"
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 ureq = { version = "=3.6.0", features = ["json"] }
 url = "2.5.9"
+
+[build-dependencies]
+# Compile the two small syntax definitions into data; YAML is not linked into jerc.
+syntect = { version = "=5.3.0", default-features = false, features = ["yaml-load", "regex-fancy"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Safe session detachment and standard-descriptor redirection; already in lockfile.

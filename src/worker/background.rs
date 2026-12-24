@@ -453,7 +453,7 @@ pub(super) fn run_status_worker(
                         let rest = remaining.collect::<Vec<_>>();
                         if !rest.is_empty() {
                             pending.push_back(Action::new(ActionKind::PrefetchBodies {
-                                mailbox: mailbox.clone(),
+                                mailbox,
                                 ids: rest,
                                 html_width,
                             }));

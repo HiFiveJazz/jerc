@@ -1,0 +1,52 @@
+%YAML 1.2
+---
+name: Rust
+file_extensions: [rs]
+scope: source.rust
+contexts:
+  main:
+    - match: '//'
+      scope: comment
+      push: line-comment
+    - match: '/\*'
+      scope: comment
+      push: block-comment
+    # Capture the number of hashes so embedded quotes do not close raw strings.
+    - match: '\b(?:br|cr|r)(#*)"'
+      scope: string
+      push: raw-string
+    - match: '\b(?:b|c)"|"'
+      scope: string
+      push: quoted-string
+    # Match character literals before lifetimes. An apostrophe alone is not a string.
+    - match: '(?:b)?''(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^''\\\n])'''
+      scope: string
+    - match: '\b(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?)(?:[iu](?:8|16|32|64|128|size)|f(?:32|64))?\b'
+      scope: constant.numeric
+    - match: '\b(?:as|async|await|break|const|continue|dyn|else|enum|extern|false|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|self|static|struct|super|trait|true|type|unsafe|use|where|while|crate|union|yield)\b'
+      scope: keyword
+    - match: '\b(?:bool|char|str|[iu](?:8|16|32|64|128|size)|f32|f64|Self)\b'
+      scope: storage.type
+    - match: '\b(?:r#)?[[:alpha:]_][[:alnum:]_]*(?=\s*[!(])'
+      scope: entity.name.function
+    - match: '\b(?:r#)?[A-Z][[:alnum:]_]*\b'
+      scope: storage.type
+  line-comment:
+    - meta_scope: comment
+    - match: '\n'
+      pop: true
+  block-comment:
+    - meta_scope: comment
+    - match: '/\*'
+      push: block-comment
+    - match: '\*/'
+      pop: true
+  quoted-string:
+    - meta_scope: string
+    - match: '\\.'
+    - match: '"'
+      pop: true
+  raw-string:
+    - meta_scope: string
+    - match: '"\1'
+      pop: true

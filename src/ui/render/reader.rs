@@ -342,91 +342,50 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
         if let Some(body) = account.selected_body() {
             let showing_html = body.has_html_alternative() && account.prefer_html;
-            if showing_html {
-                if let Some(html_lines) = &body.html_lines {
-                    body_line_count = html_lines.len();
-                    let rendered = html_lines
-                        .iter()
-                        .map(|line| {
-                            line.spans
-                                .iter()
-                                .map(|span| span.text.as_str())
-                                .collect::<String>()
-                        })
-                        .collect::<Vec<_>>();
-                    let texts = rendered.iter().map(String::as_str).collect::<Vec<_>>();
-                    let diff_lines = if quoted_diff_highlighting {
-                        classify_patch_lines_with_quotes(&texts, true)
-                    } else {
-                        classify_patch_lines(&texts)
-                    };
-                    lines.extend(html_lines.iter().enumerate().map(|(line_index, line)| {
-                        rich_html_line(
-                            line,
-                            line_index,
-                            body_line_count,
-                            body_width,
-                            ReaderView {
-                                cursor: reader_cursor,
-                                column: reader_column,
-                                visual: reader_visual,
-                                active: reader_active,
-                                quoted_diff_highlighting,
-                                theme: &theme,
-                            },
-                            diff_lines[line_index],
-                            reader_illuminate.as_deref(),
-                        )
-                    }));
-                } else {
-                    let rendered = body.display_text(true).lines().collect::<Vec<_>>();
-                    body_line_count = rendered.len();
-                    let diff_lines = if quoted_diff_highlighting {
-                        classify_patch_lines_with_quotes(&rendered, true)
-                    } else {
-                        classify_patch_lines(&rendered)
-                    };
-                    lines.extend(rendered.into_iter().enumerate().map(|(line_index, line)| {
-                        plain_reader_line(
-                            line,
-                            line_index,
-                            body_line_count,
-                            body_width,
-                            ReaderView {
-                                cursor: reader_cursor,
-                                column: reader_column,
-                                visual: reader_visual,
-                                active: reader_active,
-                                quoted_diff_highlighting,
-                                theme: &theme,
-                            },
-                            diff_lines[line_index],
-                            reader_illuminate.as_deref(),
-                        )
-                    }));
-                }
+            let view = ReaderView {
+                cursor: reader_cursor,
+                column: reader_column,
+                visual: reader_visual,
+                active: reader_active,
+                quoted_diff_highlighting,
+                theme: &theme,
+            };
+            if showing_html && let Some(html_lines) = &body.html_lines {
+                body_line_count = html_lines.len();
+                let rendered = html_lines
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.text.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>();
+                let texts = rendered.iter().map(String::as_str).collect::<Vec<_>>();
+                let diff_lines = classify_patch_lines_with_quotes(&texts, quoted_diff_highlighting);
+                lines.extend(html_lines.iter().enumerate().map(|(line_index, line)| {
+                    rich_html_line(
+                        line,
+                        line_index,
+                        body_line_count,
+                        body_width,
+                        view,
+                        diff_lines[line_index],
+                        reader_illuminate.as_deref(),
+                    )
+                }));
             } else {
-                let rendered = body.display_text(false).lines().collect::<Vec<_>>();
+                let rendered = body.display_text(showing_html).lines().collect::<Vec<_>>();
                 body_line_count = rendered.len();
-                let diff_lines = if quoted_diff_highlighting {
-                    classify_patch_lines_with_quotes(&rendered, true)
-                } else {
-                    classify_patch_lines(&rendered)
-                };
+                let diff_lines =
+                    classify_patch_lines_with_quotes(&rendered, quoted_diff_highlighting);
                 lines.extend(rendered.into_iter().enumerate().map(|(line_index, line)| {
                     plain_reader_line(
                         line,
                         line_index,
                         body_line_count,
                         body_width,
-                        ReaderView {
-                            cursor: reader_cursor,
-                            column: reader_column,
-                            visual: reader_visual,
-                            active: reader_active,
-                            quoted_diff_highlighting,
-                            theme: &theme,
-                        },
+                        view,
                         diff_lines[line_index],
                         reader_illuminate.as_deref(),
                     )
@@ -979,6 +938,7 @@ pub(super) fn is_patch_target(text: &str) -> bool {
     text.starts_with("+++ b/") || text == "+++ /dev/null"
 }
 
+#[cfg(test)]
 pub(super) fn classify_patch_lines(lines: &[&str]) -> Vec<Option<PatchLineKind>> {
     classify_patch_lines_with_quotes(lines, false)
 }
