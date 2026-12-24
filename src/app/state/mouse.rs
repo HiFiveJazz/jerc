@@ -39,6 +39,7 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) {
+        if self.crypto_prompt.is_some() { return; }
         if self.handle_toast_mouse(mouse) {
             return;
         }

@@ -210,6 +210,7 @@ fn cached_summary(validity: u32, uid: u32) -> crate::model::MessageSummary {
             date_label: String::new().into(),
             size: 17,
             has_attachment_hint: true,
+            autocrypt_header: None,
             attachment_names_hint: vec!["cached.pdf".into()].into(),
         }),
         flags: MessageFlags::empty(),

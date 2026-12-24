@@ -158,6 +158,10 @@ fn body_part(email: &Value, key: &str, expected_type: &str) -> Option<Option<Str
 }
 
 fn selective_body(id: MessageId, email: &Value) -> Result<Option<MessageBody>> {
+    if matches!(email["bodyStructure"]["type"].as_str(), Some("multipart/signed" | "multipart/encrypted")) {
+        return Ok(None); // Signatures require exact original MIME bytes.
+    }
+
     let Some(refs) = attachment_refs(email) else {
         return Ok(None);
     };

@@ -264,9 +264,8 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
         .account()
         .map(|account| account.from.clone())
         .unwrap_or_default();
-    let encrypted = app
-        .account()
-        .is_some_and(|account| account.openpgp.is_some());
+    let policy = app.account().and_then(|account| account.openpgp.as_ref())
+        .map(|config| config.mode);
     let Some(composer) = app
         .composer
         .as_mut()
@@ -274,8 +273,16 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
     else {
         return;
     };
-    let title = if encrypted || composer.require_openpgp {
-        " Review Outgoing Email — OpenPGP "
+    let title = if let Some(plan) = &composer.send_preview.autocrypt {
+        if plan.encrypted() {
+            " Review Outgoing Email — Encrypted "
+        } else {
+            " Review Outgoing Email — Unencrypted "
+        }
+    } else if composer.require_openpgp || policy.is_some_and(|mode| mode != crate::openpgp::EncryptionMode::Automatic) {
+        " Review Outgoing Email — OpenPGP required "
+    } else if policy.is_some() {
+        " Review Outgoing Email — Autocrypt "
     } else {
         match composer.send_preview.mode {
             SendPreviewMode::Html => " Review Outgoing Email — HTML ",

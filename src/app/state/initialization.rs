@@ -366,6 +366,7 @@ impl App {
             yank_register: None,
             contacts,
             contacts_modal: None,
+            crypto_prompt: None,
             contacts_path,
             contacts_writable,
             contacts_autocomplete: config.contacts.autocomplete,

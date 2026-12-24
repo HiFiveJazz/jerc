@@ -52,6 +52,7 @@ impl Default for SendPreviewLayout {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SendPreview {
+    pub(crate) autocrypt: Option<crate::openpgp::autocrypt::Plan>,
     pub(crate) mode: SendPreviewMode,
     pub(crate) document: SendPreviewDocument,
     pub(crate) layout: SendPreviewLayout,

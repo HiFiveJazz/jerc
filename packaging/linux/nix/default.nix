@@ -4,6 +4,7 @@
   lib,
   rustPlatform,
   pkg-config,
+  cmake,
   src ? ../../..,
 }:
 let
@@ -16,7 +17,17 @@ rustPlatform.buildRustPackage {
 
   # No cargoHash maintenance: nixpkgs vendors dependencies from Cargo.lock.
   cargoLock.lockFile = "${src}/Cargo.lock";
-  nativeBuildInputs = [ pkg-config ];
+
+  nativeBuildInputs = [
+    pkg-config
+    cmake
+  ];
+
+  # Build the bundled AWS-LC instead of requiring a system installation.
+  preBuild = ''
+    unset AWS_LC_SYS_USE_SYSTEM
+  '';
+
   doCheck = true;
 
   # Account-setup tests exercise private credential storage. Nix builders do

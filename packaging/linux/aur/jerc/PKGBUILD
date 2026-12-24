@@ -10,10 +10,11 @@ license=('GPL-3.0-only')
 depends=('ca-certificates')
 makedepends=('cargo' 'rust')
 optdepends=(
+  'gnupg: OpenPGP encryption, decryption, and digital signatures'
+  'libsecret: system keyring integration via Secret Service'
   'poppler: render PDF attachment previews with pdftoppm'
   'xdg-utils: open links in the default browser'
 )
-
 # Keep makepkg's GCC LTO disabled for native cryptography objects linked
 # by Rust/lld; Cargo's release-profile LTO remains enabled.
 options=('!lto')

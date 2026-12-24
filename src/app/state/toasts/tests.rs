@@ -176,6 +176,7 @@ fn send_progress_survives_navigation_and_never_expires_or_enters_history() {
     let (_root, mut app) = super::super::test_support::local_account_fixture();
     let now = Instant::now();
     app.detached_send = Some(DetachedSend {
+        autocrypt: None,
         account: 0,
         composer: Composer::new(),
         resumed_local_draft: false,

@@ -129,13 +129,98 @@ struct Cli {
     )]
     discover_oauth_account: Option<String>,
 
+    /// Send a self-addressed Autocrypt Setup Message (requires terminal confirmation).
+    #[arg(long, value_name = "ACCOUNT", help_heading = "OpenPGP", conflicts_with_all = ["autocrypt_setup_import", "offline", "input", "maildir", "check_config", "draft_patch", "oauth_login", "oauth_inspect", "oauth_probe", "oauth_build_info", "discover_email", "headless_check"])]
+    autocrypt_setup_send: Option<String>,
+
+    /// Import an Autocrypt Setup Message from an exported RFC 5322 .eml file.
+    #[arg(long, value_name = "ACCOUNT", help_heading = "OpenPGP", requires = "autocrypt_setup_file", conflicts_with_all = ["input", "maildir", "check_config", "draft_patch", "oauth_login", "oauth_inspect", "oauth_probe", "oauth_build_info", "discover_email", "headless_check"])]
+    autocrypt_setup_import: Option<String>,
+
+    #[arg(long, value_name = "FILE", help_heading = "OpenPGP", requires = "autocrypt_setup_import")]
+    autocrypt_setup_file: Option<PathBuf>,
+
     /// Test accounts and scan speed without TUI.
     #[arg(long, help_heading = "Diagnostics")]
     headless_check: bool,
 }
 
+/// Read secrets directly from a terminal with echo disabled. Do not accept
+/// setup codes via command-line flags, configuration or redirected input.
+fn read_setup_code(prompt: &str) -> Result<String> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use std::io::{IsTerminal, Write};
+    anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "Autocrypt setup requires an interactive terminal");
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    struct RestoreTerminal;
+    impl Drop for RestoreTerminal {
+        fn drop(&mut self) { let _ = crossterm::terminal::disable_raw_mode(); }
+    }
+    let restore = RestoreTerminal;
+    let mut input = String::new();
+    loop {
+        let Event::Key(key) = read()? else { continue };
+        if key.kind == KeyEventKind::Release { continue }
+        match key.code {
+            KeyCode::Esc => anyhow::bail!("setup cancelled"),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => anyhow::bail!("setup cancelled"),
+            KeyCode::Enter => break,
+            KeyCode::Backspace => { let _ = input.pop(); }
+            KeyCode::Char(ch) if !ch.is_control() && input.len() + ch.len_utf8() <= 256 => input.push(ch),
+            _ => {}
+        }
+    }
+    drop(restore);
+    println!();
+    Ok(input)
+}
+
+fn autocrypt_setup(cli: &Cli) -> Result<()> {
+    use std::io::IsTerminal;
+    use jerc::openpgp::autocrypt::setup;
+    anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "Autocrypt setup requires an interactive terminal");
+    let name = cli.autocrypt_setup_send.as_ref().or(cli.autocrypt_setup_import.as_ref())
+        .context("missing setup account")?;
+    let config = Config::load(cli.config.as_deref())?;
+    let account = config.accounts.iter().find(|a| &a.name == name).context("unknown setup account")?;
+    let policy = account.openpgp.as_ref().context("enable Autocrypt in this account first")?;
+    let from = jerc::outgoing::sender_from_account(account).parse::<lettre::message::Mailbox>()?;
+    let address = from.email.to_string();
+    if cli.autocrypt_setup_send.is_some() {
+        let (message, code) = setup::create(&address, policy)?;
+        println!("Setup code for {address}: {code}");
+        println!("Keep the code separate from your email. Anyone with both can recover your private key.");
+        let confirmed = read_setup_code("Re-enter the setup code to send to your own address (Esc cancels): ")?;
+        anyhow::ensure!(code == confirmed, "setup codes do not match; nothing sent");
+        if let Some(mut sender) = jerc::outgoing::from_account(account)? {
+            sender.send(&message)?;
+        } else {
+            anyhow::ensure!(account.outgoing.as_deref() == Some("jmap"), "no outgoing transport configured");
+            let mut backend = backend::from_account(account)?;
+            backend.connect()?;
+            anyhow::ensure!(backend.submit_message(&message, None, None)?.is_some(), "native submission unavailable");
+        }
+        println!("Autocrypt Setup Message sent to {address}.");
+    } else {
+        let path = cli.autocrypt_setup_file.as_deref().context("missing setup message file")?;
+        let raw = cli_input::read_input(path)?;
+        println!("Import setup key for {address} from the selected file.");
+        let code = read_setup_code("Setup code from the original device (Esc cancels): ")?;
+        let preference = setup::import(&address, policy, &raw, &code)?;
+        println!("Autocrypt key imported. Set prefer_encrypt = {preference} in this account's OpenPGP config to restore the sender's preference.");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.autocrypt_setup_send.is_some() || cli.autocrypt_setup_import.is_some() {
+        return autocrypt_setup(&cli);
+    }
     if cli.oauth_build_info {
         // This works on a completely fresh machine; never print client IDs
         // or Google desktop public secrets into terminal logs.

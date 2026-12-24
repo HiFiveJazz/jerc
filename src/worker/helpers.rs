@@ -68,18 +68,39 @@ pub(super) fn fetch_selected_body(
     mailbox: &str,
     id: &MessageId,
     size_hint: Option<u64>,
+    autocrypt: Option<&str>,
 ) -> anyhow::Result<MessageBody> {
+    // For opted-in accounts, one raw fetch supplies both headers and body.
+    // The normal optimized body path remains unchanged for everyone else.
+    if let Some(identity) = autocrypt
+        && size_hint.is_none_or(|size| size <= crate::mail::MAX_BODY_MESSAGE_BYTES as u64)
+    {
+        let raw = backend.fetch_raw(mailbox, id)?;
+        return read_observed_body(id, &raw, Some(identity));
+    }
     let body = backend.fetch_body_sized(mailbox, id, size_hint)?;
-    if !body.openpgp {
+    if !body.openpgp && body.signature != crate::openpgp::Signature::Pending {
         return Ok(body);
     }
     let raw = backend.fetch_raw(mailbox, id)?;
-    let inner = crate::openpgp::decrypt(&raw)?
-        .ok_or_else(|| anyhow::anyhow!("OpenPGP MIME changed during fetch"))?;
-    let mut body = crate::mail::parse_body_compact(id.clone(), &inner)?;
-    anyhow::ensure!(!body.openpgp, "nested OpenPGP encryption is unsupported");
-    crate::mail::restrict_decrypted_body(&mut body);
-    Ok(body)
+    read_observed_body(id, &raw, autocrypt)
+}
+
+fn read_observed_body(id: &MessageId, raw: &[u8], autocrypt: Option<&str>) -> anyhow::Result<MessageBody> {
+    if let Some((inner, signature)) = crate::openpgp::decrypt_observed(raw, autocrypt)? {
+        let mut body = crate::mail::parse_body_compact(id.clone(), &inner)?;
+        anyhow::ensure!(!body.openpgp, "nested OpenPGP encryption is unsupported");
+        crate::mail::restrict_decrypted_body(&mut body);
+        body.signature = signature;
+        Ok(body)
+    } else if let Some((inner, signature)) = crate::openpgp::verify_signed(raw, autocrypt)? {
+        let mut body = crate::mail::parse_body_compact(id.clone(), &inner)?;
+        anyhow::ensure!(!body.openpgp, "nested OpenPGP encryption is unsupported");
+        body.signature = signature;
+        Ok(body)
+    } else {
+        crate::mail::parse_body_compact(id.clone(), raw)
+    }
 }
 
 pub(super) fn reader_attachments(raw: &[u8]) -> anyhow::Result<Vec<OutgoingAttachment>> {
@@ -320,4 +341,31 @@ pub(super) fn write_export_stream(
     tmp.flush()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+
+/// Local peer updates run outside the input/render loop. WKD is opt-in per
+/// lookup and never runs as part of a normal mailbox refresh.
+pub(super) fn crypto_action(kind: &ActionKind) -> Option<WorkerEventKind> {
+    use crate::openpgp::autocrypt::{observe, extensions};
+    let result = match kind {
+        ActionKind::LearnAutocrypt { identity, headers } => {
+            for raw in headers.iter().take(32) {
+                let _ = observe(identity, raw.as_bytes());
+            }
+            return None;
+        }
+        ActionKind::AutocryptVerify { identity, contact, fingerprint } =>
+            extensions::verify_peer(identity, contact, fingerprint)
+                .map(|()| format!("Verified OpenPGP fingerprint for {contact}")),
+        ActionKind::AutocryptWkd { identity, contacts } => (|| {
+            let mut found = 0;
+            for contact in contacts.iter().take(8) {
+                if extensions::discover_wkd(identity, contact)? { found += 1; }
+            }
+            Ok(format!("WKD: {found} new key(s) found"))
+        })(),
+        _ => unreachable!(),
+    };
+    Some(WorkerEventKind::AutocryptResult(result.map_err(|e| format!("{e:#}"))))
 }

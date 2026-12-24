@@ -65,6 +65,7 @@ fn preview_size_budget_accounts_for_decoded_html_and_plain_text() {
         }])),
         html_renderer: None,
         openpgp: false,
+        signature: Default::default(),
         html_render_width: 80,
         attachment_count: 0,
         attachment_names: Vec::new(),

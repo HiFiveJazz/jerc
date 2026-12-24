@@ -73,8 +73,12 @@ pub enum ActionKind {
         cached_ids: Vec<MessageId>,
         limit: usize,
     },
+    LearnAutocrypt { identity: String, headers: Vec<String> },
+    AutocryptVerify { identity: String, contact: String, fingerprint: String },
+    AutocryptWkd { identity: String, contacts: Vec<String> },
     FetchBody {
         mailbox: String,
+        autocrypt: Option<String>,
         id: MessageId,
         size_hint: Option<u64>,
         html_width: Option<usize>,
@@ -106,6 +110,7 @@ pub enum ActionKind {
         summary: MessageSummary,
         intent: crate::app::ComposeIntent,
         own_addresses: Vec<String>,
+        autocrypt: Option<String>,
         cache: Option<(PathBuf, CacheIdentity)>,
         /// Never perform network I/O for unverified cached UIDs.
         cache_only: bool,
@@ -333,6 +338,7 @@ pub enum WorkerEventKind {
     MailboxWarmFailed {
         name: String,
     },
+    AutocryptResult(Result<String, String>),
     BodyLoaded(MessageBody),
     BodyPrefetched {
         mailbox: String,
@@ -549,6 +555,9 @@ pub struct WorkerHandle {
     // STATUS runs on a separate IMAP session. A stalled unread-count lookup
     // must never get ahead of an interactive SELECT or FETCH.
     status_sender: Option<SyncSender<Action>>,
+    crypto_sender: Mutex<Option<SyncSender<Action>>>,
+    crypto_stop: Arc<AtomicBool>,
+    crypto_events: SyncSender<RuntimeEvent>,
     // Explicit reads must not fail just because speculative prefetch/STATUS
     // filled the background queue. Both channels feed the SAME IMAP session.
     priority_sender: Option<SyncSender<Action>>,

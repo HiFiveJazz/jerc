@@ -129,7 +129,16 @@ impl App {
         if self.handle_patch_export_event(&event) {
             return;
         }
+        if let WorkerEventKind::AutocryptResult(result) = &event.kind {
+            self.status = match result {
+                Ok(message) => StatusLine::info(message.clone()),
+                Err(message) => StatusLine::error(message.clone()),
+            };
+            return;
+        }
         let group = match &event.kind {
+            WorkerEventKind::AutocryptResult(_) => unreachable!(),
+
             WorkerEventKind::Connected { .. }
             | WorkerEventKind::Mailboxes(..)
             | WorkerEventKind::MailboxChanged { .. }

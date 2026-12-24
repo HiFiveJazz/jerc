@@ -631,6 +631,37 @@ impl AccountState {
         self.request_mailbox_page(name, self.next_page_offset)
     }
 
+    /// Never accept key advertisements from Sent, Drafts, Junk or Trash.
+    pub(super) fn autocrypt_identity(&self, mailbox: &str) -> Option<String> {
+        if !self.openpgp.as_ref().is_some_and(|p| p.autocrypt_enabled()) {
+            return None;
+        }
+        let folder = self.mailboxes.iter().find(|m| m.name == mailbox)?;
+        if !matches!(folder.role, MailboxRole::Inbox | MailboxRole::Archive | MailboxRole::Other) {
+            return None;
+        }
+        self.from.parse::<lettre::message::Mailbox>().ok().map(|m| m.email.to_string())
+    }
+
+    pub(super) fn learn_autocrypt_page(&self, mailbox: &str, page: &mut crate::model::MessagePage) {
+        let identity = self.autocrypt_identity(mailbox);
+        let mut headers = Vec::new();
+        for message in &mut page.messages {
+            // Advertisements are transient worker inputs, not mailbox cache data.
+            if message.autocrypt_header.is_some()
+                && let Some(header) = message.autocrypt_header.take()
+                && identity.is_some() && headers.len() < 32 {
+                headers.push(header);
+            }
+        }
+        let Some(identity) = identity else { return };
+        for batch in headers.chunks(4) {
+            if self.worker.post(ActionKind::LearnAutocrypt { identity: identity.clone(), headers: batch.to_vec() }).is_err() {
+                break; // Discovery is opportunistic when the bounded queue fills.
+            }
+        }
+    }
+
     pub(super) fn request_selected_body(&mut self) {
         let Some(mailbox) = self.current_mailbox.clone() else {
             return;
@@ -657,8 +688,10 @@ impl AccountState {
         if self.pending_bodies.contains(&id) || self.unverified_mailboxes.contains(&mailbox) {
             return;
         }
+        let autocrypt = self.autocrypt_identity(&mailbox);
         if let Ok(request_id) = self.worker.post(ActionKind::FetchBody {
             mailbox,
+            autocrypt,
             id: id.clone(),
             size_hint: (size > 0).then_some(size),
             html_width: self.reader_html_width.filter(|_| self.prefer_html),
@@ -676,6 +709,9 @@ impl AccountState {
     /// Queue only nearby, missing preview bodies. A superseding window is
     /// coalesced by the background worker; the foreground always wins.
     pub(super) fn prefetch_near_cursor(&mut self, direction: isize) {
+        if self.current_mailbox.as_deref().and_then(|m| self.autocrypt_identity(m)).is_some() {
+            return;
+        }
         let visible = self.visible_message_indices_shared();
         let Some(position) = visible
             .iter()

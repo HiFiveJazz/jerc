@@ -30,6 +30,18 @@ fn parse_recipient_list(value: &str, label: &str) -> Result<Mailboxes> {
         .with_context(|| format!("invalid {label} recipient list"))
 }
 
+pub(crate) fn recipient_addresses(to: &str, cc: &str, bcc: &str) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    for (label, value) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
+        if value.trim().is_empty() { continue }
+        for mailbox in parse_recipient_list(value, label)? {
+            let address = mailbox.email.to_string();
+            if !result.contains(&address) { result.push(address); }
+        }
+    }
+    Ok(result)
+}
+
 /// Restrict interactive outgoing recipients to fully qualified public mail domains.
 /// A syntactically valid but misspelled local part cannot be detected without
 /// confirming with the recipient. Never silently rewrite an address.
@@ -481,6 +493,8 @@ pub fn build_outgoing(message: &OutgoingMessage, default_from: &str) -> Result<M
                 "content-type",
                 "content-transfer-encoding",
                 "return-path",
+                "autocrypt",
+                "autocrypt-gossip",
             ]
             .contains(&lower.as_str())
         {
@@ -539,12 +553,36 @@ pub fn build_outgoing(message: &OutgoingMessage, default_from: &str) -> Result<M
         .context("building multipart outgoing message")
 }
 
+/// Small envelope-only preview; no attachment reads, crypto or network I/O.
+pub(crate) fn autocrypt_plan(
+    config: &crate::openpgp::OpenPgpConfig,
+    from: &str,
+    to: &str,
+    cc: &str,
+    bcc: &str,
+) -> Result<crate::openpgp::autocrypt::Plan> {
+    let sender: Mailbox = from.parse().context("invalid From mailbox")?;
+    let mut recipients = Vec::new();
+    for (label, value) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
+        if !value.trim().is_empty() {
+            recipients.extend(parse_recipient_list(value, label)?.into_iter().map(|m| m.email));
+        }
+    }
+    let envelope = lettre::address::Envelope::new(Some(sender.email), recipients)?;
+    crate::openpgp::autocrypt::plan(config, &envelope)
+}
+
 /// Validate the full envelope, including the pinned keys for every recipient,
 /// without invoking GnuPG on the UI thread.
-pub(crate) fn validate_wire(message: &OutgoingMessage, default_from: &str) -> Result<()> {
+pub(crate) fn validate_wire(message: &mut OutgoingMessage, default_from: &str) -> Result<()> {
     let email = build_outgoing(message, default_from)?;
-    if let Some(config) = &message.openpgp {
-        config.recipient_keys(email.envelope())?;
+    if let Some(config) = &mut message.openpgp {
+        if config.autocrypt_enabled() {
+            let current = crate::openpgp::autocrypt::plan(config, email.envelope())?;
+            config.snapshot = Some(crate::openpgp::autocrypt::checked_plan(config, current)?);
+        } else {
+            config.recipient_keys(email.envelope())?;
+        }
     }
     Ok(())
 }
@@ -557,7 +595,11 @@ pub(crate) fn prepare_wire(
     let email = build_outgoing(message, default_from)?;
     let mut raw = email.formatted();
     if let Some(config) = &message.openpgp {
-        raw = crate::openpgp::encrypt(&raw, email.envelope(), config)?;
+        raw = if config.autocrypt_enabled() {
+            crate::openpgp::autocrypt::prepare(&raw, email.envelope(), config)?
+        } else {
+            crate::openpgp::encrypt(&raw, email.envelope(), config)?
+        };
     }
     Ok((email, raw))
 }

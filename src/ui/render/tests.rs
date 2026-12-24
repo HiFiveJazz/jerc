@@ -603,6 +603,7 @@ fn compact_headers_hide_addresses_but_preserve_all_recipient_names() {
             date_label: String::new().into(),
             size: 0,
             has_attachment_hint: false,
+            autocrypt_header: None,
             attachment_names_hint: vec![].into(),
         }),
         flags: MessageFlags::empty(),

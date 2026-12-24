@@ -16,7 +16,7 @@ pub use wire::{
     build_outgoing, forward_attribution, forward_html, forward_subject, inline_forward_body,
     inline_forward_parts, reply_recipients, reply_subject, send_warnings, validate_recipients,
 };
-pub(crate) use wire::{prepare_wire, validate_wire};
+pub(crate) use wire::{autocrypt_plan, prepare_wire, recipient_addresses, validate_wire};
 
 #[derive(Debug, Clone)]
 pub struct SendReceipt {

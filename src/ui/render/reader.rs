@@ -231,6 +231,7 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         && app.composer.is_none()
         && app.setup.is_none()
         && app.contacts_modal.is_none()
+        && app.crypto_prompt.is_none()
         && app.confirmation.is_none()
         && app.remove_account_confirmation.is_none()
         && app.detach_confirmation.is_none()
@@ -280,11 +281,20 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
         let mut lines = reader_header_lines(message, app.show_header_details, &theme, flag);
         if let Some(body) = account.selected_body() {
-            if body.openpgp {
-                lines.push(Line::styled(
-                    "OpenPGP decrypted · sender not verified",
-                    theme.muted(),
-                ));
+            if body.openpgp || body.signature != crate::openpgp::Signature::Unavailable {
+                use crate::openpgp::Signature;
+                let (label, style) = match &body.signature {
+                    Signature::Verified(_) => ("OpenPGP · verified sender", theme.muted()),
+                    Signature::Known(_) => ("OpenPGP · known key, not verified", theme.muted()),
+                    Signature::Valid(_) => ("OpenPGP · valid signature, identity unverified", theme.muted()),
+                    Signature::Conflict(_) => ("OpenPGP · WARNING: sender key mismatch", theme.error()),
+                    Signature::Unsigned => ("OpenPGP · encrypted, unsigned", theme.muted()),
+                    Signature::Pending => ("OpenPGP · signature not checked", theme.muted()),
+                    Signature::UnknownKey => ("OpenPGP · signature could not be verified", theme.muted()),
+                    Signature::Invalid => ("OpenPGP · WARNING: invalid signature", theme.error()),
+                    Signature::Unavailable => ("OpenPGP · signature unavailable", theme.muted()),
+                };
+                lines.push(Line::styled(label, style));
             }
             if body.attachment_count > 0 {
                 let preview = body

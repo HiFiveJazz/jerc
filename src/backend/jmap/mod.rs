@@ -75,6 +75,10 @@ const EMAIL_SUMMARY_PROPERTIES: &[&str] = &[
     "messageId",
     "inReplyTo",
     "references",
+    "header:From:asRaw:all",
+    "header:Date:asRaw:all",
+    "header:Content-Type:asRaw:all",
+    "header:Autocrypt:asRaw:all",
 ];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2767,6 +2771,31 @@ fn flag_color_patch(color: Option<crate::model::FlagColor>) -> Value {
     Value::Object(patch)
 }
 
+fn autocrypt_observation(email: &Value) -> Option<String> {
+    let mut raw = String::new();
+    for name in ["From", "Date", "Content-Type", "Autocrypt"] {
+        let property = format!("header:{name}:asRaw:all");
+        if let Some(values) = email[property.as_str()].as_array() {
+            for value in values {
+                let value = value.as_str()?;
+                let mut lines = value.trim_end_matches(['\r', '\n']).lines();
+                raw.push_str(name);
+                raw.push_str(": ");
+                raw.push_str(lines.next()?.trim_start());
+                raw.push_str("\r\n");
+                for line in lines {
+                    if !line.starts_with([' ', '\t']) { return None; }
+                    raw.push_str(line);
+                    raw.push_str("\r\n");
+                }
+                if raw.len() > 32 * 1024 { return None; }
+            }
+        }
+    }
+    raw.push_str("\r\n");
+    crate::openpgp::autocrypt::header_observation(raw.as_bytes())
+}
+
 fn summary_from_email(email: &Value) -> Result<MessageSummary> {
     let id = value_string(email, "id")?;
     let parsed_date = email["receivedAt"]
@@ -2830,6 +2859,7 @@ fn summary_from_email(email: &Value) -> Result<MessageSummary> {
             date_label,
             size: email["size"].as_u64().unwrap_or(0),
             has_attachment_hint: email["hasAttachment"].as_bool() == Some(true),
+            autocrypt_header: autocrypt_observation(email),
             attachment_names_hint: Vec::new().into(),
         }),
         flags,

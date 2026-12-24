@@ -1207,6 +1207,7 @@ fn quoted_reply_attribution_matches_expected_shape() {
             date_label: String::new().into(),
             size: 0,
             has_attachment_hint: false,
+            autocrypt_header: None,
             attachment_names_hint: Vec::new().into(),
         }),
         flags: MessageFlags::empty(),

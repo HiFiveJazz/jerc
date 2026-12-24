@@ -188,6 +188,7 @@ pub fn parse_summary(
             date_label: date_label.into(),
             size,
             has_attachment_hint: attachment_hint(raw_headers),
+            autocrypt_header: crate::openpgp::autocrypt::header_observation(raw_headers),
             attachment_names_hint: Vec::new().into(),
         }),
         flags,
@@ -433,7 +434,9 @@ pub(crate) fn parse_body_compact(id: MessageId, raw: &[u8]) -> Result<MessageBod
         .enumerate()
         .map(|(index, part)| attachment_display_name(&part, index))
         .collect();
-    compact_message_body(id, plain_text, html_source, attachment_names)
+    let mut body = compact_message_body(id, plain_text, html_source, attachment_names)?;
+    if crate::openpgp::is_signed(&message) { body.signature = crate::openpgp::Signature::Pending; }
+    Ok(body)
 }
 
 pub(crate) fn compact_message_body(
@@ -480,6 +483,7 @@ pub(crate) fn compact_message_body(
         html_lines: None,
         html_renderer: None,
         openpgp: false,
+        signature: Default::default(),
         html_render_width: 0,
         attachment_count: attachment_names.len(),
         attachment_names,

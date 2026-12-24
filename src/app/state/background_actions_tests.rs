@@ -52,6 +52,7 @@ fn quit_during_send_grace_persists_message_but_does_not_send_early() {
     let (root, mut app) = fixture();
     app.accounts[0].capabilities = Some(Capabilities::MAILDIR);
     app.detached_send = Some(DetachedSend {
+        autocrypt: None,
         account: 0,
         composer: composer(),
         resumed_local_draft: false,
@@ -85,6 +86,7 @@ fn interrupted_submitted_send_is_needs_review_not_queued_for_retry() {
     app.pending_send_recovery = Some(QueuedSend::new(message, None, None, None).unwrap());
     app.pending_send = Some((0, 81));
     app.detached_send = Some(DetachedSend {
+        autocrypt: None,
         account: 0,
         composer,
         resumed_local_draft: false,
@@ -112,6 +114,7 @@ fn failed_durable_send_checkpoint_keeps_foreground_and_draft() {
     let (_root, mut app) = fixture();
     app.accounts[0].outbox_store = None;
     app.detached_send = Some(DetachedSend {
+        autocrypt: None,
         account: 0,
         composer: composer(),
         resumed_local_draft: false,

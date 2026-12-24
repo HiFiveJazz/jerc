@@ -416,7 +416,7 @@ impl App {
                 }
                 if changed
                     && account.current_mailbox.as_deref() != Some(name.as_str())
-                    && account.mailbox_cache.contains_key(&name)
+                    && (account.mailbox_cache.contains_key(&name) || account.autocrypt_identity(&name).is_some())
                 {
                     account.rewarm_mailbox(&name);
                 }
@@ -455,7 +455,7 @@ impl App {
             }
             WorkerEventKind::MailboxWarmed {
                 name,
-                page,
+                mut page,
                 identity,
                 uid_next,
             } => {
@@ -464,6 +464,7 @@ impl App {
                     return; // superseded by a mutation or newer LIST
                 }
                 account.mailbox_warm_request = None;
+                account.learn_autocrypt_page(&name, &mut page);
                 if account.current_mailbox.as_deref() != Some(name.as_str()) {
                     account.accept_warmed_mailbox(name, page, identity, uid_next);
                 }
@@ -496,6 +497,7 @@ impl App {
                     );
                     return;
                 }
+                account.learn_autocrypt_page(&name, &mut page);
                 account.page_request_id = None;
                 account.sync_progress_at = None;
                 // A successful foreground mailbox refresh also proves recovery

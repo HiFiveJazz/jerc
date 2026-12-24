@@ -286,6 +286,8 @@ pub struct MessageHeaders {
     /// Native conversation identity; absent in old caches and other protocols.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(skip)]
+    pub autocrypt_header: Option<String>,
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Box<[String]>,
@@ -381,6 +383,8 @@ pub struct MessageBody {
     /// Non-persistable OpenPGP placeholder or decrypted body.
     #[serde(default)]
     pub openpgp: bool,
+    #[serde(skip)]
+    pub signature: crate::openpgp::Signature,
     pub id: MessageId,
     /// Immutable MIME text/plain shared by live and persistent cache snapshots.
     /// Clones of this body retain a reference rather than copying the text.

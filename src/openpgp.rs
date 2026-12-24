@@ -1,6 +1,6 @@
 //! Opt-in, fail-closed OpenPGP/MIME. GnuPG owns the private keys and crypto;
-//! Jerc pins recipient fingerprints, preserves the SMTP envelope, and never
-//! performs opportunistic key discovery.
+//! Jerc preserves the SMTP envelope and pins fingerprints, including
+//! opt-in Autocrypt peer keys learned from incoming mail.
 use anyhow::{Context, Result, anyhow, ensure};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -10,13 +10,32 @@ use std::{
     time::Duration,
 };
 
+pub mod autocrypt;
+
 const MAX_MESSAGE: usize = crate::mail::MAX_RAW_MESSAGE_BYTES;
 const MAX_ARMOR: usize = 48 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncryptionMode {
+    #[default]
+    Manual,
+    Automatic,
+    Required,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenPgpConfig {
+    #[serde(default)]
     pub self_key: String,
+    #[serde(default)]
+    pub mode: EncryptionMode,
+    #[serde(default)]
+    pub prefer_encrypt: bool,
+    // Stored with a durable send, never populated by discovery alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<autocrypt::Plan>,
     #[serde(default)]
     pub recipients: BTreeMap<String, String>,
     #[serde(default = "default_sign")]
@@ -45,6 +64,20 @@ fn canonical_address(value: &str) -> String {
 }
 
 impl OpenPgpConfig {
+    pub(crate) fn autocrypt_enabled(&self) -> bool {
+        self.mode != EncryptionMode::Manual
+    }
+
+    pub(crate) fn requires_encryption(&self) -> bool {
+        self.mode != EncryptionMode::Automatic
+    }
+
+    pub(crate) fn require_encryption(&mut self) {
+        if self.autocrypt_enabled() {
+            self.mode = EncryptionMode::Required;
+        }
+    }
+
     pub(crate) fn recipient_keys(
         &self,
         envelope: &lettre::address::Envelope,
@@ -117,7 +150,7 @@ fn split_entity(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
                 .to_ascii_lowercase();
             destination = if name == "bcc" || name == "mime-version" {
                 0
-            } else if name.starts_with("content-") {
+            } else if name.starts_with("content-") || name == "autocrypt-gossip" {
                 2
             } else {
                 1
@@ -253,10 +286,44 @@ fn encrypted_payload(message: &mail_parser::Message<'_>) -> Result<Vec<u8>> {
 /// Return plaintext only after GnuPG finishes and confirms successful,
 /// integrity-protected decryption. This does not authenticate the mail's From.
 pub(crate) fn decrypt(raw: &[u8]) -> Result<Option<Vec<u8>>> {
-    decrypt_with(raw, &mut gpg())
+    Ok(decrypt_detailed(raw, &mut gpg())?.map(|(inner, _)| inner))
 }
 
+#[cfg(test)]
 fn decrypt_with(raw: &[u8], command: &mut Command) -> Result<Option<Vec<u8>>> {
+    Ok(decrypt_detailed(raw, command)?.map(|(inner, _)| inner))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Signature {
+    #[default]
+    Unavailable,
+    Unsigned,
+    Pending,
+    UnknownKey,
+    Invalid,
+    Valid(String),
+    Known(String),
+    Verified(String),
+    Conflict(String),
+}
+
+fn signature_from_status(status: &str) -> Signature {
+    let mut signatures = status.lines()
+        .filter_map(|line| line.strip_prefix("[GNUPG:] VALIDSIG "))
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            // VALIDSIG's final optional field is the primary-key fingerprint.
+            fingerprint(fields.get(9).or_else(|| fields.first())?).ok()
+        });
+    match (signatures.next(), signatures.next()) {
+        (Some(key), None) => Signature::Valid(key),
+        (None, None) => Signature::Unsigned,
+        _ => Signature::Unavailable,
+    }
+}
+
+fn decrypt_detailed(raw: &[u8], command: &mut Command) -> Result<Option<(Vec<u8>, Signature)>> {
     ensure!(raw.len() <= MAX_ARMOR, "OpenPGP message exceeds size limit");
     let parsed = mail_parser::MessageParser::new()
         .parse(raw)
@@ -279,7 +346,85 @@ fn decrypt_with(raw: &[u8], command: &mut Command) -> Result<Option<Vec<u8>>> {
         decryption_status_ok(output.status.success(), output.status.code(), status),
         "OpenPGP decryption or integrity check failed; no plaintext was displayed"
     );
-    Ok(Some(output.stdout))
+    Ok(Some((output.stdout, signature_from_status(status))))
+}
+
+/// Collect Gossip only after the authenticated-integrity check succeeds.
+pub(crate) fn decrypt_observed(raw: &[u8], identity: Option<&str>) -> Result<Option<(Vec<u8>, Signature)>> {
+    if let Some(identity) = identity {
+        // Learning failure must never make ordinary mail unreadable.
+        let _ = autocrypt::observe(identity, raw);
+    }
+    let mut result = decrypt_detailed(raw, &mut gpg())?;
+    if let (Some(identity), Some((inner, signature))) = (identity, &mut result) {
+        let _ = autocrypt::extensions::observe_gossip(identity, raw, inner);
+        classify_signature(signature, identity, raw);
+    }
+    Ok(result)
+}
+
+fn classify_signature(signature: &mut Signature, identity: &str, raw: &[u8]) {
+    if let Signature::Valid(key) = signature
+        && let Some(peer) = autocrypt::extensions::sender_peer(identity, raw) {
+        *signature = if peer.conflict || peer.fingerprint != *key {
+            Signature::Conflict(key.clone())
+        } else if peer.verified {
+            Signature::Verified(key.clone())
+        } else {
+            Signature::Known(key.clone())
+        };
+    }
+}
+
+pub(crate) fn is_signed(message: &mail_parser::Message<'_>) -> bool {
+    message.root_part().is_content_type("multipart", "signed")
+        && message.root_part().content_type().and_then(|ct| ct.attribute("protocol"))
+            .is_some_and(|p| p.eq_ignore_ascii_case("application/pgp-signature"))
+}
+
+/// Verify the exact first MIME child (RFC 3156). Render only that same
+/// entity, not the unsigned outer routing fields or added MIME parts.
+pub(crate) fn verify_signed(raw: &[u8], identity: Option<&str>) -> Result<Option<(Vec<u8>, Signature)>> {
+    let parsed = mail_parser::MessageParser::new().parse(raw).context("invalid MIME message")?;
+    if !is_signed(&parsed) { return Ok(None); }
+    let root = parsed.root_part();
+    let mut children = root.children();
+    ensure!(children.len() == 2, "invalid OpenPGP signed message");
+    let content = children.next().context("missing signed entity")?;
+    let detached = children.next().context("missing signature")?;
+    ensure!(detached.is_content_type("application", "pgp-signature"), "unexpected signature type");
+    let (sig, problems) = detached.decoded_checked();
+    ensure!(problems.is_empty() && !sig.is_empty() && sig.len() <= 64 * 1024, "invalid signature encoding");
+    let bytes = content.raw();
+    ensure!(bytes.len() <= MAX_MESSAGE, "signed message exceeds size limit");
+    // RFC 3156 signatures cover the MIME entity in canonical CRLF form.
+    let mut canonical = Vec::with_capacity(bytes.len());
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' && (i == 0 || bytes[i - 1] != b'\r') { canonical.push(b'\r'); }
+        canonical.push(byte);
+    }
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new()?;
+    file.write_all(&sig)?;
+    file.flush()?;
+    let mut cmd = gpg();
+    cmd.arg("--verify").arg(file.path()).arg("-");
+    let mut status = match crate::process_safety::run(&mut cmd, Some(&canonical), 4096, 128 * 1024, Duration::from_secs(30)) {
+        Ok(output) => {
+            let status = std::str::from_utf8(&output.stderr).unwrap_or("");
+            if output.status.success() {
+                match signature_from_status(status) {
+                    Signature::Valid(key) => Signature::Valid(key),
+                    _ => Signature::Invalid,
+                }
+            } else if status.lines().any(|s| s.starts_with("[GNUPG:] NO_PUBKEY ")) {
+                Signature::UnknownKey
+            } else { Signature::Invalid }
+        }
+        Err(_) => Signature::UnknownKey,
+    };
+    if let Some(identity) = identity { classify_signature(&mut status, identity, raw); }
+    Ok(Some((bytes.to_vec(), status)))
 }
 
 // GnuPG can return 2 after successful decryption when other anonymous

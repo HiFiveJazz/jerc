@@ -235,6 +235,7 @@ fn open(name: &str) -> Action {
 
 fn body(mailbox: &str) -> Action {
     Action::new(ActionKind::FetchBody {
+        autocrypt: None,
         html_width: None,
         size_hint: None,
         mailbox: mailbox.into(),
@@ -293,6 +294,7 @@ fn warm_folder_never_overtakes_interactive_compose_or_status() {
             .unwrap(),
             intent: crate::app::ComposeIntent::Forward,
             own_addresses: vec![],
+            autocrypt: None,
             cache: None,
             cache_only: false,
         }),
@@ -405,6 +407,7 @@ fn forwarding_raw_cache_hit_prepares_without_network_or_attachment_decoding() {
             summary,
             intent: crate::app::ComposeIntent::Forward,
             own_addresses: vec![],
+            autocrypt: None,
             cache: Some((cache.dir, CacheIdentity::Imap(42))),
             cache_only: false,
         })
@@ -544,6 +547,7 @@ impl MailBackend for TestBackend {
             html_lines: None,
             html_renderer: None,
             openpgp: false,
+            signature: Default::default(),
             html_render_width: 0,
             attachment_count: 0,
             attachment_names: Vec::new(),
@@ -699,6 +703,7 @@ fn interactive_body_can_finish_while_foreground_headers_are_blocked() {
     let id = MessageId("imap-uid:9:123".into());
     let requested = worker
         .post(ActionKind::FetchBody {
+            autocrypt: None,
             html_width: None,
             size_hint: None,
             mailbox: "INBOX".into(),

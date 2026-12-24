@@ -10,6 +10,9 @@ fn policy() -> OpenPgpConfig {
             ("hidden@example.org".into(), "D".repeat(40)),
         ]),
         sign: true,
+        mode: EncryptionMode::Manual,
+        prefer_encrypt: false,
+        snapshot: None,
     }
 }
 
@@ -62,7 +65,7 @@ fn missing_bcc_key_and_invalid_fingerprint_fail_before_transport() {
     assert!(error.to_string().contains("hidden@example.org"));
     message.openpgp = Some(policy());
     message.openpgp.as_mut().unwrap().self_key = "--output=/tmp/unsafe".into();
-    assert!(crate::outgoing::validate_wire(&message, &message.from).is_err());
+    assert!(crate::outgoing::validate_wire(&mut message, "sender@example.org").is_err());
 }
 
 #[test]
@@ -194,6 +197,9 @@ fn real_gpg_signed_encrypted_round_trip() {
             ("hidden@example.org".into(), hidden),
         ]),
         sign: true,
+        mode: EncryptionMode::Manual,
+        prefer_encrypt: false,
+        snapshot: None,
     });
     let email = crate::outgoing::build_outgoing(&original, &original.from).unwrap();
     let wire = encrypt_with(
@@ -263,4 +269,22 @@ fn anonymous_recipient_exit_requires_verified_decryption() {
         Some(2),
         &status.replace("gpg-exit 33554433", "decrypt 33554433")
     ));
+}
+
+#[test]
+fn signature_status_uses_primary_fingerprint_and_never_claims_identity() {
+    let primary = "A".repeat(40);
+    let sub = "B".repeat(40);
+    let status = format!("[GNUPG:] VALIDSIG {sub} 2024-01-01 1 0 4 0 22 10 00 {primary}");
+    assert_eq!(signature_from_status(&status), Signature::Valid(primary));
+    assert_eq!(signature_from_status(""), Signature::Unsigned);
+    assert_eq!(signature_from_status(&format!("{status}\n{status}")), Signature::Unavailable);
+}
+
+#[test]
+fn gossip_never_appears_in_outer_encrypted_headers() {
+    let raw = b"From: alice@example.org\r\nTo: bob@example.org\r\nAutocrypt-Gossip: addr=bob@example.org;\r\n keydata=example\r\nContent-Type: text/plain\r\n\r\nBody";
+    let (outer, inner) = split_entity(raw).unwrap();
+    assert!(!String::from_utf8(outer).unwrap().contains("Autocrypt-Gossip"));
+    assert!(String::from_utf8(inner).unwrap().contains("Autocrypt-Gossip"));
 }

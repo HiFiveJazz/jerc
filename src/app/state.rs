@@ -87,6 +87,7 @@ mod file_picker;
 mod flag_colors;
 mod initialization;
 mod input_dispatch;
+mod crypto_actions;
 mod mail_actions;
 mod mail_undo;
 mod manual_review;
@@ -825,6 +826,7 @@ struct PendingCompose {
 /// account and editor. Keep it until submission succeeds, is safely queued,
 /// or the user explicitly restores it (including after an ambiguous failure).
 struct DetachedSend {
+    autocrypt: Option<crate::openpgp::autocrypt::Plan>,
     account: usize,
     composer: Composer,
     resumed_local_draft: bool,
@@ -1409,6 +1411,7 @@ pub struct App {
     yank_register: Option<YankRegister>,
     pub contacts: ContactBook,
     pub contacts_modal: Option<ContactsModal>,
+    pub(crate) crypto_prompt: Option<crypto_actions::CryptoPrompt>,
     contacts_path: PathBuf,
     contacts_writable: bool,
     contacts_autocomplete: bool,

@@ -4,6 +4,19 @@ use super::*;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.crypto_prompt.is_some() {
+            self.handle_crypto_key(key);
+            return;
+        }
+        if key.modifiers == KeyModifiers::ALT
+            && matches!(key.code, KeyCode::Char('v' | 'w'))
+            && self.crypto_shortcut_available()
+        {
+            if key.code == KeyCode::Char('v') { self.open_crypto_prompt(); }
+            else { self.lookup_crypto_recipients(); }
+            return;
+        }
+
         if self.flag_picker.is_some() {
             if self.help_visible {
                 self.handle_help_key(key);

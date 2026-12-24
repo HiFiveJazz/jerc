@@ -188,6 +188,28 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     if app.draft_resume_prompt_open() {
         draw_draft_resume_confirmation(frame, app.theme());
     }
+    if let Some(prompt) = &app.crypto_prompt {
+        let theme = app.theme();
+        let area = centered_rect(frame.area(), 76, 65);
+        let inner = popup_inner(frame, theme, area, "OpenPGP fingerprints", theme.border());
+        let mut lines = vec![
+            Line::raw(format!("Contact: {}", prompt.contact)),
+            Line::raw(format!("Your fingerprint: {}", prompt.own.as_deref().unwrap_or("not generated yet"))),
+        ];
+        if let Some(peer) = &prompt.peer {
+            lines.push(Line::raw(format!("{}: {}", peer.source, peer.fingerprint)));
+            if let Some(replacement) = &peer.replacement {
+                lines.push(Line::raw(format!("WARNING: changed key: {replacement}")));
+            }
+            lines.push(Line::raw("Confirm fingerprint through a separate trusted channel."));
+            lines.push(Line::raw(format!("Enter fingerprint: {}", prompt.input)));
+            lines.push(Line::raw("Enter verify · Esc close"));
+        } else {
+            lines.push(Line::raw("No key learned. Ctrl-w: query recipient domain via WKD."));
+            lines.push(Line::raw("Esc close"));
+        }
+        frame.render_widget(Paragraph::new(lines).style(theme.popup()).wrap(Wrap { trim: false }), inner);
+    }
     if let Some((area, can_copy)) = app.text_mouse_menu_view(frame.area()) {
         let theme = app.theme();
         let inner = popup_inner(frame, theme, area, "", theme.border());

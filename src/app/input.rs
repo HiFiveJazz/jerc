@@ -84,6 +84,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         key: "Alt-c",
         description: "open the native contacts manager",
     },
+    HelpEntry { category: "General", key: "Alt-v", description: "OpenPGP fingerprints" },
+    HelpEntry { category: "General", key: "Alt-w", description: "discover key using WKD" },
     HelpEntry {
         category: "General",
         key: "B",
@@ -856,6 +858,8 @@ pub const COMPOSE_HELP_ENTRIES: &[HelpEntry] = &[
         key: "Alt-c",
         description: "open contacts for recipients",
     },
+    HelpEntry { category: "Compose", key: "Alt-v", description: "verify recipient fingerprint" },
+    HelpEntry { category: "Compose", key: "Alt-w", description: "discover recipient keys (WKD)" },
     HelpEntry {
         category: "Compose",
         key: "Ctrl-j / Ctrl-k",

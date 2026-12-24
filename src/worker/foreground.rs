@@ -125,6 +125,7 @@ pub(super) fn run_worker(
                 "worker_open_mailbox"
             }
             ActionKind::DiscoverThread { .. } => "worker_discover_thread",
+            ActionKind::LearnAutocrypt { .. } | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. } => "worker_autocrypt",
             ActionKind::FetchBody { .. } => "worker_fetch_body",
             ActionKind::PrefetchBodies { .. } => "worker_prefetch_bodies",
             ActionKind::WarmMailbox { .. } => "worker_warm_mailbox",
@@ -156,6 +157,11 @@ pub(super) fn run_worker(
             );
         }
         let event = match action.kind {
+            kind @ (ActionKind::LearnAutocrypt { .. } | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. }) => {
+                let Some(event) = crypto_action(&kind) else { continue };
+                Ok(event)
+            }
+
             ActionKind::Connect => backend.connect().map(|()| WorkerEventKind::Connected {
                 capabilities: backend.capabilities(),
             }),
@@ -242,11 +248,12 @@ pub(super) fn run_worker(
             } => Ok(discover_thread(backend, name, &view, &cached_ids, limit)),
             ActionKind::FetchBody {
                 mailbox,
+                autocrypt,
                 id,
                 size_hint,
                 html_width,
             } => Ok(
-                match fetch_selected_body(backend, &mailbox, &id, size_hint) {
+                match fetch_selected_body(backend, &mailbox, &id, size_hint, autocrypt.as_deref()) {
                     Ok(mut body) => {
                         if let Some(width) = html_width {
                             crate::mail::layout_message_html(&mut body, width);
@@ -276,6 +283,7 @@ pub(super) fn run_worker(
                 summary,
                 intent,
                 own_addresses,
+                autocrypt,
                 cache,
                 cache_only,
             } => Ok(WorkerEventKind::ComposePrepared {
@@ -286,12 +294,13 @@ pub(super) fn run_worker(
                     fetch_raw_cached(backend, &mailbox, &id, cache.as_ref())
                 })
                 .and_then(|raw| {
-                    crate::app::Composer::prepare_original(
+                    crate::app::Composer::prepare_original_observed(
                         &summary,
                         id,
                         raw,
                         intent,
                         &own_addresses,
+                        autocrypt.as_deref(),
                     )
                 })
                 .map(Box::new)

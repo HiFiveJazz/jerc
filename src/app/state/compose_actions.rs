@@ -229,7 +229,7 @@ impl App {
     /// a draft does not send, queue, or persist it.
     pub fn open_cli_compose(&mut self, draft: crate::runtime::StartupCompose) {
         let mut composer = Composer::new();
-        composer.require_openpgp = self.account().is_some_and(|a| a.openpgp.is_some());
+        composer.require_openpgp = self.account().and_then(|a| a.openpgp.as_ref()).is_some_and(|p| p.requires_encryption());
         composer.to = draft.to;
         composer.cc = draft.cc;
         composer.bcc = draft.bcc;
@@ -266,7 +266,7 @@ impl App {
             return;
         }
         let mut composer = Composer::new();
-        composer.require_openpgp = account.openpgp.is_some();
+        composer.require_openpgp = account.openpgp.as_ref().is_some_and(|p| p.requires_encryption());
         self.composer = Some(composer);
         self.pending_compose = None;
         self.pending_draft = None;
@@ -360,7 +360,7 @@ impl App {
                 editor
             }
         };
-        composer.require_openpgp |= encrypted_original || account.openpgp.is_some();
+        composer.require_openpgp |= encrypted_original || account.openpgp.as_ref().is_some_and(|p| p.requires_encryption());
         composer.original_loading = true;
         let initial_body = composer.body.clone();
         source.initial_body = initial_body.clone();
@@ -446,6 +446,7 @@ impl App {
             summary: pending.summary.clone(),
             intent: pending.intent,
             own_addresses,
+            autocrypt: account.autocrypt_identity(&pending.mailbox),
             cache,
             cache_only,
         };
@@ -662,7 +663,6 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
-                    composer.close_send_preview();
                     self.begin_send_grace();
                 }
                 KeyCode::Esc => {
@@ -933,6 +933,7 @@ impl App {
             });
             return;
         }
+        let account = self.accounts.get(self.account_index);
         let composer = self.composer.as_mut().expect("composer exists");
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -1099,7 +1100,21 @@ impl App {
         match composer.mode {
             ComposeMode::Normal => match key.code {
                 KeyCode::Enter => {
-                    if let Err(error) = composer.prepare_send_preview() {
+                    let result = composer.prepare_send_preview().and_then(|()| {
+                        if let Some(account) = account
+                            && let Some(mut config) = account.openpgp.clone().filter(|p| p.autocrypt_enabled())
+                        {
+                            if composer.require_openpgp {
+                                config.require_encryption();
+                            }
+                            composer.send_preview.autocrypt = Some(crate::outgoing::autocrypt_plan(
+                                &config, &account.from, &composer.to, &composer.cc, &composer.bcc,
+                            )?);
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = result {
+                        composer.close_send_preview();
                         self.status =
                             StatusLine::error(format!("cannot preview outgoing email: {error:#}"));
                     }
@@ -1320,7 +1335,7 @@ impl App {
         // Always write a local recovery copy first. If IMAP is offline or the
         // Drafts APPEND fails, Ctrl+N can still recover the unsent message.
         let protected;
-        let recovery = if account.openpgp.is_some() && !composer.require_openpgp {
+        let recovery = if account.openpgp.as_ref().is_some_and(|p| p.requires_encryption()) && !composer.require_openpgp {
             protected = {
                 let mut copy = composer.clone();
                 copy.require_openpgp = true;
@@ -1509,8 +1524,10 @@ impl App {
             return false;
         }
         let mut composer = self.composer.take().expect("validated composer");
+        let autocrypt = composer.send_preview.autocrypt.take();
         composer.close_send_preview();
         self.detached_send = Some(DetachedSend {
+            autocrypt,
             account: self.account_index,
             composer,
             resumed_local_draft: self.resumed_draft_account.take() == Some(self.account_index),
@@ -1604,11 +1621,19 @@ impl App {
         let composer = &held.composer;
         let mut message = outgoing_from_composer(composer, &account.from)?;
         message.openpgp = account.openpgp.clone();
+        if let Some(plan) = &held.autocrypt {
+            let config = message.openpgp.as_mut().filter(|p| p.autocrypt_enabled())
+                .context("Autocrypt was disabled; review the email again")?;
+            config.snapshot = Some(plan.clone());
+        }
+        if composer.require_openpgp && let Some(config) = &mut message.openpgp {
+            config.require_encryption();
+        }
         anyhow::ensure!(
             !composer.require_openpgp || message.openpgp.is_some(),
             "this draft requires OpenPGP; configure encryption before sending"
         );
-        crate::outgoing::validate_wire(&message, &account.from)?;
+        crate::outgoing::validate_wire(&mut message, &account.from)?;
         let sent_mailbox = account
             .mailboxes
             .iter()
@@ -1654,6 +1679,14 @@ impl App {
         let mut message =
             outgoing_from_composer(composer, &account.from).context("cannot prepare email")?;
         message.openpgp = account.openpgp.clone();
+        if let Some(plan) = &held.autocrypt {
+            let config = message.openpgp.as_mut().filter(|p| p.autocrypt_enabled())
+                .context("Autocrypt was disabled; review the email again")?;
+            config.snapshot = Some(plan.clone());
+        }
+        if composer.require_openpgp && let Some(config) = &mut message.openpgp {
+            config.require_encryption();
+        }
         anyhow::ensure!(
             !composer.require_openpgp || message.openpgp.is_some(),
             "this draft requires OpenPGP; configure encryption before sending"
@@ -1665,7 +1698,7 @@ impl App {
             .find(|mailbox| mailbox.role == MailboxRole::Sent)
             .map(|mailbox| mailbox.name.clone());
         // Validate all headers, MIME and SMTP envelope before submission.
-        crate::outgoing::validate_wire(&message, &account.from)
+        crate::outgoing::validate_wire(&mut message, &account.from)
             .context("cannot prepare outgoing email")?;
         if force_queue || account.capabilities.is_none() {
             let draft_source = composer

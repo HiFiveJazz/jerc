@@ -47,7 +47,7 @@ impl App {
                 Self::pump_mailbox_status(account);
             }
             WorkerEventKind::BodyPrefetched { mailbox, body } => {
-                if body.openpgp {
+                if body.openpgp || body.signature != crate::openpgp::Signature::Unavailable {
                     return;
                 }
                 // The background connection can finish after a folder change,

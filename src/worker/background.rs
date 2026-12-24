@@ -46,8 +46,16 @@ pub(super) fn run_status_worker(
         let queue_wait = action.queued_at.elapsed();
         let started = Instant::now();
         match action.kind {
+            kind @ (ActionKind::LearnAutocrypt { .. } | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. }) => {
+                if let Some(kind) = crypto_action(&kind)
+                    && runtime_tx.send(RuntimeEvent::Worker(WorkerEvent { account, request_id: action.id, kind })).is_err() {
+                    break;
+                }
+            }
+
             ActionKind::FetchBody {
                 mailbox,
+                autocrypt,
                 id,
                 size_hint,
                 html_width,
@@ -59,7 +67,7 @@ pub(super) fn run_status_worker(
                         backend.connect()?;
                         connected = true;
                     }
-                    fetch_selected_body(&mut *backend, &mailbox, &id, size_hint)
+                    fetch_selected_body(&mut *backend, &mailbox, &id, size_hint, autocrypt.as_deref())
                 })();
                 if result.is_err() {
                     connected = false;
@@ -99,6 +107,7 @@ pub(super) fn run_status_worker(
                 summary,
                 intent,
                 own_addresses,
+                autocrypt,
                 cache,
                 cache_only,
             } => {
@@ -114,12 +123,13 @@ pub(super) fn run_status_worker(
                             cache.as_ref(),
                         )?
                     };
-                    crate::app::Composer::prepare_original(
+                    crate::app::Composer::prepare_original_observed(
                         &summary,
                         id.clone(),
                         raw,
                         intent,
                         &own_addresses,
+                        autocrypt.as_deref(),
                     )
                 })();
                 crate::perf::record(
@@ -403,6 +413,7 @@ pub(super) fn run_status_worker(
                     );
                     if let Ok(mut body) = result
                         && !body.openpgp
+                        && body.signature == crate::openpgp::Signature::Unavailable
                     {
                         if let Some(width) = html_width.take() {
                             crate::mail::layout_message_html(&mut body, width);

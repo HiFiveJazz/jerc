@@ -15,3 +15,6 @@
 
 # Nix build output
 /result
+
+# some notes
+resume.md

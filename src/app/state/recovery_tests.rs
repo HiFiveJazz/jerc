@@ -367,6 +367,7 @@ fn oauth_network_failure_before_smtp_automatically_queues_current_composer() {
     composer.subject = "Offline reconnect".into();
     composer.body = "Message retained safely".into();
     app.detached_send = Some(DetachedSend {
+        autocrypt: None,
         account: 0,
         composer,
         resumed_local_draft: false,

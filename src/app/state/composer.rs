@@ -249,6 +249,7 @@ impl Composer {
     /// All costly MIME decoding for reply/forward happens on a mail worker,
     /// never in the TUI event handler. Retain the raw bytes for faithful
     /// RFC 5322 forwarding (including embedded images and attachments).
+    #[cfg(test)]
     pub(crate) fn prepare_original(
         message: &MessageSummary,
         id: MessageId,
@@ -256,10 +257,21 @@ impl Composer {
         intent: ComposeIntent,
         own_addresses: &[String],
     ) -> anyhow::Result<Self> {
+        Self::prepare_original_observed(message, id, raw, intent, own_addresses, None)
+    }
+
+    pub(crate) fn prepare_original_observed(
+        message: &MessageSummary,
+        id: MessageId,
+        raw: Vec<u8>,
+        intent: ComposeIntent,
+        own_addresses: &[String],
+        autocrypt: Option<&str>,
+    ) -> anyhow::Result<Self> {
         // Decrypt only on this explicit composition action. Keep the
         // original routing headers for recipient selection and attribution;
         // neither the outer From nor a signature is assumed authenticated.
-        let inner = crate::openpgp::decrypt(&raw)?;
+        let inner = crate::openpgp::decrypt_observed(&raw, autocrypt)?.map(|(inner, _)| inner);
         let encrypted = inner.is_some();
         match intent {
             ComposeIntent::Forward => {

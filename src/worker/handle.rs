@@ -51,6 +51,7 @@ impl WorkerHandle {
         let foreground_generation = Arc::new(AtomicU64::new(0));
         let unacknowledged_writes = Mutex::new(HashSet::new());
         let status_events = runtime_tx.clone();
+        let crypto_events = runtime_tx.clone();
         let active = Arc::clone(&foreground_generation);
         let join = thread::Builder::new()
             .name(format!("mail-worker-{account}"))
@@ -92,6 +93,9 @@ impl WorkerHandle {
         Self {
             sender,
             status_sender,
+            crypto_sender: Mutex::new(None),
+            crypto_stop: Arc::new(AtomicBool::new(false)),
+            crypto_events,
             priority_sender,
             join: Some(join),
             status_join,
@@ -278,6 +282,28 @@ impl WorkerHandle {
             } else {
                 self.sender.try_send(action)?;
             }
+        } else if matches!(&action.kind, ActionKind::LearnAutocrypt { .. }
+            | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. }) {
+            if self.crypto_stop.load(Ordering::Acquire) { return Err(TrySendError::Disconnected(action)); }
+            let mut queue = self.crypto_sender.lock().expect("crypto queue lock");
+            if queue.is_none() {
+                let (tx, rx) = sync_channel::<Action>(16);
+                let stop = Arc::clone(&self.crypto_stop);
+                let events = self.crypto_events.clone();
+                let account = self.selected_idle_account;
+                let spawned = thread::Builder::new().name(format!("mail-crypto-{account}")).spawn(move || {
+                    while let Ok(request) = rx.recv() {
+                        if stop.load(Ordering::Acquire) { break; }
+                        if let Some(kind) = super::helpers::crypto_action(&request.kind)
+                            && !stop.load(Ordering::Acquire) {
+                            let _ = events.try_send(RuntimeEvent::Worker(WorkerEvent { account, request_id: request.id, kind }));
+                        }
+                    }
+                });
+                if spawned.is_err() { return Err(TrySendError::Disconnected(action)); }
+                *queue = Some(tx);
+            }
+            queue.as_ref().expect("crypto queue").try_send(action)?;
         } else if matches!(&action.kind, ActionKind::DiscoverThread { .. }) {
             self.status_sender
                 .as_ref()
@@ -334,6 +360,8 @@ impl WorkerHandle {
     /// The UI refuses ordinary quit while a send or tracked mailbox mutation
     /// is outstanding. Read-only fetches and prefetches can be abandoned.
     pub fn detach_for_exit(&mut self) {
+        self.crypto_stop.store(true, Ordering::Release);
+        if let Ok(queue) = self.crypto_sender.get_mut() { drop(queue.take()); }
         self.idle_stop.store(true, Ordering::Relaxed);
         if let Some(target) = &self.selected_idle {
             target.stop();
@@ -369,6 +397,8 @@ impl WorkerHandle {
     }
 
     pub fn retire_for_reload(&mut self) {
+        self.crypto_stop.store(true, Ordering::Release);
+        if let Ok(queue) = self.crypto_sender.get_mut() { drop(queue.take()); }
         // Callers must defer reload while any write's completion is unknown.
         assert!(
             !self.has_unacknowledged_writes(),
@@ -437,6 +467,8 @@ impl WorkerHandle {
     }
 
     pub fn shutdown(&mut self) {
+        self.crypto_stop.store(true, Ordering::Release);
+        if let Ok(queue) = self.crypto_sender.get_mut() { drop(queue.take()); }
         let Some(join) = self.join.take() else {
             return;
         };

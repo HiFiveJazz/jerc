@@ -105,7 +105,7 @@ impl BodyStore {
         validity: &CacheIdentity,
         body: &MessageBody,
     ) -> std::io::Result<bool> {
-        if body.openpgp {
+        if body.openpgp || body.signature != crate::openpgp::Signature::Unavailable {
             return Ok(false);
         }
         if !validity.accepts(&body.id) {
