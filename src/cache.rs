@@ -731,6 +731,9 @@ fn secure_private_dir(dir: &Path) -> std::io::Result<()> {
 /// Strip derived, potentially large layout rows before copying a message to
 /// the async writer. HTML is reflowed at the current width when reopened.
 pub(crate) fn compact_body(body: &MessageBody) -> Option<MessageBody> {
+    if body.openpgp {
+        return None;
+    }
     let size = [
         body.plain_text.as_ref(),
         body.plain_fallback.as_ref(),
@@ -752,6 +755,7 @@ pub(crate) fn compact_body(body: &MessageBody) -> Option<MessageBody> {
         html_text: body.html_text.clone(),
         html_lines: None,
         html_renderer: None,
+        openpgp: false,
         html_render_width: 0,
         attachment_count: body.attachment_count,
         attachment_names: body.attachment_names.clone(),

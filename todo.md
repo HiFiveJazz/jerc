@@ -8,6 +8,8 @@ Issues to Fix:
 Enhancements:
 optional end to end encryption
 
+integration with password managers?
+
 Properly register jerc to use it's own google app and microsoft domain keys with logo!
 
 Protocol:

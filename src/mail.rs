@@ -408,6 +408,13 @@ pub(crate) fn parse_body_compact(id: MessageId, raw: &[u8]) -> Result<MessageBod
         .parse(raw)
         .ok_or_else(|| anyhow!("unable to parse RFC 5322 message"))?;
 
+    if crate::openpgp::is_encrypted(&message) {
+        // Speculative prefetch must never invoke GnuPG or prompt for keys.
+        let mut body = compact_message_body(id, None, None, Vec::new())?;
+        body.openpgp = true;
+        return Ok(body);
+    }
+
     // mail-parser's RFC 8621 body lists intentionally include synthesized
     // alternatives: an HTML part may stand in for missing text/plain, and a
     // text part may stand in for missing text/html. Inspect PartKind so the UI
@@ -472,10 +479,30 @@ pub(crate) fn compact_message_body(
         html_text,
         html_lines: None,
         html_renderer: None,
+        openpgp: false,
         html_render_width: 0,
         attachment_count: attachment_names.len(),
         attachment_names,
     })
+}
+
+/// Restrict a decrypted message to its text projection. Never pass its raw
+/// HTML to a browser or persist a rich body in the mailbox cache.
+pub(crate) fn restrict_decrypted_body(body: &mut MessageBody) {
+    if body
+        .plain_text
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty())
+    {
+        body.plain_text = body.plain_fallback.take().or_else(|| body.html_text.take());
+    }
+    body.plain_fallback = None;
+    body.html_source = None;
+    body.html_text = None;
+    body.html_lines = None;
+    body.html_renderer = None;
+    body.html_render_width = 0;
+    body.openpgp = true;
 }
 
 /// Materialize only the requested viewport; unchanged widths are free.

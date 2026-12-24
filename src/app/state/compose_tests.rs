@@ -1,5 +1,5 @@
-use super::*;
 use super::test_support::local_account_fixture;
+use super::*;
 
 #[test]
 fn quoted_diff_mode_toggles_without_changing_the_message() {
@@ -977,6 +977,7 @@ fn draft_parser_restores_headers_and_body_without_html() {
         html_body: None,
         attachments: vec![],
         forwarded_raw: None,
+        openpgp: None,
         custom_headers: vec![],
         in_reply_to: None,
         references: vec![],
@@ -1572,13 +1573,19 @@ fn send_and_delete_follow_the_same_undo_stack_in_reverse_order() {
     assert!(app.composer.is_none());
 
     app.start_mutation("INBOX".into(), vec![second], MutationKind::Delete);
-    assert_eq!(app.account().unwrap().visible_message_indices(), vec![2, 3, 4]);
+    assert_eq!(
+        app.account().unwrap().visible_message_indices(),
+        vec![2, 3, 4]
+    );
 
     // The newest deletion is undone first. Nothing has been submitted yet.
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
     assert!(app.composer.is_none());
     assert!(app.send_grace_deadline().is_some());
-    assert_eq!(app.account().unwrap().visible_message_indices(), vec![1, 2, 3, 4]);
+    assert_eq!(
+        app.account().unwrap().visible_message_indices(),
+        vec![1, 2, 3, 4]
+    );
 
     // A counted undo must stop when it restores the editor, rather than
     // quietly applying more mailbox undo operations behind Compose.
@@ -1588,13 +1595,20 @@ fn send_and_delete_follow_the_same_undo_stack_in_reverse_order() {
     assert!(app.send_grace_deadline().is_none());
     assert!(app.pending_send.is_none());
     assert!(app.has_waiting_mail_actions());
-    assert_eq!(app.account().unwrap().visible_message_indices(), vec![1, 2, 3, 4]);
+    assert_eq!(
+        app.account().unwrap().visible_message_indices(),
+        vec![1, 2, 3, 4]
+    );
 
     // Sending again requires a fresh explicit confirmation; there is no
     // dangerous redo entry for the send itself.
-    assert!(app.account().unwrap().mail_redo.iter().all(|entry| {
-        !matches!(entry, super::mail_undo::MailUndo::Send { .. })
-    }));
+    assert!(
+        app.account()
+            .unwrap()
+            .mail_redo
+            .iter()
+            .all(|entry| { !matches!(entry, super::mail_undo::MailUndo::Send { .. }) })
+    );
 }
 
 #[test]

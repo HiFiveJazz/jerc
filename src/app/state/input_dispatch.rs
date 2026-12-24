@@ -253,9 +253,8 @@ impl App {
                 } else if self.pending_send.is_some() || self.send_grace_deadline().is_some() {
                     self.status = StatusLine::info("message still sending");
                 } else if self.detached_send.is_some() {
-                    self.status = StatusLine::error(
-                        "Recover your unsent email with Ctrl+n before quitting",
-                    );
+                    self.status =
+                        StatusLine::error("Recover your unsent email with Ctrl+n before quitting");
                 } else if self.accounts.iter().any(|account| {
                     !account.pending_mutation_labels.is_empty()
                         || account.has_blocking_quit_writes()

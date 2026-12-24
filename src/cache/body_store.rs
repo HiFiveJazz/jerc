@@ -105,6 +105,9 @@ impl BodyStore {
         validity: &CacheIdentity,
         body: &MessageBody,
     ) -> std::io::Result<bool> {
+        if body.openpgp {
+            return Ok(false);
+        }
         if !validity.accepts(&body.id) {
             return Err(std::io::Error::other("body cache identity mismatch"));
         }

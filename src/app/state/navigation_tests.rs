@@ -1,5 +1,5 @@
-use super::*;
 use super::test_support::bulk_seen_fixture;
+use super::*;
 
 #[test]
 fn unverified_cached_mail_is_navigable_and_readable_but_not_server_mutable() {

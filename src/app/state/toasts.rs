@@ -86,9 +86,7 @@ impl ToastState {
         // Repeated background failures update one card, not a new stack of
         // identical cards. Do not perpetually extend its visible lifetime.
         if let Some(existing) = self.history.iter_mut().rev().find(|toast| {
-            toast.deadline.is_some()
-                && toast.is_error == status.is_error
-                && toast.text == text
+            toast.deadline.is_some() && toast.is_error == status.is_error && toast.text == text
         }) {
             existing.repeats = existing.repeats.saturating_add(1);
             return true;
@@ -97,19 +95,31 @@ impl ToastState {
         let floor = if status.is_error { 8 } else { 4 };
         let reading_time = (text.chars().count() / 20).clamp(floor, 18);
         let duration = Duration::from_secs(reading_time as u64).max(
-            status
-                .expires_at
-                .map_or(Duration::ZERO, |deadline| deadline.saturating_duration_since(now)),
+            status.expires_at.map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(now)
+            }),
         );
         let mut deadline = Some(now + duration);
-        if self.history.iter().filter(|toast| toast.deadline.is_some()).count() >= VISIBLE_LIMIT {
+        if self
+            .history
+            .iter()
+            .filter(|toast| toast.deadline.is_some())
+            .count()
+            >= VISIBLE_LIMIT
+        {
             // Prefer preserving errors over a burst of routine successes.
-            if let Some(oldest_info) = self.history.iter_mut().find(|toast| {
-                toast.deadline.is_some() && !toast.is_error
-            }) {
+            if let Some(oldest_info) = self
+                .history
+                .iter_mut()
+                .find(|toast| toast.deadline.is_some() && !toast.is_error)
+            {
                 oldest_info.deadline = None;
             } else if status.is_error {
-                if let Some(oldest) = self.history.iter_mut().find(|toast| toast.deadline.is_some()) {
+                if let Some(oldest) = self
+                    .history
+                    .iter_mut()
+                    .find(|toast| toast.deadline.is_some())
+                {
                     oldest.deadline = None;
                 }
             } else {
@@ -160,7 +170,8 @@ impl ToastState {
 
     fn dismiss_history(&mut self, ids: &[String]) -> bool {
         let before = self.history.len();
-        self.history.retain(|toast| !ids.contains(&toast.history_id()));
+        self.history
+            .retain(|toast| !ids.contains(&toast.history_id()));
         self.history.len() != before
     }
 }
@@ -193,17 +204,27 @@ impl App {
     }
 
     pub(crate) fn toast_deadline(&self) -> Option<Instant> {
-        self.toasts.history.iter().filter_map(|toast| toast.deadline).min()
+        self.toasts
+            .history
+            .iter()
+            .filter_map(|toast| toast.deadline)
+            .min()
     }
 
     pub(crate) fn visible_toasts(&self) -> impl Iterator<Item = &ToastEntry> {
         // Prioritize errors if limited terminal height can only fit one card.
-        let errors = self.toasts.history.iter().rev().filter(|toast| {
-            toast.deadline.is_some() && toast.is_error
-        });
-        let info = self.toasts.history.iter().rev().filter(|toast| {
-            toast.deadline.is_some() && !toast.is_error
-        });
+        let errors = self
+            .toasts
+            .history
+            .iter()
+            .rev()
+            .filter(|toast| toast.deadline.is_some() && toast.is_error);
+        let info = self
+            .toasts
+            .history
+            .iter()
+            .rev()
+            .filter(|toast| toast.deadline.is_some() && !toast.is_error);
         errors
             .chain(self.toasts.send_progress.iter())
             .chain(info)
@@ -225,8 +246,10 @@ impl App {
             return false;
         }
         let Some((_, id)) = self.toasts.hits.iter().find(|(area, _)| {
-            mouse.column >= area.x && mouse.column < area.right()
-                && mouse.row >= area.y && mouse.row < area.bottom()
+            mouse.column >= area.x
+                && mouse.column < area.right()
+                && mouse.row >= area.y
+                && mouse.row < area.bottom()
         }) else {
             return false;
         };

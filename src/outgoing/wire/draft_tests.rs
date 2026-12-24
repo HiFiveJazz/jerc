@@ -15,6 +15,7 @@ fn message() -> OutgoingMessage {
         in_reply_to: None,
         references: Vec::new(),
         forwarded_raw: None,
+        openpgp: None,
     }
 }
 

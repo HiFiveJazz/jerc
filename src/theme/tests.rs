@@ -63,8 +63,7 @@ fn custom_visual_selection_is_optional_and_overridable() {
         old.visual_selection_bg,
         ratatui::style::Color::Rgb(48, 48, 48)
     );
-    let light =
-        parse_theme(r##"{"background":"#f0f0f0","primary":"#707070"}"##, "light").unwrap();
+    let light = parse_theme(r##"{"background":"#f0f0f0","primary":"#707070"}"##, "light").unwrap();
     assert_eq!(
         light.visual_selection_bg,
         ratatui::style::Color::Rgb(208, 208, 208)

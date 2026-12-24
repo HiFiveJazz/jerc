@@ -1,5 +1,5 @@
-use super::*;
 use super::test_support::local_account_fixture;
+use super::*;
 
 #[test]
 fn asynchronous_contacts_save_drains_latest_snapshot_on_exit() {

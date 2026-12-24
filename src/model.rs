@@ -378,6 +378,9 @@ pub struct HtmlLine {
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct MessageBody {
+    /// Non-persistable OpenPGP placeholder or decrypted body.
+    #[serde(default)]
+    pub openpgp: bool,
     pub id: MessageId,
     /// Immutable MIME text/plain shared by live and persistent cache snapshots.
     /// Clones of this body retain a reference rather than copying the text.
@@ -817,6 +820,9 @@ pub struct OutgoingAttachment {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutgoingMessage {
+    /// Snapshot the encryption policy for undo/offline/background sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openpgp: Option<crate::openpgp::OpenPgpConfig>,
     pub from: String,
     pub to: String,
     pub cc: String,

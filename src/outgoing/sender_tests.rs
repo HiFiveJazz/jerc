@@ -15,6 +15,7 @@ fn account(from: Option<&str>, outgoing: &str, source: &str) -> AccountConfig {
         default_mailbox: "INBOX".into(),
         exclude_mailboxes: Vec::new(),
         source_cred_cmd: None,
+        openpgp: None,
         from: from.map(str::to_owned),
         outgoing: Some(outgoing.into()),
         outgoing_cred_cmd: None,
@@ -76,6 +77,7 @@ fn missing_from_uses_decoded_smtp_login_for_drafts_and_send() {
         in_reply_to: None,
         references: Vec::new(),
         forwarded_raw: None,
+        openpgp: None,
     };
     let wire = super::build_draft(&draft, "").unwrap();
     let headers = String::from_utf8_lossy(&wire);

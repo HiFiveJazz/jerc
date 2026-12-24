@@ -24,6 +24,7 @@ fn queued_outgoing_payload_survives_restart_and_is_private() {
         in_reply_to: None,
         references: vec![],
         forwarded_raw: None,
+        openpgp: None,
     };
     let queued = QueuedSend::new(email, None, None, None).unwrap();
     store.save(std::slice::from_ref(&queued)).unwrap();

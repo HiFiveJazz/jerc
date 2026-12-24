@@ -30,10 +30,7 @@ fn image() -> BodyStructure<'static> {
     BodyStructure::Single {
         body: Body {
             basic: BasicFields {
-                parameter_list: vec![(
-                    "name".try_into().unwrap(),
-                    "large.png".try_into().unwrap(),
-                )],
+                parameter_list: vec![("name".try_into().unwrap(), "large.png".try_into().unwrap())],
                 id: NString(Some("<image-id>".try_into().unwrap())),
                 description: NString(None),
                 content_transfer_encoding: "base64".try_into().unwrap(),

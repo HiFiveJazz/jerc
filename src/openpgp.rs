@@ -1,0 +1,340 @@
+//! Opt-in, fail-closed OpenPGP/MIME. GnuPG owns the private keys and crypto;
+//! Jerc pins recipient fingerprints, preserves the SMTP envelope, and never
+//! performs opportunistic key discovery.
+use anyhow::{Context, Result, anyhow, ensure};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    process::Command,
+    time::Duration,
+};
+
+const MAX_MESSAGE: usize = crate::mail::MAX_RAW_MESSAGE_BYTES;
+const MAX_ARMOR: usize = 48 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenPgpConfig {
+    pub self_key: String,
+    #[serde(default)]
+    pub recipients: BTreeMap<String, String>,
+    #[serde(default = "default_sign")]
+    pub sign: bool,
+}
+
+fn default_sign() -> bool {
+    true
+}
+
+fn fingerprint(value: &str) -> Result<String> {
+    ensure!(
+        matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        "OpenPGP requires a complete hexadecimal key fingerprint"
+    );
+    Ok(value.to_ascii_uppercase())
+}
+
+fn canonical_address(value: &str) -> String {
+    // Domain case is insignificant; preserve the potentially case-sensitive
+    // local part, aliases and plus tags rather than guessing key ownership.
+    value.rsplit_once('@').map_or_else(
+        || value.to_owned(),
+        |(local, domain)| format!("{local}@{}", domain.to_ascii_lowercase()),
+    )
+}
+
+impl OpenPgpConfig {
+    pub(crate) fn recipient_keys(
+        &self,
+        envelope: &lettre::address::Envelope,
+    ) -> Result<BTreeSet<String>> {
+        let own = fingerprint(&self.self_key)?;
+        let mut pins = BTreeMap::new();
+        for (address, key) in &self.recipients {
+            let parsed: lettre::address::Address = address
+                .parse()
+                .context("invalid OpenPGP recipient address")?;
+            let address = canonical_address(parsed.as_ref());
+            ensure!(
+                pins.insert(address, fingerprint(key)?).is_none(),
+                "duplicate OpenPGP recipient address"
+            );
+        }
+        let from = envelope
+            .from()
+            .map(|address| canonical_address(address.as_ref()));
+        let mut keys = BTreeSet::from([own.clone()]);
+        for address in envelope.to() {
+            let address = canonical_address(address.as_ref());
+            let key = if from.as_ref() == Some(&address) {
+                &own
+            } else {
+                pins.get(&address).ok_or_else(|| {
+                    anyhow!("OpenPGP: no pinned key for {address}; email was not sent")
+                })?
+            };
+            keys.insert(key.clone());
+        }
+        ensure!(!envelope.to().is_empty(), "OpenPGP: missing recipients");
+        Ok(keys)
+    }
+}
+
+fn gpg() -> Command {
+    let mut cmd = Command::new("gpg");
+    cmd.args([
+        "--no-options",
+        "--batch",
+        "--no-tty",
+        "--no-auto-key-retrieve",
+        "--no-auto-key-import",
+        "--auto-key-locate",
+        "local",
+        "--status-fd",
+        "2",
+    ]);
+    cmd
+}
+
+/// Separate the MIME entity from routing headers, preserving folded lines.
+/// The outer Bcc header is never serialized even if a caller supplies one.
+fn split_entity(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let split = raw
+        .windows(4)
+        .position(|p| p == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("OpenPGP: missing MIME header boundary"))?;
+    let headers = std::str::from_utf8(&raw[..split]).context("invalid outgoing MIME headers")?;
+    let mut outer = Vec::new();
+    let mut inner = Vec::new();
+    let mut destination = 0;
+    for line in headers.split("\r\n") {
+        if !line.starts_with([' ', '\t']) {
+            let name = line
+                .split_once(':')
+                .ok_or_else(|| anyhow!("invalid outgoing MIME header"))?
+                .0
+                .to_ascii_lowercase();
+            destination = if name == "bcc" || name == "mime-version" {
+                0
+            } else if name.starts_with("content-") {
+                2
+            } else {
+                1
+            };
+        }
+        let buffer = match destination {
+            1 => &mut outer,
+            2 => &mut inner,
+            _ => continue,
+        };
+        buffer.extend_from_slice(line.as_bytes());
+        buffer.extend_from_slice(b"\r\n");
+    }
+    inner.extend_from_slice(b"\r\n");
+    inner.extend_from_slice(&raw[split + 4..]);
+    ensure!(
+        inner.len() <= MAX_MESSAGE,
+        "OpenPGP: MIME entity exceeds size limit"
+    );
+    Ok((outer, inner))
+}
+
+fn wrap_armor(mut outer: Vec<u8>, armor: &[u8]) -> Result<Vec<u8>> {
+    let armor = std::str::from_utf8(armor).context("invalid OpenPGP armor")?;
+    ensure!(
+        armor.starts_with("-----BEGIN PGP MESSAGE-----")
+            && armor.trim_end().ends_with("-----END PGP MESSAGE-----"),
+        "invalid OpenPGP armor"
+    );
+    let mut random = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| anyhow!("secure randomness unavailable"))?;
+    let boundary = format!("jerc-pgp-{:032x}", u128::from_be_bytes(random));
+    outer.extend_from_slice(format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/encrypted;\r\n protocol=\"application/pgp-encrypted\"; boundary=\"{boundary}\"\r\n\r\n\
+         --{boundary}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\
+         --{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: 7bit\r\n\r\n"
+    ).as_bytes());
+    for line in armor.lines() {
+        outer.extend_from_slice(line.as_bytes());
+        outer.extend_from_slice(b"\r\n");
+    }
+    outer.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok(outer)
+}
+
+pub(crate) fn encrypt(
+    raw: &[u8],
+    envelope: &lettre::address::Envelope,
+    config: &OpenPgpConfig,
+) -> Result<Vec<u8>> {
+    encrypt_with(raw, envelope, config, &mut gpg())
+}
+
+fn encrypt_with(
+    raw: &[u8],
+    envelope: &lettre::address::Envelope,
+    config: &OpenPgpConfig,
+    command: &mut Command,
+) -> Result<Vec<u8>> {
+    let keys = config.recipient_keys(envelope)?;
+    let (outer, inner) = split_entity(raw)?;
+    // Trust the explicit, externally verified fingerprint mapping only.
+    // Hide recipient key IDs (including Bcc) from other recipients.
+    command.args([
+        "--trust-model",
+        "always",
+        "--throw-keyids",
+        "--armor",
+        "--encrypt",
+    ]);
+    if config.sign {
+        command.args(["--sign", "--local-user", &fingerprint(&config.self_key)?]);
+    }
+    for key in keys {
+        command.arg("--recipient").arg(key);
+    }
+    let output = crate::process_safety::run(
+        command,
+        Some(&inner),
+        MAX_ARMOR,
+        128 * 1024,
+        Duration::from_secs(120),
+    )
+    .context("OpenPGP encryption failed; check GnuPG and unlock your key")?;
+    ensure!(
+        output.status.success(),
+        "OpenPGP encryption failed; check pinned keys and unlock your key"
+    );
+    wrap_armor(outer, &output.stdout)
+}
+
+pub(crate) fn is_encrypted(message: &mail_parser::Message<'_>) -> bool {
+    message
+        .root_part()
+        .is_content_type("multipart", "encrypted")
+        && message
+            .root_part()
+            .content_type()
+            .and_then(|ct| ct.attribute("protocol"))
+            .is_some_and(|p| p.eq_ignore_ascii_case("application/pgp-encrypted"))
+}
+
+/// Only accept the two direct children of an RFC 3156 encrypted entity.
+/// Never attempt to decrypt an arbitrary attachment or nested MIME entity.
+fn encrypted_payload(message: &mail_parser::Message<'_>) -> Result<Vec<u8>> {
+    ensure!(is_encrypted(message), "not an OpenPGP/MIME message");
+    let root = message.root_part();
+    let mut parts = root.children();
+    ensure!(parts.len() == 2, "invalid OpenPGP/MIME structure");
+    let control = parts.next().expect("two parts");
+    let cipher = parts.next().expect("two parts");
+    ensure!(
+        control.is_content_type("application", "pgp-encrypted")
+            && cipher.is_content_type("application", "octet-stream"),
+        "invalid OpenPGP/MIME parts"
+    );
+    let (version, problems) = control.decoded_checked();
+    ensure!(
+        problems.is_empty()
+            && std::str::from_utf8(&version).is_ok_and(|v| v.trim() == "Version: 1"),
+        "unsupported OpenPGP/MIME version"
+    );
+    let (bytes, problems) = cipher.decoded_checked();
+    ensure!(
+        problems.is_empty() && !bytes.is_empty() && bytes.len() <= MAX_ARMOR,
+        "invalid OpenPGP ciphertext"
+    );
+    Ok(bytes.into_owned())
+}
+
+/// Return plaintext only after GnuPG finishes and confirms successful,
+/// integrity-protected decryption. This does not authenticate the mail's From.
+pub(crate) fn decrypt(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    decrypt_with(raw, &mut gpg())
+}
+
+fn decrypt_with(raw: &[u8], command: &mut Command) -> Result<Option<Vec<u8>>> {
+    ensure!(raw.len() <= MAX_ARMOR, "OpenPGP message exceeds size limit");
+    let parsed = mail_parser::MessageParser::new()
+        .parse(raw)
+        .context("invalid MIME message")?;
+    if !is_encrypted(&parsed) {
+        return Ok(None);
+    }
+    let cipher = encrypted_payload(&parsed)?;
+    command.arg("--decrypt");
+    let output = crate::process_safety::run(
+        command,
+        Some(&cipher),
+        MAX_MESSAGE,
+        128 * 1024,
+        Duration::from_secs(120),
+    )
+    .context("OpenPGP decryption failed; check GnuPG and unlock your key")?;
+    let status = std::str::from_utf8(&output.stderr).unwrap_or("");
+    ensure!(
+        decryption_status_ok(output.status.success(), output.status.code(), status),
+        "OpenPGP decryption or integrity check failed; no plaintext was displayed"
+    );
+    Ok(Some(output.stdout))
+}
+
+// GnuPG can return 2 after successful decryption when other anonymous
+// recipient packets have no matching secret key. Keep this exception narrow.
+fn decryption_status_ok(success: bool, exit_code: Option<i32>, status: &str) -> bool {
+    let records: Vec<_> = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("[GNUPG:] "))
+        .map(|line| line.split_once(' ').unwrap_or((line, "")))
+        .collect();
+    let has = |name| records.iter().any(|(code, _)| *code == name);
+    if !has("DECRYPTION_OKAY")
+        || !has("GOODMDC")
+        || !has("END_DECRYPTION")
+        || records.iter().any(|(code, _)| {
+            matches!(
+                *code,
+                "BADMDC"
+                    | "ERRMDC"
+                    | "DECRYPTION_FAILED"
+                    | "BADSIG"
+                    | "ERRSIG"
+                    | "NODATA"
+                    | "ERROR"
+                    | "BADARMOR"
+                    | "UNEXPECTED"
+                    | "NO_PUBKEY"
+                    | "EXPSIG"
+                    | "EXPKEYSIG"
+                    | "REVKEYSIG"
+            )
+        })
+    {
+        return false;
+    }
+    if success {
+        return !has("FAILURE");
+    }
+    exit_code == Some(2)
+        && has("DECRYPTION_KEY")
+        && has("NO_SECKEY")
+        && records
+            .iter()
+            .any(|&(code, args)| code == "ENC_TO" && args.starts_with("0000000000000000 "))
+        && records.iter().all(|&(code, args)| match code {
+            "NO_SECKEY" => args == "0000000000000000",
+            "FAILURE" => args == "gpg-exit 33554433",
+            _ => true,
+        })
+        && records
+            .iter()
+            .filter(|(code, _)| *code == "FAILURE")
+            .count()
+            == 1
+}
+
+#[cfg(test)]
+mod tests;

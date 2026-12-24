@@ -141,12 +141,10 @@ fn oauthbearer_initial_response_uses_rfc_7628_layout_and_gs2_escape() {
         "n,a=alice=2Ctest=3Done@example.org,\x01host=smtp.example.org\x01port=587\x01auth=Bearer opaque.token\x01\x01"
     );
     assert!(
-        oauthbearer_initial_response("alice\r\nINJECT", "smtp.example.org", 587, "token")
-            .is_err()
+        oauthbearer_initial_response("alice\r\nINJECT", "smtp.example.org", 587, "token").is_err()
     );
     assert!(
-        oauthbearer_initial_response("alice", "smtp.example.org", 587, "token\x01INJECT")
-            .is_err()
+        oauthbearer_initial_response("alice", "smtp.example.org", 587, "token\x01INJECT").is_err()
     );
 }
 

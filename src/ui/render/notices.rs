@@ -266,7 +266,11 @@ fn notice_reader_lines(
         Line::raw(""),
     ];
     if row.kind == "Toast" {
-        lines.extend(row.details.lines().map(|line| notice_detail_line(line, theme)));
+        lines.extend(
+            row.details
+                .lines()
+                .map(|line| notice_detail_line(line, theme)),
+        );
         return lines;
     }
     lines.push(Line::styled(

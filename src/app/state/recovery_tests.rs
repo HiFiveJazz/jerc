@@ -97,7 +97,10 @@ fn unrelated_worker_failure_cannot_unlock_or_discard_an_inflight_send() {
     assert_eq!(event.request_id, send_id);
     app.handle_worker_event(event);
     assert!(app.pending_send.is_none());
-    assert!(app.composer.is_none(), "failure should not interrupt the reader");
+    assert!(
+        app.composer.is_none(),
+        "failure should not interrupt the reader"
+    );
     assert!(app.status.text.contains("Ctrl+n"));
     app.restore_postponed_composer();
     let composer = app.composer.as_ref().expect("unsent composer preserved");
@@ -428,6 +431,7 @@ fn oauth_pre_smtp_failure_can_requeue_outbox_but_ambiguous_smtp_failure_cannot()
         in_reply_to: None,
         references: Vec::new(),
         forwarded_raw: None,
+        openpgp: None,
     };
     let mut safe = QueuedSend::new(email.clone(), None, None, None).unwrap();
     safe.state = SendState::NeedsReview;

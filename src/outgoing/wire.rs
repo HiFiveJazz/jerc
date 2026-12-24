@@ -539,6 +539,29 @@ pub fn build_outgoing(message: &OutgoingMessage, default_from: &str) -> Result<M
         .context("building multipart outgoing message")
 }
 
+/// Validate the full envelope, including the pinned keys for every recipient,
+/// without invoking GnuPG on the UI thread.
+pub(crate) fn validate_wire(message: &OutgoingMessage, default_from: &str) -> Result<()> {
+    let email = build_outgoing(message, default_from)?;
+    if let Some(config) = &message.openpgp {
+        config.recipient_keys(email.envelope())?;
+    }
+    Ok(())
+}
+
+/// The only wire preparation path used by SMTP, sendmail and JMAP submission.
+pub(crate) fn prepare_wire(
+    message: &OutgoingMessage,
+    default_from: &str,
+) -> Result<(Message, Vec<u8>)> {
+    let email = build_outgoing(message, default_from)?;
+    let mut raw = email.formatted();
+    if let Some(config) = &message.openpgp {
+        raw = crate::openpgp::encrypt(&raw, email.envelope(), config)?;
+    }
+    Ok((email, raw))
+}
+
 /// Construct an unsent RFC 5322 message for the user's Drafts folder.
 /// Unlike SMTP mail, a draft can have incomplete/empty recipients. Lettre
 /// requires an SMTP envelope recipient, so we use the sender ONLY in a
@@ -546,6 +569,10 @@ pub fn build_outgoing(message: &OutgoingMessage, default_from: &str) -> Result<M
 /// The original To/Cc/Bcc strings are stored exclusively in the saved draft.
 /// The returned bytes must never be submitted to SMTP directly.
 pub fn build_draft(message: &OutgoingMessage, default_from: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        message.openpgp.is_none(),
+        "OpenPGP drafts must remain local"
+    );
     let sender = if message.from.trim().is_empty() {
         default_from
     } else {

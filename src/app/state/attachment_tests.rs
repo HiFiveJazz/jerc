@@ -628,6 +628,7 @@ fn picker_attached_files_are_encoded_as_mime_parts() {
         in_reply_to: None,
         references: Vec::new(),
         forwarded_raw: None,
+        openpgp: None,
     };
     let raw = crate::outgoing::build_outgoing(&message, "sender@example.com")
         .unwrap()

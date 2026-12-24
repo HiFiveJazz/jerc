@@ -79,6 +79,7 @@ impl Composer {
             subject: String::new(),
             body: String::new(),
             reply_wrap: false,
+            require_openpgp: false,
             field: ComposeField::To,
             mode: ComposeMode::Insert,
             cursor: 0,
@@ -148,6 +149,10 @@ impl Composer {
         let summary =
             crate::mail::parse_summary(id.clone(), &raw, raw.len() as u64, MessageFlags::empty())?;
         let body = crate::mail::parse_body_compact(id, &raw)?;
+        anyhow::ensure!(
+            !body.openpgp,
+            "encrypted server draft cannot be edited; recover your local draft instead"
+        );
         let mut composer = Self::new();
         composer.to = recipients_in!(parsed.to());
         composer.cc = recipients_in!(parsed.cc());
@@ -175,6 +180,7 @@ impl Composer {
     }
 
     pub(super) fn reply(message: &MessageSummary, body: Option<&MessageBody>, quote: bool) -> Self {
+        let require_openpgp = body.is_some_and(|body| body.openpgp);
         let subject = reply_subject(&message.subject);
         let mut references = message.references.to_vec();
         if let Some(id) = &message.message_id
@@ -230,6 +236,7 @@ impl Composer {
             subject,
             body,
             reply_wrap: true,
+            require_openpgp,
             field: ComposeField::Body,
             cursor,
             in_reply_to: message.message_id.clone(),
@@ -249,12 +256,32 @@ impl Composer {
         intent: ComposeIntent,
         own_addresses: &[String],
     ) -> anyhow::Result<Self> {
+        // Decrypt only on this explicit composition action. Keep the
+        // original routing headers for recipient selection and attribution;
+        // neither the outer From nor a signature is assumed authenticated.
+        let inner = crate::openpgp::decrypt(&raw)?;
+        let encrypted = inner.is_some();
         match intent {
-            ComposeIntent::Forward => Self::forward(message, raw),
+            ComposeIntent::Forward => {
+                let mut composer = if let Some(inner) = inner {
+                    let attribution = forward_attribution(&raw)?;
+                    Self::forward_with_attribution(message, inner, attribution)?
+                } else {
+                    Self::forward(message, raw)?
+                };
+                composer.require_openpgp = encrypted;
+                Ok(composer)
+            }
             ComposeIntent::Reply { quote, audience } => {
                 let targets = reply_recipients(&raw, audience, own_addresses)?;
-                let body = crate::mail::parse_body_compact(id, &raw)?;
+                let mut body =
+                    crate::mail::parse_body_compact(id, inner.as_deref().unwrap_or(&raw))?;
+                if encrypted {
+                    anyhow::ensure!(!body.openpgp, "nested OpenPGP encryption is unsupported");
+                    crate::mail::restrict_decrypted_body(&mut body);
+                }
                 let mut composer = Self::reply(message, Some(&body), quote);
+                composer.require_openpgp = encrypted;
                 composer.to = targets.to;
                 composer.cc = targets.cc;
                 Ok(composer)
@@ -263,9 +290,23 @@ impl Composer {
     }
 
     pub(crate) fn forward(message: &MessageSummary, raw: Vec<u8>) -> anyhow::Result<Self> {
+        let attribution = forward_attribution(&raw)?;
+        Self::forward_with_attribution(message, raw, attribution)
+    }
+
+    fn forward_with_attribution(
+        message: &MessageSummary,
+        raw: Vec<u8>,
+        attribution: String,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !mail_parser::MessageParser::new()
+                .parse(&raw)
+                .is_some_and(|m| crate::openpgp::is_encrypted(&m)),
+            "nested OpenPGP encryption is unsupported"
+        );
         let parts = crate::outgoing::inline_forward_body(&raw)?;
         let subject = forward_subject(&message.subject);
-        let attribution = forward_attribution(&raw)?;
         let body = format!("\n\n{attribution}\n{}\n", parts.plain);
         Ok(Self {
             subject,

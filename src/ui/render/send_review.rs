@@ -264,6 +264,9 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
         .account()
         .map(|account| account.from.clone())
         .unwrap_or_default();
+    let encrypted = app
+        .account()
+        .is_some_and(|account| account.openpgp.is_some());
     let Some(composer) = app
         .composer
         .as_mut()
@@ -271,9 +274,13 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
     else {
         return;
     };
-    let title = match composer.send_preview.mode {
-        SendPreviewMode::Html => " Review Outgoing Email — HTML ",
-        SendPreviewMode::Plain => " Review Outgoing Email — Plain ",
+    let title = if encrypted || composer.require_openpgp {
+        " Review Outgoing Email — OpenPGP "
+    } else {
+        match composer.send_preview.mode {
+            SendPreviewMode::Html => " Review Outgoing Email — HTML ",
+            SendPreviewMode::Plain => " Review Outgoing Email — Plain ",
+        }
     };
     let mut area = send_review_area(frame.area(), 0);
     if area.height < 5 || area.width < 8 {

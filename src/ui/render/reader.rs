@@ -280,6 +280,12 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
         let mut lines = reader_header_lines(message, app.show_header_details, &theme, flag);
         if let Some(body) = account.selected_body() {
+            if body.openpgp {
+                lines.push(Line::styled(
+                    "OpenPGP decrypted · sender not verified",
+                    theme.muted(),
+                ));
+            }
             if body.attachment_count > 0 {
                 let preview = body
                     .attachment_names

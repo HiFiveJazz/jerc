@@ -280,13 +280,19 @@ impl App {
                 let review = key_digest(&format!("review-mutation:{}:{key}", account.name));
                 dismissals.insert(notices::dismissed_notice_key(&review));
                 identities.insert(review);
-                identities.insert(key_digest(&format!("queue-mutation:{}:{key}", account.name)));
+                identities.insert(key_digest(&format!(
+                    "queue-mutation:{}:{key}",
+                    account.name
+                )));
             }
             for entry in &account.outbox {
                 let review = key_digest(&format!("review-outbox:{}:{}", account.name, entry.id));
                 dismissals.insert(notices::dismissed_notice_key(&review));
                 identities.insert(review);
-                identities.insert(key_digest(&format!("queue-send:{}:{}", account.name, entry.id)));
+                identities.insert(key_digest(&format!(
+                    "queue-send:{}:{}",
+                    account.name, entry.id
+                )));
             }
         }
 

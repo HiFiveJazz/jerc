@@ -43,8 +43,7 @@ fn branch_input_does_not_consume_letters_as_confirmation_shortcuts() {
         fetch_started: None,
         scroll: 0,
     }));
-    let press =
-        |app: &mut App, code| app.handle_patch_key(KeyEvent::new(code, KeyModifiers::NONE));
+    let press = |app: &mut App, code| app.handle_patch_key(KeyEvent::new(code, KeyModifiers::NONE));
     press(&mut app, KeyCode::Char('n'));
     for ch in "linux/hal-test".chars() {
         press(&mut app, KeyCode::Char(ch));
@@ -223,8 +222,7 @@ fn quit_preserves_applied_commits_and_does_not_apply_remaining_patches() {
     )
     .unwrap();
     std::fs::write(temp.path().join("0002.eml"), raw).unwrap();
-    let GitResult::Stopped(stop) = apply_mail(repo.clone(), temp, 3, false, None).unwrap()
-    else {
+    let GitResult::Stopped(stop) = apply_mail(repo.clone(), temp, 3, false, None).unwrap() else {
         panic!("expected stopped series")
     };
     assert_eq!(stop.next, Some(2));

@@ -408,10 +408,7 @@ impl App {
                         Duration::from_secs(8),
                     )
                 } else if let Some(warning) = sent_copy_warning {
-                    StatusLine::notify_for(
-                        format!("Email sent. {warning}"),
-                        Duration::from_secs(8),
-                    )
+                    StatusLine::notify_for(format!("Email sent. {warning}"), Duration::from_secs(8))
                 } else {
                     StatusLine::notify_for("Email sent", Duration::from_secs(5))
                 };

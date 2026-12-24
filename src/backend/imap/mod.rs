@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::num::NonZeroU32;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -2471,31 +2470,7 @@ fn mailbox_to_name(mailbox: &ImapMailbox<'_>) -> String {
 }
 
 pub(super) fn run_credential_command(command: &str) -> Result<String> {
-    if let Some(secret) = crate::credentials::private_file_credential(command)? {
-        return Ok(secret);
-    }
-    #[cfg(unix)]
-    let output = Command::new("sh").arg("-c").arg(command).output();
-    #[cfg(windows)]
-    let output = Command::new("cmd").arg("/C").arg(command).output();
-    #[cfg(not(any(unix, windows)))]
-    let output = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "credential commands are unsupported on this platform",
-    ));
-
-    let output = output.context("running source_cred_cmd")?;
-    if !output.status.success() {
-        bail!("source_cred_cmd exited unsuccessfully");
-    }
-    let secret = String::from_utf8(output.stdout)
-        .context("source_cred_cmd returned non-UTF-8 output")?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned();
-    if secret.is_empty() {
-        bail!("source_cred_cmd returned an empty credential");
-    }
-    Ok(secret)
+    crate::credentials::run_credential_command(command)
 }
 
 /// MIME structure is available in the same header FETCH. A multipart/mixed

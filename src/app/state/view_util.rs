@@ -33,6 +33,60 @@ pub(super) fn open_url(url: &str) -> std::io::Result<()> {
     command.spawn().map(|_| ())
 }
 
+/// The email is data, not a trusted local HTML document. Sandbox its
+/// document with an opaque origin and block script/subresource/form loads.
+fn isolated_browser_document(html: &str) -> String {
+    let document = format!(
+        r#"<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'">{html}"#
+    );
+    let escaped = document
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        r#"<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; base-uri 'none'; form-action 'none'"><title>Jerc email preview</title><style>html,body,iframe{{margin:0;border:0;width:100%;height:100%}}</style><iframe sandbox="" referrerpolicy="no-referrer" srcdoc="{escaped}"></iframe>"#
+    )
+}
+
+pub(super) fn write_browser_preview(filename: &str, html: &str) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    anyhow::ensure!(
+        matches!(filename, "message.html" | "compose-preview.html"),
+        "invalid preview filename"
+    );
+    let directory = dirs::cache_dir()
+        .ok_or_else(|| anyhow::anyhow!("no private cache directory"))?
+        .join("jerc")
+        .join("browser");
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir: std::fs::File = open(
+            &directory,
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into();
+        anyhow::ensure!(
+            dir.metadata()?.uid() == rustix::process::geteuid().as_raw(),
+            "preview directory has the wrong owner"
+        );
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    let path = directory.join(filename);
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    file.write_all(isolated_browser_document(html).as_bytes())?;
+    file.persist(&path)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+#[path = "browser_security_tests.rs"]
+mod browser_security_tests;
+
 pub(super) fn message_view_offset(
     current_offset: usize,
     index: usize,

@@ -89,8 +89,7 @@ fn unflagged_messages_have_no_icon_and_reserved_colors_stay_visible() {
     for keyword in FlagColor::KEYWORDS {
         flags.set_color_keyword(keyword);
     }
-    let span =
-        flag_icon_span(flags, FlagIconStyle::Nerd, FlagPalette::Default, &theme).unwrap();
+    let span = flag_icon_span(flags, FlagIconStyle::Nerd, FlagPalette::Default, &theme).unwrap();
     assert_eq!(span.content.as_ref(), FLAG_ICON);
     assert_eq!(span.style.fg, theme.muted().fg);
 }

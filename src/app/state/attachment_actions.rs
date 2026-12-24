@@ -71,6 +71,7 @@ impl App {
             }
             let cache = account.raw_cache_key(&mailbox, &id);
             let request = account.worker.post(ActionKind::FetchAttachments {
+                encrypted: account.selected_body().is_some_and(|body| body.openpgp),
                 mailbox,
                 id: id.clone(),
                 cache,

@@ -244,7 +244,10 @@ fn main() -> Result<()> {
         && cli.oauth_login.is_none()
         && cli.oauth_inspect.is_none()
         && cli.oauth_probe.is_none()
-        && cli.input.as_deref().is_none_or(|arg| arg.starts_with("mailto:"))
+        && cli
+            .input
+            .as_deref()
+            .is_none_or(|arg| arg.starts_with("mailto:"))
     {
         jerc::runtime::background::launch_or_join()?
     } else {

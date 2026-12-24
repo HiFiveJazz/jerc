@@ -182,7 +182,9 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
     drop(terminal);
     drop(_terminal_guard);
     #[cfg(unix)]
-    if result.is_ok() && app.should_quit && app.background_quit_allowed
+    if result.is_ok()
+        && app.should_quit
+        && app.background_quit_allowed
         && app.has_background_mail_work()
         && let Some(session) = background_session.as_mut()
     {
@@ -569,7 +571,10 @@ fn spawn_input_thread(runtime_tx: SyncSender<RuntimeEvent>) -> InputThread {
             }
         })
         .expect("failed to spawn terminal input thread");
-    InputThread { stop, join: Some(join) }
+    InputThread {
+        stop,
+        join: Some(join),
+    }
 }
 
 /// Process the original worker's acknowledgements without rendering, polling
@@ -594,18 +599,17 @@ fn drain_mail_work(app: &mut App, rx: &Receiver<RuntimeEvent>, epoch: &AtomicU64
         if !app.has_background_mail_work() {
             break;
         }
-        let timeout = end.saturating_duration_since(Instant::now())
+        let timeout = end
+            .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(100));
         match rx.recv_timeout(timeout) {
-            Ok(event) => {
-                match unwrap_current_worker_event(event, epoch.load(Ordering::Acquire)) {
-                    Some(RuntimeEvent::Worker(event)) => app.handle_worker_event(event),
-                    Some(RuntimeEvent::ForegroundWorker { generation, event }) => {
-                        app.handle_foreground_worker_event(generation, event);
-                    }
-                    _ => {}
+            Ok(event) => match unwrap_current_worker_event(event, epoch.load(Ordering::Acquire)) {
+                Some(RuntimeEvent::Worker(event)) => app.handle_worker_event(event),
+                Some(RuntimeEvent::ForegroundWorker { generation, event }) => {
+                    app.handle_foreground_worker_event(generation, event);
                 }
-            }
+                _ => {}
+            },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }

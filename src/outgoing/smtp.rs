@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -556,8 +555,7 @@ impl SmtpSender {
 
 impl MailSender for SmtpSender {
     fn send(&mut self, message: &OutgoingMessage) -> Result<SendReceipt> {
-        let email = crate::outgoing::build_outgoing(message, &self.source.username)?;
-        let raw_message = email.formatted();
+        let (email, raw_message) = crate::outgoing::prepare_wire(message, &self.source.username)?;
         let response = if self.source.auth == SmtpAuth::OAuthBearer {
             self.send_oauthbearer(&email, &raw_message)?
         } else {
@@ -655,31 +653,7 @@ fn decode_component(raw: &str) -> Result<String> {
 }
 
 fn run_credential_command(command: &str) -> Result<String> {
-    if let Some(secret) = crate::credentials::private_file_credential(command)? {
-        return Ok(secret);
-    }
-    #[cfg(unix)]
-    let output = Command::new("sh").arg("-c").arg(command).output();
-    #[cfg(windows)]
-    let output = Command::new("cmd").arg("/C").arg(command).output();
-    #[cfg(not(any(unix, windows)))]
-    let output = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "credential commands are unsupported on this platform",
-    ));
-
-    let output = output.context("running outgoing_cred_cmd")?;
-    if !output.status.success() {
-        bail!("outgoing_cred_cmd exited unsuccessfully");
-    }
-    let secret = String::from_utf8(output.stdout)
-        .context("outgoing_cred_cmd returned non-UTF-8 output")?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned();
-    if secret.is_empty() {
-        bail!("outgoing_cred_cmd returned an empty credential");
-    }
-    Ok(secret)
+    crate::credentials::run_credential_command(command)
 }
 
 #[cfg(test)]

@@ -23,7 +23,9 @@ pub(super) fn draw_toasts(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     let mut hits = Vec::new();
     // Do not obscure the history reader itself or an open context menu.
-    if app.has_visible_toasts() && area.width >= 20 && area.height >= 6
+    if app.has_visible_toasts()
+        && area.width >= 20
+        && area.height >= 6
         && !(app.show_startup_warnings && app.notices.toast_history)
         && app.text_mouse_menu_view(area).is_none()
     {
@@ -37,7 +39,11 @@ pub(super) fn draw_toasts(frame: &mut Frame<'_>, app: &mut App) {
                 break;
             }
             let theme = app.theme();
-            let color = if toast.is_error { theme.error } else { theme.accent };
+            let color = if toast.is_error {
+                theme.error
+            } else {
+                theme.accent
+            };
             // Reset to the terminal's default background, not the theme's
             // opaque popup color. Clear still prevents mail text bleeding
             // through the toast on transparent terminal emulators.
@@ -73,8 +79,7 @@ pub(super) fn draw_toasts(frame: &mut Frame<'_>, app: &mut App) {
             );
             if hint {
                 frame.render_widget(
-                    Paragraph::new("… ! → Tab for details")
-                        .style(theme.muted().bg(Color::Reset)),
+                    Paragraph::new("… ! → Tab for details").style(theme.muted().bg(Color::Reset)),
                     Rect::new(rect.x + 2, rect.y + 1 + body_rows, body_width, 1),
                 );
             }

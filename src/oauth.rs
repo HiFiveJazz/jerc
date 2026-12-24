@@ -560,6 +560,7 @@ impl RevocationRequest {
             ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(8)))
                 .https_only(true)
+                .max_redirects(0)
                 .http_status_as_error(false)
                 .build(),
         );
@@ -587,7 +588,9 @@ fn automatic_login_hint(account: &AccountConfig) -> Option<String> {
     fn valid(value: &str) -> Option<String> {
         (!value.is_empty()
             && value.len() <= 254
-            && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace()))
+            && !value
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace()))
         .then(|| value.to_owned())
     }
 
@@ -617,11 +620,7 @@ fn automatic_login_hint(account: &AccountConfig) -> Option<String> {
             && crate::backend::ImapSource::supports(&format!("{source}://")))
     {
         // The setup wizard calls for_account before normalizing shorthand.
-        account
-            .imap_username
-            .as_deref()
-            .or(email)
-            .and_then(valid)
+        account.imap_username.as_deref().or(email).and_then(valid)
     } else {
         None
     };
@@ -644,11 +643,7 @@ fn automatic_login_hint(account: &AccountConfig) -> Option<String> {
                     | "smtp+login"
                     | "smtps+login"
             ) {
-                account
-                    .smtp_username
-                    .as_deref()
-                    .or(email)
-                    .and_then(valid)
+                account.smtp_username.as_deref().or(email).and_then(valid)
             } else {
                 None
             }
@@ -895,26 +890,14 @@ impl OAuthSettings {
 
     fn read_refresh_token_unchecked(&self) -> Result<String> {
         let path = self.token_file()?;
-        let meta = fs::symlink_metadata(&path).with_context(|| {
+        let bytes = crate::credentials::read_private(&path, 1024 * 1024)?.with_context(|| {
             format!(
                 "OAuth token missing for {:?}; run jerc --oauth-login {:?}",
                 self.account_name, self.account_name
             )
         })?;
-        if !meta.file_type().is_file() {
-            bail!("OAuth token path is not a regular file");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                bail!(
-                    "OAuth token file permissions are too permissive; use chmod 600 on your token file"
-                );
-            }
-        }
         let data: SavedToken =
-            serde_json::from_slice(&fs::read(path)?).context("decoding saved OAuth credentials")?;
+            serde_json::from_slice(&bytes).context("decoding saved OAuth credentials")?;
         if data.provider != self.provider
             || data.client_id != self.client_id
             || data.refresh_token.is_empty()
@@ -1077,6 +1060,7 @@ impl OAuthSettings {
             ureq::Agent::config_builder()
                 .timeout_global(Some(HTTP_TIMEOUT))
                 .https_only(true)
+                .max_redirects(0)
                 .http_status_as_error(false)
                 .build(),
         );
@@ -1087,7 +1071,14 @@ impl OAuthSettings {
             .map_err(|_| anyhow!("OAuth token request failed (network/TLS error)"))?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let failure: OAuthFailure = response.body_mut().read_json().unwrap_or_default();
+            let failure: OAuthFailure = response
+                .body_mut()
+                .with_config()
+                .limit(1024 * 1024)
+                .read_to_vec()
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
             let message = safe_oauth_failure(status, &failure);
             if self.provider == "google" && status == 400 {
                 bail!(
@@ -1096,10 +1087,14 @@ impl OAuthSettings {
             }
             bail!("{message}");
         }
-        let token: TokenReply = response
+        let bytes = response
             .body_mut()
-            .read_json()
-            .context("decoding OAuth token response")?;
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_vec()
+            .map_err(|_| anyhow!("reading OAuth token response"))?;
+        let token: TokenReply =
+            serde_json::from_slice(&bytes).map_err(|_| anyhow!("decoding OAuth token response"))?;
         if token.access_token.is_empty() {
             bail!("OAuth token endpoint returned no access token");
         }
@@ -1399,6 +1394,7 @@ impl OAuthSettings {
             ureq::Agent::config_builder()
                 .timeout_global(Some(HTTP_TIMEOUT))
                 .https_only(true)
+                .max_redirects(0)
                 .http_status_as_error(false)
                 .build(),
         );

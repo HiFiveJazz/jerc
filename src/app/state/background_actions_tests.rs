@@ -1,6 +1,6 @@
 use super::*;
-use crate::outgoing::outbox::{QueuedSend, SendState, Store};
 use crate::app::Command;
+use crate::outgoing::outbox::{QueuedSend, SendState, Store};
 
 fn fixture() -> (tempfile::TempDir, App) {
     let (root, mut app) = super::super::test_support::local_account_fixture();
@@ -30,11 +30,14 @@ fn normal_quit_needs_no_background_process() {
 #[test]
 fn quit_with_posted_seen_request_leaves_original_worker_to_drain() {
     let (root, mut app) = fixture();
-    let request = app.accounts[0].worker.post(ActionKind::SetSeen {
-        mailbox: "INBOX".into(),
-        id: MessageId("test-message".into()),
-        seen: true,
-    }).unwrap();
+    let request = app.accounts[0]
+        .worker
+        .post(ActionKind::SetSeen {
+            mailbox: "INBOX".into(),
+            id: MessageId("test-message".into()),
+            seen: true,
+        })
+        .unwrap();
     app.handle_command(Command::Quit);
     assert!(app.should_quit);
     assert!(app.has_background_mail_work());
@@ -65,7 +68,10 @@ fn quit_during_send_grace_persists_message_but_does_not_send_early() {
     assert!(app.accounts[0].inflight_outbox.is_empty());
     let stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.path().join("outbox.json")).unwrap()).unwrap();
-    assert_eq!(stored["messages"][0]["message"]["body"], "Keep the exact message");
+    assert_eq!(
+        stored["messages"][0]["message"]["body"],
+        "Keep the exact message"
+    );
     assert!(stored["messages"][0]["not_before_ms"].as_u64().is_some());
 }
 
@@ -73,7 +79,9 @@ fn quit_during_send_grace_persists_message_but_does_not_send_early() {
 fn interrupted_submitted_send_is_needs_review_not_queued_for_retry() {
     let (root, mut app) = fixture();
     let composer = composer();
-    let message = super::super::compose_util::outgoing_from_composer(&composer, &app.accounts[0].from).unwrap();
+    let message =
+        super::super::compose_util::outgoing_from_composer(&composer, &app.accounts[0].from)
+            .unwrap();
     app.pending_send_recovery = Some(QueuedSend::new(message, None, None, None).unwrap());
     app.pending_send = Some((0, 81));
     app.detached_send = Some(DetachedSend {

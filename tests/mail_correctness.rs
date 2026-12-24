@@ -16,6 +16,7 @@ fn draft() -> OutgoingMessage {
         in_reply_to: None,
         references: vec![],
         forwarded_raw: None,
+        openpgp: None,
         attachments: vec![],
         custom_headers: vec![],
     }

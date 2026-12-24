@@ -45,6 +45,7 @@ pub(super) fn outgoing_from_composer(
         in_reply_to: composer.in_reply_to.clone(),
         references: composer.references.clone(),
         forwarded_raw: None,
+        openpgp: None,
     })
 }
 
@@ -81,8 +82,22 @@ pub(super) fn load_compose_attachments(
 }
 
 pub(super) fn load_compose_file(path: &Path) -> anyhow::Result<OutgoingAttachment> {
-    let metadata = std::fs::metadata(path)?;
-    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+    use std::io::Read;
+    const MAX_FILE: u64 = 16 * 1024 * 1024;
+    #[cfg(unix)]
+    let file: std::fs::File = {
+        use rustix::fs::{Mode, OFlags, open};
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into()
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE {
         anyhow::bail!(
             "attachment must be a file of at most 16 MiB: {}",
             path.display()
@@ -126,9 +141,15 @@ pub(super) fn load_compose_file(path: &Path) -> anyhow::Result<OutgoingAttachmen
             _ => "application/octet-stream",
         }
     };
+    let mut data = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut data)?;
+    anyhow::ensure!(
+        data.len() as u64 <= MAX_FILE,
+        "attachment exceeds the 16 MiB size limit"
+    );
     Ok(OutgoingAttachment {
         filename,
         content_type: content_type.to_owned(),
-        data: std::fs::read(path)?,
+        data,
     })
 }

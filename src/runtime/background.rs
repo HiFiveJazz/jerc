@@ -2,9 +2,9 @@
 //!
 //! Re-exec before starting any workers; never fork a multithreaded TLS process.
 //! The child owns the terminal and all workers for the entire session.
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -22,7 +22,23 @@ const REOPEN_REQUEST: &str = "mail-session-reopen";
 pub struct Session {
     control: UnixStream,
     // Hold until after App (and its cache writer threads) has been dropped.
-    _lease: File,
+    _lease: SessionLease,
+}
+
+// A subprocess may briefly inherit the locked descriptor between fork and
+// exec, even with CLOEXEC. Explicitly unlock when the journal owner finishes
+// instead of waiting for all copies of the descriptor to close.
+#[derive(Debug)]
+struct SessionLease(File);
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        while self
+            .0
+            .unlock()
+            .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {}
+    }
 }
 
 /// Only called for an interactive persistent-mail session, before any worker
@@ -31,15 +47,15 @@ pub fn launch_or_join() -> Result<Option<Session>> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return Ok(None);
     }
-    if let (Some(path), Ok(parent)) = (
-        std::env::var_os(SOCKET_ENV),
-        std::env::var(PARENT_ENV),
-    ) && rustix::process::getppid()
-        .is_some_and(|pid| pid.as_raw_pid().to_string() == parent)
+    if let (Some(path), Ok(parent)) = (std::env::var_os(SOCKET_ENV), std::env::var(PARENT_ENV))
+        && rustix::process::getppid().is_some_and(|pid| pid.as_raw_pid().to_string() == parent)
     {
         let control = UnixStream::connect(path).context("connecting Jerc launcher")?;
         let lease = acquire_lease()?;
-        return Ok(Some(Session { control, _lease: lease }));
+        return Ok(Some(Session {
+            control,
+            _lease: lease,
+        }));
     }
 
     // A private directory is also a capability: other users cannot connect.
@@ -87,40 +103,61 @@ pub fn launch_or_join() -> Result<Option<Session>> {
 /// Use a stable private lock, not a PID file: crash/kill automatically releases
 /// it. The lock spans all configured accounts because outbox and undo files
 /// can be shared even across different configuration files.
-fn acquire_lease() -> Result<File> {
+fn acquire_lease() -> Result<SessionLease> {
     let root = dirs::data_local_dir()
         .context("cannot locate Jerc local data directory")?
         .join("jerc");
     acquire_lease_at(&root, SESSION_WAIT)
 }
 
-fn acquire_lease_at(root: &std::path::Path, wait: Duration) -> Result<File> {
+fn acquire_lease_at(root: &std::path::Path, wait: Duration) -> Result<SessionLease> {
     fs::create_dir_all(root)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(root.join("mail-session.lock"))?;
+    use rustix::fs::{Mode, OFlags, open};
+    // Protect the session lease from symlink/FIFO substitution. Validate the
+    // opened root before tightening its mode, never chmod through a symlink.
+    let directory: File = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    anyhow::ensure!(
+        directory.metadata()?.uid() == rustix::process::geteuid().as_raw(),
+        "Jerc data directory has the wrong owner"
+    );
+    directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    let file: File = open(
+        root.join("mail-session.lock"),
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )?
+    .into();
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0,
+        "Jerc session lock must be a private regular file"
+    );
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => {
                 let _ = fs::remove_file(root.join(REOPEN_REQUEST));
-                return Ok(file);
+                return Ok(SessionLease(file));
             }
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 // Ask a draining session to yield once its submitted writes
                 // have finished. The journal lock is still the authority.
                 if !recent_reopen_request(root) {
-                    let _ = OpenOptions::new().create(true).truncate(true).write(true)
-                        .mode(0o600).open(root.join(REOPEN_REQUEST));
+                    let _ = write_marker(&root.join(REOPEN_REQUEST));
                 }
                 thread::sleep(Duration::from_millis(50));
             }
             Err(fs::TryLockError::WouldBlock) => {
-                anyhow::bail!("Another Jerc session is active or finishing mail changes. Try again shortly.");
+                anyhow::bail!(
+                    "Another Jerc session is active or finishing mail changes. Try again shortly."
+                );
             }
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -136,8 +173,7 @@ fn recent_reopen_request(root: &std::path::Path) -> bool {
 }
 
 pub(crate) fn reopen_requested() -> bool {
-    dirs::data_local_dir()
-        .is_some_and(|root| recent_reopen_request(&root.join("jerc")))
+    dirs::data_local_dir().is_some_and(|root| recent_reopen_request(&root.join("jerc")))
 }
 
 impl Session {
@@ -155,16 +191,31 @@ impl Session {
     }
 }
 
+// Atomic replacement doesn't follow an existing symlink or truncate a
+// hard-linked unrelated file. The marker has no sensitive contents.
+fn write_marker(path: &std::path::Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing marker directory"))?;
+    let file = tempfile::NamedTempFile::new_in(parent)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn interrupted_notice_path() -> Option<std::path::PathBuf> {
-    Some(dirs::data_local_dir()?.join("jerc").join("background-interrupted"))
+    Some(
+        dirs::data_local_dir()?
+            .join("jerc")
+            .join("background-interrupted"),
+    )
 }
 
 /// Do not silently present an unacknowledged non-journaled write as complete.
 /// No message content, identifiers, credentials or server errors are stored.
 pub(crate) fn record_interrupted_drain() {
     if let Some(path) = interrupted_notice_path() {
-        let _ = OpenOptions::new().create(true).truncate(true).write(true)
-            .mode(0o600).open(path).and_then(|file| file.sync_all());
+        let _ = write_marker(&path);
     }
 }
 

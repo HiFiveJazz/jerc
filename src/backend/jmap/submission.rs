@@ -176,6 +176,7 @@ fn submission_result(reply: Value, account: &str, email: &str, keep: bool) -> Re
 
 struct PreparedSubmission {
     email: lettre::Message,
+    raw: Vec<u8>,
     identity: String,
     drafts: String,
     targets: HashSet<String>,
@@ -237,7 +238,7 @@ impl JmapBackend {
         sent_mailbox: Option<&str>,
         copy_to: Option<&[String]>,
     ) -> Result<PreparedSubmission> {
-        let email = crate::outgoing::build_outgoing(message, self.source.username())?;
+        let (email, raw) = crate::outgoing::prepare_wire(message, self.source.username())?;
         let from = email
             .envelope()
             .from()
@@ -286,6 +287,7 @@ impl JmapBackend {
         }
         Ok(PreparedSubmission {
             email,
+            raw,
             identity,
             drafts,
             targets,
@@ -313,6 +315,7 @@ impl JmapBackend {
         }
         let PreparedSubmission {
             email,
+            raw,
             identity,
             drafts,
             targets,
@@ -322,7 +325,6 @@ impl JmapBackend {
             .prepare_submission(message, sent_mailbox, copy_to)
             .map_err(before_submission)?;
         let envelope = submission_envelope(&email)?;
-        let raw = email.formatted();
         // No existing server draft is ever submitted/deleted speculatively.
         // The composer retires the original draft only after acceptance.
         let email_id = self
@@ -339,10 +341,12 @@ impl JmapBackend {
             sent_mailbox: sent,
             affected_mailboxes: affected,
             sent_copy_saved: filed && !targets.is_empty(),
-            sent_copy_warning: (!filed).then(|| if targets.is_empty() {
-                "Could not confirm removal of the temporary draft; check Drafts".to_owned()
-            } else {
-                "Could not confirm the Sent copy; check Drafts and Sent".to_owned()
+            sent_copy_warning: (!filed).then(|| {
+                if targets.is_empty() {
+                    "Could not confirm removal of the temporary draft; check Drafts".to_owned()
+                } else {
+                    "Could not confirm the Sent copy; check Drafts and Sent".to_owned()
+                }
             }),
         }))
     }

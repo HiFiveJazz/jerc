@@ -2,8 +2,7 @@ use super::*;
 #[test]
 fn gmail_label_snapshot_requires_complete_uid_identity_and_preserves_quoted_labels() {
     let requested = HashSet::from([4]);
-    let lines =
-        [r#"* 1 FETCH (UID 4 X-GM-MSGID 99 X-GM-LABELS (\Inbox "Work (2026)" Project))"#];
+    let lines = [r#"* 1 FETCH (UID 4 X-GM-MSGID 99 X-GM-LABELS (\Inbox "Work (2026)" Project))"#];
     assert_eq!(
         gmail_label_snapshot(&lines, &requested).unwrap(),
         vec![(

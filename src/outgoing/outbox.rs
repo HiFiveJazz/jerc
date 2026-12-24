@@ -3,7 +3,6 @@
 //! A submitted SMTP operation is intentionally NOT retried after an ambiguous
 //! failure; the relay may have accepted DATA before the connection dropped.
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -44,7 +43,9 @@ impl QueuedSend {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let remaining = self.not_before_ms.map_or(0, |due| u128::from(due).saturating_sub(now));
+        let remaining = self
+            .not_before_ms
+            .map_or(0, |due| u128::from(due).saturating_sub(now));
         std::time::Duration::from_millis(remaining.min(u128::from(u64::MAX)) as u64)
     }
 
@@ -157,23 +158,9 @@ impl Store {
     }
 
     fn read(&self) -> Result<Vec<QueuedSend>> {
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error).context("inspecting outbox"),
+        let Some(bytes) = crate::credentials::read_private(&self.path, MAX_OUTBOX_BYTES)? else {
+            return Ok(Vec::new());
         };
-        if !metadata.file_type().is_file() || metadata.len() > MAX_OUTBOX_BYTES {
-            return Err(anyhow!(
-                "outbox is not a regular file or exceeds the size limit"
-            ));
-        }
-        let mut bytes = Vec::new();
-        File::open(&self.path)?
-            .take(MAX_OUTBOX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_OUTBOX_BYTES {
-            return Err(anyhow!("outbox exceeds the size limit"));
-        }
         let stored: FileFormat = serde_json::from_slice(&bytes).context("decoding outbox")?;
         if stored.version != VERSION || stored.messages.len() > MAX_MESSAGES {
             return Err(anyhow!("unsupported outbox version or queue size"));

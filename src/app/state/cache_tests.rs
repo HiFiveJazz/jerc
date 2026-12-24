@@ -1,5 +1,5 @@
-use super::*;
 use super::test_support::local_account_fixture;
+use super::*;
 
 #[test]
 fn nearby_previews_favor_direction_with_bounded_normal_and_fast_windows() {
@@ -64,6 +64,7 @@ fn preview_size_budget_accounts_for_decoded_html_and_plain_text() {
             }],
         }])),
         html_renderer: None,
+        openpgp: false,
         html_render_width: 80,
         attachment_count: 0,
         attachment_names: Vec::new(),

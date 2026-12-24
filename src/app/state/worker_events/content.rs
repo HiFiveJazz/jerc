@@ -47,6 +47,9 @@ impl App {
                 Self::pump_mailbox_status(account);
             }
             WorkerEventKind::BodyPrefetched { mailbox, body } => {
+                if body.openpgp {
+                    return;
+                }
                 // The background connection can finish after a folder change,
                 // UIDVALIDITY reset, expunge, or account switch. Never apply a
                 // body unless it still belongs to the verified visible folder.

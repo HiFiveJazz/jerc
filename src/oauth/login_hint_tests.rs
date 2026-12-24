@@ -51,9 +51,10 @@ fn assert_hint(account: &AccountConfig, expected: Option<&str>) {
         hints,
         expected.into_iter().map(str::to_owned).collect::<Vec<_>>()
     );
-    assert!(url.query_pairs().any(|(key, value)| {
-        key == "code_challenge_method" && value == "S256"
-    }));
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| { key == "code_challenge_method" && value == "S256" })
+    );
 }
 
 #[test]
@@ -153,8 +154,8 @@ fn missing_or_invalid_derived_identity_is_not_sent_as_a_hint() {
 
 fn microsoft_wizard() -> crate::setup::SetupWizard {
     use crate::setup::{
-        AUTH_METHOD, CLIENT_ID, EMAIL, IMAP_HOST, IMAP_LOGIN, IMAP_PORT, NAME, PROVIDER,
-        SMTP_HOST, SMTP_PORT, SetupWizard,
+        AUTH_METHOD, CLIENT_ID, EMAIL, IMAP_HOST, IMAP_LOGIN, IMAP_PORT, NAME, PROVIDER, SMTP_HOST,
+        SMTP_PORT, SetupWizard,
     };
     let mut wizard = SetupWizard::new(true);
     wizard.fields[EMAIL] = "alias@example.edu".into();
@@ -245,9 +246,11 @@ fn first_run_global_opt_out_is_read_again_on_each_login_attempt() {
         let config = Config::load_or_empty(Some(&path)).unwrap();
         assert!(config.accounts.is_empty());
         assert!(config.disable_login_hints);
-        assert!(Config::load_preferences_only(Some(&path))
-            .unwrap()
-            .disable_login_hints);
+        assert!(
+            Config::load_preferences_only(Some(&path))
+                .unwrap()
+                .disable_login_hints
+        );
         let (provisional, duplicate) = wizard.preview_account_for_login(&path).unwrap();
         assert!(!duplicate);
         assert_hint(&provisional, None);

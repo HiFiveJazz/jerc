@@ -94,6 +94,7 @@ impl App {
                     from: crate::outgoing::sender_from_account(config),
                     outgoing_configured: config.outgoing.is_some(),
                     copy_to: config.copy_to.clone(),
+                    openpgp: config.openpgp.clone(),
                     capabilities: None,
                     mailboxes: snapshot
                         .mailboxes

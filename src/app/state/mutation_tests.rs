@@ -1,5 +1,5 @@
-use super::*;
 use super::test_support::{bulk_seen_fixture, local_account_fixture};
+use super::*;
 
 #[test]
 fn offline_flag_is_visible_and_quit_keeps_durable_intent() {

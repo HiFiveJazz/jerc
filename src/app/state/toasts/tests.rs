@@ -75,7 +75,11 @@ fn history_and_visible_cards_are_bounded_and_informational_alerts_do_not_evict_e
     state.refresh(&StatusLine::notify("Message sent"), now);
     assert!(state.history.back().unwrap().deadline.is_none());
     assert_eq!(
-        state.history.iter().filter(|toast| toast.deadline.is_some()).count(),
+        state
+            .history
+            .iter()
+            .filter(|toast| toast.deadline.is_some())
+            .count(),
         VISIBLE_LIMIT
     );
     for n in 0..HISTORY_LIMIT * 2 {
@@ -83,7 +87,14 @@ fn history_and_visible_cards_are_bounded_and_informational_alerts_do_not_evict_e
     }
     assert_eq!(state.history.len(), HISTORY_LIMIT);
     assert!(state.history.back().unwrap().text.starts_with("info "));
-    assert!(state.history.iter().filter(|toast| toast.deadline.is_some()).count() <= VISIBLE_LIMIT);
+    assert!(
+        state
+            .history
+            .iter()
+            .filter(|toast| toast.deadline.is_some())
+            .count()
+            <= VISIBLE_LIMIT
+    );
 }
 
 #[test]

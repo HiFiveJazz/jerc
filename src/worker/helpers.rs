@@ -61,15 +61,45 @@ pub(super) fn fetch_compose_raw(
     raw
 }
 
+/// Use the normal fast body path first; only an explicitly selected encrypted
+/// body causes a raw fetch and GnuPG operation. Never persist the plaintext.
+pub(super) fn fetch_selected_body(
+    backend: &mut dyn MailBackend,
+    mailbox: &str,
+    id: &MessageId,
+    size_hint: Option<u64>,
+) -> anyhow::Result<MessageBody> {
+    let body = backend.fetch_body_sized(mailbox, id, size_hint)?;
+    if !body.openpgp {
+        return Ok(body);
+    }
+    let raw = backend.fetch_raw(mailbox, id)?;
+    let inner = crate::openpgp::decrypt(&raw)?
+        .ok_or_else(|| anyhow::anyhow!("OpenPGP MIME changed during fetch"))?;
+    let mut body = crate::mail::parse_body_compact(id.clone(), &inner)?;
+    anyhow::ensure!(!body.openpgp, "nested OpenPGP encryption is unsupported");
+    crate::mail::restrict_decrypted_body(&mut body);
+    Ok(body)
+}
+
+pub(super) fn reader_attachments(raw: &[u8]) -> anyhow::Result<Vec<OutgoingAttachment>> {
+    if let Some(inner) = crate::openpgp::decrypt(raw)? {
+        crate::mail::extract_attachments(&inner)
+    } else {
+        crate::mail::extract_attachments(raw)
+    }
+}
+
 pub(super) fn attachment_event(
     backend: &mut dyn MailBackend,
     mailbox: &str,
     id: &MessageId,
     cache: Option<&(PathBuf, CacheIdentity)>,
+    encrypted: bool,
 ) -> anyhow::Result<WorkerEventKind> {
     if let Some((dir, identity)) = cache
         && let Some(raw) = (RawStore { dir: dir.clone() }).read(mailbox, identity, id)
-        && let Ok(attachments) = crate::mail::extract_attachments(&raw)
+        && let Ok(attachments) = reader_attachments(&raw)
     {
         return Ok(WorkerEventKind::AttachmentsLoaded {
             mailbox: mailbox.to_owned(),
@@ -77,7 +107,13 @@ pub(super) fn attachment_event(
             attachments,
         });
     }
-    if let Some(attachments) = backend.list_native_attachments(mailbox, id)? {
+    if !encrypted
+        && let Some(attachments) = backend.list_native_attachments(mailbox, id)?
+        && !attachments.iter().any(|file| {
+            file.content_type
+                .eq_ignore_ascii_case("application/pgp-encrypted")
+        })
+    {
         return Ok(WorkerEventKind::RemoteAttachmentsListed {
             mailbox: mailbox.to_owned(),
             id: id.clone(),
@@ -206,7 +242,7 @@ pub(super) fn fetch_attachments(
 ) -> anyhow::Result<Vec<OutgoingAttachment>> {
     if let Some((dir, validity)) = cache
         && let Some(raw) = (RawStore { dir: dir.clone() }).read(mailbox, validity, id)
-        && let Ok(attachments) = crate::mail::extract_attachments(&raw)
+        && let Ok(attachments) = reader_attachments(&raw)
     {
         crate::perf::record("attachment_raw_disk_hit", None, Duration::ZERO, true);
         return Ok(attachments);
@@ -215,7 +251,7 @@ pub(super) fn fetch_attachments(
     let raw = backend.fetch_raw(mailbox, id)?;
     // Don't store corrupt raw MIME. A successful fetch and extraction can be
     // cached for future restarts, including when offline.
-    let attachments = crate::mail::extract_attachments(&raw)?;
+    let attachments = reader_attachments(&raw)?;
     if let Some((dir, validity)) = cache {
         let _ = (RawStore { dir: dir.clone() }).write(mailbox, validity, id, &raw);
     }

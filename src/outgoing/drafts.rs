@@ -20,6 +20,10 @@ pub fn save_draft(root: &Path, account: &str, draft: &Composer) -> Result<()> {
     fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let path = path_for(root, account);
     let bytes = serde_json::to_vec(draft).context("serializing postponed draft")?;
+    anyhow::ensure!(
+        bytes.len() <= 64 * 1024 * 1024,
+        "postponed draft exceeds size limit"
+    );
     // A fresh, private temporary file prevents a stale `.tmp` file (or a
     // symlink planted at that path) from clobbering a previous recovery copy.
     // Persist is an atomic rename on the same filesystem.
@@ -36,10 +40,8 @@ pub fn save_draft(root: &Path, account: &str, draft: &Composer) -> Result<()> {
 
 pub fn load_draft(root: &Path, account: &str) -> Result<Option<Composer>> {
     let path = path_for(root, account);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("reading postponed draft"),
+    let Some(bytes) = crate::credentials::read_private(&path, 64 * 1024 * 1024)? else {
+        return Ok(None);
     };
     let mut draft: Composer = serde_json::from_slice(&bytes).context("decoding postponed draft")?;
     draft.sending = false;

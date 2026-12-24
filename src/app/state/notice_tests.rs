@@ -217,6 +217,7 @@ fn offline_outbox_notice_clears_only_after_confirmed_send() {
         in_reply_to: None,
         references: vec![],
         forwarded_raw: None,
+        openpgp: None,
     };
     let entry = QueuedSend::new(message, None, None, None).unwrap();
     let id = entry.id.clone();
@@ -285,6 +286,7 @@ fn completed_journal_checkpoint_retry_preserves_unresolved_work_and_never_posts(
                 in_reply_to: None,
                 references: vec![],
                 forwarded_raw: None,
+                openpgp: None,
             },
             None,
             None,
@@ -309,14 +311,21 @@ fn completed_journal_checkpoint_retry_preserves_unresolved_work_and_never_posts(
     store.save(&account.outbox).unwrap();
     account.cache_writer = Some(writer);
     account.outbox_store = Some(store);
-    account.inflight_deferred_mutations.insert(42, completed_mutation);
-    account.inflight_outbox.insert(43, completed_send.id.clone());
+    account
+        .inflight_deferred_mutations
+        .insert(42, completed_mutation);
+    account
+        .inflight_outbox
+        .insert(43, completed_send.id.clone());
 
     // Keep the original durable images and deterministically fail atomic
     // replacement on every platform, independent of user privileges.
     let mutation_backup = mutation_path.with_extension("bak");
     let outbox_backup = outbox_path.with_extension("bak");
-    for (path, backup) in [(&mutation_path, &mutation_backup), (&outbox_path, &outbox_backup)] {
+    for (path, backup) in [
+        (&mutation_path, &mutation_backup),
+        (&outbox_path, &outbox_backup),
+    ] {
         std::fs::rename(path, backup).unwrap();
         std::fs::create_dir(path).unwrap();
     }
@@ -328,13 +337,24 @@ fn completed_journal_checkpoint_retry_preserves_unresolved_work_and_never_posts(
     );
     assert!(app.accounts[0].mutation_checkpoint_error.is_some());
     assert!(app.accounts[0].outbox_checkpoint_error.is_some());
-    assert_eq!(app.accounts[0].deferred_mutations, vec![uncertain_mutation.clone()]);
+    assert_eq!(
+        app.accounts[0].deferred_mutations,
+        vec![uncertain_mutation.clone()]
+    );
     assert_eq!(app.accounts[0].outbox.len(), 1);
     assert_eq!(app.accounts[0].outbox[0].id, uncertain_send.id);
     assert!(app.accounts[0].inflight_deferred_mutations.is_empty());
     assert!(app.accounts[0].inflight_outbox.is_empty());
-    assert!(app.all_warnings().iter().any(|warning| warning.contains("journal checkpoint failed")));
-    assert!(app.all_warnings().iter().any(|warning| warning.contains("Outbox checkpoint failed")));
+    assert!(
+        app.all_warnings()
+            .iter()
+            .any(|warning| warning.contains("journal checkpoint failed"))
+    );
+    assert!(
+        app.all_warnings()
+            .iter()
+            .any(|warning| warning.contains("Outbox checkpoint failed"))
+    );
 
     // Repeated local checkpoint failure must not erase unresolved entries,
     // resurrect completed entries in memory, or enqueue a network request.
@@ -344,7 +364,10 @@ fn completed_journal_checkpoint_retry_preserves_unresolved_work_and_never_posts(
     assert!(app.accounts[0].inflight_deferred_mutations.is_empty());
     assert!(app.accounts[0].inflight_outbox.is_empty());
 
-    for (path, backup) in [(&mutation_path, &mutation_backup), (&outbox_path, &outbox_backup)] {
+    for (path, backup) in [
+        (&mutation_path, &mutation_backup),
+        (&outbox_path, &outbox_backup),
+    ] {
         std::fs::remove_dir(path).unwrap();
         std::fs::rename(backup, path).unwrap();
     }
@@ -627,6 +650,7 @@ fn dismissing_uncertain_outbox_preserves_recovery_copy() {
         in_reply_to: None,
         references: vec![],
         forwarded_raw: None,
+        openpgp: None,
     };
     let mut entry = QueuedSend::new(message, None, None, None).unwrap();
     entry.state = SendState::NeedsReview;
@@ -1110,7 +1134,9 @@ fn notice_maintenance_preserves_hidden_inflight_review_and_prunes_only_resolved_
         .inflight_deferred_mutations
         .insert(42, entry.clone());
     assert!(app.prune_stale_notice_metadata());
-    let (keys, seen) = NoticeAcknowledgments::for_test(ack.clone()).read_state().unwrap();
+    let (keys, seen) = NoticeAcknowledgments::for_test(ack.clone())
+        .read_state()
+        .unwrap();
     assert!(keys.contains(&dismiss));
     assert!(keys.contains(&review_id));
     assert!(seen.contains_key(&review_id));

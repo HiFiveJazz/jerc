@@ -38,13 +38,17 @@ impl AccountState {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
-        for message in ready {
+        for mut message in ready {
+            if message.message.openpgp.is_none() {
+                message.message.openpgp = self.openpgp.clone();
+            }
             if let Some(stored) = self
                 .outbox
                 .iter_mut()
                 .find(|stored| stored.id == message.id)
             {
                 stored.state = crate::outgoing::outbox::SendState::NeedsReview;
+                stored.message.openpgp = message.message.openpgp.clone();
             }
             // Durable marker before possible SMTP submission. If sending
             // succeeds but the app crashes before the ACK, do not resend.
@@ -225,6 +229,7 @@ impl App {
     /// a draft does not send, queue, or persist it.
     pub fn open_cli_compose(&mut self, draft: crate::runtime::StartupCompose) {
         let mut composer = Composer::new();
+        composer.require_openpgp = self.account().is_some_and(|a| a.openpgp.is_some());
         composer.to = draft.to;
         composer.cc = draft.cc;
         composer.bcc = draft.bcc;
@@ -260,7 +265,9 @@ impl App {
             );
             return;
         }
-        self.composer = Some(Composer::new());
+        let mut composer = Composer::new();
+        composer.require_openpgp = account.openpgp.is_some();
+        self.composer = Some(composer);
         self.pending_compose = None;
         self.pending_draft = None;
         self.resumed_draft_account = None;
@@ -313,6 +320,16 @@ impl App {
         let Some(mailbox) = account.current_mailbox.clone() else {
             return;
         };
+        let encrypted_original = account
+            .bodies
+            .get(&summary.id)
+            .is_some_and(|body| body.openpgp);
+        if encrypted_original && account.openpgp.is_none() {
+            self.status = StatusLine::error(
+                "configure OpenPGP for this account before replying or forwarding",
+            );
+            return;
+        }
         // Keep the keystroke-to-first-frame path bounded. Large MIME text is
         // quoted by the background worker rather than formatted on the UI thread.
         let cached_body = account
@@ -343,6 +360,7 @@ impl App {
                 editor
             }
         };
+        composer.require_openpgp |= encrypted_original || account.openpgp.is_some();
         composer.original_loading = true;
         let initial_body = composer.body.clone();
         source.initial_body = initial_body.clone();
@@ -461,6 +479,7 @@ impl App {
         if !current.original_loading {
             return;
         }
+        current.require_openpgp |= prepared.require_openpgp;
         match source.intent {
             ComposeIntent::Forward => {
                 Self::append_prepared_original(
@@ -1253,6 +1272,14 @@ impl App {
         let Some(composer) = self.composer.as_ref() else {
             return;
         };
+        if composer.require_openpgp
+            || self
+                .account()
+                .is_some_and(|account| account.openpgp.is_some())
+        {
+            self.status = StatusLine::error("browser previews are disabled for OpenPGP drafts");
+            return;
+        }
         let html = match composer.outgoing_html_preview() {
             Ok(Some(html)) => html,
             Ok(None) => composer.plain_review_html(),
@@ -1262,13 +1289,7 @@ impl App {
             }
         };
         let result = (|| -> anyhow::Result<()> {
-            let directory = dirs::cache_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("jerc")
-                .join("browser");
-            std::fs::create_dir_all(&directory)?;
-            let path = directory.join("compose-preview.html");
-            std::fs::write(&path, html.as_bytes())?;
+            let path = write_browser_preview("compose-preview.html", &html)?;
             open_url(path.to_string_lossy().as_ref())?;
             Ok(())
         })();
@@ -1298,8 +1319,19 @@ impl App {
         };
         // Always write a local recovery copy first. If IMAP is offline or the
         // Drafts APPEND fails, Ctrl+N can still recover the unsent message.
+        let protected;
+        let recovery = if account.openpgp.is_some() && !composer.require_openpgp {
+            protected = {
+                let mut copy = composer.clone();
+                copy.require_openpgp = true;
+                copy
+            };
+            &protected
+        } else {
+            composer
+        };
         let result = Self::postponed_drafts_root()
-            .and_then(|root| crate::outgoing::drafts::save_draft(&root, &account.name, composer));
+            .and_then(|root| crate::outgoing::drafts::save_draft(&root, &account.name, recovery));
         if let Err(error) = result {
             self.status = StatusLine::error(format!("could not save draft: {error:#}"));
             return;
@@ -1308,9 +1340,8 @@ impl App {
             self.composer = None;
             self.pending_compose = None;
             self.resumed_draft_account = None;
-            self.status = StatusLine::notify(
-                "saved locally; original MIME still missing (Ctrl+n to resume)",
-            );
+            self.status =
+                StatusLine::notify("saved locally; original MIME still missing (Ctrl+n to resume)");
             return;
         }
         let draft_mailbox = account
@@ -1318,7 +1349,9 @@ impl App {
             .iter()
             .find(|mailbox| mailbox.role == MailboxRole::Drafts)
             .map(|mailbox| mailbox.name.clone());
-        let draft_request = if let Some(mailbox) = draft_mailbox {
+        let local_encrypted_draft = account.openpgp.is_some() || composer.require_openpgp;
+        let draft_request = if let Some(mailbox) = draft_mailbox.filter(|_| !local_encrypted_draft)
+        {
             let message = match outgoing_from_composer(composer, &account.from) {
                 Ok(message) => message,
                 Err(error) => {
@@ -1354,6 +1387,8 @@ impl App {
         self.resumed_draft_account = None;
         self.status = if draft_request.is_some() {
             StatusLine::context("saved local recovery copy; saving to Drafts folder…")
+        } else if local_encrypted_draft {
+            StatusLine::notify("OpenPGP draft saved locally only; Ctrl+n resumes")
         } else {
             StatusLine::error("saved locally only: no Drafts mailbox found; Ctrl+n resumes")
         };
@@ -1441,6 +1476,16 @@ impl App {
         if composer.sending {
             return false;
         }
+        if composer.require_openpgp
+            && self
+                .account()
+                .is_none_or(|account| account.openpgp.is_none())
+        {
+            self.status = StatusLine::error(
+                "this draft requires OpenPGP; configure encryption before sending",
+            );
+            return false;
+        }
         if composer.original_loading {
             self.status = StatusLine::error(
                 "original MIME/recipients not ready; wait for cached or verified source",
@@ -1479,7 +1524,9 @@ impl App {
 
     fn begin_send_grace(&mut self) {
         if self.detach_current_composer()
-            && !self.account_mut().is_some_and(AccountState::stage_send_undo)
+            && !self
+                .account_mut()
+                .is_some_and(AccountState::stage_send_undo)
         {
             // A full or busy undo queue must not turn confirmation into an
             // immediate send. Restore the editor without losing its contents.
@@ -1531,7 +1578,9 @@ impl App {
             if account.inflight_outbox.contains_key(&request) {
                 return Ok(());
             }
-            let mut recovery = self.pending_send_recovery.clone()
+            let mut recovery = self
+                .pending_send_recovery
+                .clone()
                 .context("submitted email has no durable recovery snapshot")?;
             recovery.state = SendState::NeedsReview;
             let id = recovery.id.clone();
@@ -1540,27 +1589,42 @@ impl App {
             return Ok(());
         }
         let Some(due) = self.send_grace_deadline() else {
-            anyhow::ensure!(self.detached_send.is_none(), "Recover your unsent email with Ctrl+n before quitting");
+            anyhow::ensure!(
+                self.detached_send.is_none(),
+                "Recover your unsent email with Ctrl+n before quitting"
+            );
             return Ok(());
         };
-        let held = self.detached_send.as_ref().context("missing staged email")?;
+        let held = self
+            .detached_send
+            .as_ref()
+            .context("missing staged email")?;
         let owner = held.account;
         let account = &self.accounts[owner];
         let composer = &held.composer;
-        let message = outgoing_from_composer(composer, &account.from)?;
-        crate::outgoing::build_outgoing(&message, &account.from)?;
-        let sent_mailbox = account.mailboxes.iter()
+        let mut message = outgoing_from_composer(composer, &account.from)?;
+        message.openpgp = account.openpgp.clone();
+        anyhow::ensure!(
+            !composer.require_openpgp || message.openpgp.is_some(),
+            "this draft requires OpenPGP; configure encryption before sending"
+        );
+        crate::outgoing::validate_wire(&message, &account.from)?;
+        let sent_mailbox = account
+            .mailboxes
+            .iter()
             .find(|mailbox| mailbox.role == MailboxRole::Sent)
             .map(|mailbox| mailbox.name.clone());
         let copy_to = crate::outgoing::sent_copy_targets(account.copy_to.as_deref());
-        let draft_source = composer.draft_source.as_ref()
+        let draft_source = composer
+            .draft_source
+            .as_ref()
             .map(|source| (source.mailbox.clone(), source.id.clone()));
         let mut queued = QueuedSend::new(message, sent_mailbox, copy_to, draft_source)?;
         queued.defer_until(due);
         self.accounts[owner].queue_outgoing(queued)?;
-        self.accounts[owner].mail_undo.retain(|entry| {
-            !matches!(entry, super::mail_undo::MailUndo::Send { .. })
-        });
+        self.accounts[owner]
+            .mail_undo
+            .retain(|entry| !matches!(entry, super::mail_undo::MailUndo::Send { .. }));
         self.detached_send = None;
         Ok(())
     }
@@ -1572,9 +1636,8 @@ impl App {
             return;
         }
         if let Err(error) = self.try_submit_detached_send(force_queue) {
-            self.status = StatusLine::error(format!(
-                "{error:#}; press Ctrl+n to restore your email"
-            ));
+            self.status =
+                StatusLine::error(format!("{error:#}; press Ctrl+n to restore your email"));
         }
     }
 
@@ -1588,8 +1651,13 @@ impl App {
             .get(owner)
             .ok_or_else(|| anyhow::anyhow!("sending account no longer available"))?;
         let composer = &held.composer;
-        let message =
+        let mut message =
             outgoing_from_composer(composer, &account.from).context("cannot prepare email")?;
+        message.openpgp = account.openpgp.clone();
+        anyhow::ensure!(
+            !composer.require_openpgp || message.openpgp.is_some(),
+            "this draft requires OpenPGP; configure encryption before sending"
+        );
         let copy_to = crate::outgoing::sent_copy_targets(account.copy_to.as_deref());
         let sent_mailbox = account
             .mailboxes
@@ -1597,7 +1665,7 @@ impl App {
             .find(|mailbox| mailbox.role == MailboxRole::Sent)
             .map(|mailbox| mailbox.name.clone());
         // Validate all headers, MIME and SMTP envelope before submission.
-        crate::outgoing::build_outgoing(&message, &account.from)
+        crate::outgoing::validate_wire(&message, &account.from)
             .context("cannot prepare outgoing email")?;
         if force_queue || account.capabilities.is_none() {
             let draft_source = composer
@@ -1620,8 +1688,12 @@ impl App {
         }
         let recovery = if self.background_quit_allowed {
             Some(crate::outgoing::outbox::QueuedSend::new(
-                message.clone(), sent_mailbox.clone(), copy_to.clone(),
-                composer.draft_source.as_ref()
+                message.clone(),
+                sent_mailbox.clone(),
+                copy_to.clone(),
+                composer
+                    .draft_source
+                    .as_ref()
                     .map(|source| (source.mailbox.clone(), source.id.clone())),
             )?)
         } else {

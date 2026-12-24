@@ -156,67 +156,111 @@ pub(super) fn run_worker(
             );
         }
         let event = match action.kind {
-            ActionKind::Connect => backend
-                .connect()
-                .map(|()| WorkerEventKind::Connected {
-                    capabilities: backend.capabilities(),
-                }),
+            ActionKind::Connect => backend.connect().map(|()| WorkerEventKind::Connected {
+                capabilities: backend.capabilities(),
+            }),
             ActionKind::ListMailboxes => backend.list_mailboxes().map(WorkerEventKind::Mailboxes),
             ActionKind::NewMailPreview { mailbox, count, id } => {
                 Ok(new_mail_preview(backend, &mailbox, count, id))
             }
             ActionKind::WatchMailboxChanged(name) => Ok(WorkerEventKind::MailboxChanged { name }),
             ActionKind::WatchAccountChanged => Ok(WorkerEventKind::AccountChanged),
-            ActionKind::MailboxStatus(name) => backend.mailbox_status(&name).map(|(total, unread)| {
-                WorkerEventKind::MailboxStatus {
+            ActionKind::MailboxStatus(name) => {
+                backend.mailbox_status(&name).map(|(total, unread)| {
+                    WorkerEventKind::MailboxStatus {
+                        name,
+                        total,
+                        unread,
+                        inbox: None,
+                    }
+                })
+            }
+            ActionKind::InboxStatus { name, previous } => backend
+                .inbox_status(&name, previous.as_ref())
+                .map(|((total, unread), inbox)| WorkerEventKind::MailboxStatus {
                     name,
                     total,
                     unread,
-                    inbox: None,
-                }
-            }),
-            ActionKind::InboxStatus { name, previous } => backend.inbox_status(&name, previous.as_ref()).map(|((total, unread), inbox)| {
-                WorkerEventKind::MailboxStatus { name, total, unread, inbox: Some(inbox) }
-            }),
-            ActionKind::OpenMailbox { name, offset, limit, hint } => {
+                    inbox: Some(inbox),
+                }),
+            ActionKind::OpenMailbox {
+                name,
+                offset,
+                limit,
+                hint,
+            } => {
                 let start = Instant::now();
-                Ok(match backend.open_mailbox_with_hint(&name, offset, limit, hint) {
-                    Ok(page) => WorkerEventKind::MailboxOpened {
-                        identity: backend.mailbox_cache_identity(&name),
-                        uid_next: backend.mailbox_uid_next(&name),
-                        name, page, elapsed_micros: start.elapsed().as_micros(),
+                Ok(
+                    match backend.open_mailbox_with_hint(&name, offset, limit, hint) {
+                        Ok(page) => WorkerEventKind::MailboxOpened {
+                            identity: backend.mailbox_cache_identity(&name),
+                            uid_next: backend.mailbox_uid_next(&name),
+                            name,
+                            page,
+                            elapsed_micros: start.elapsed().as_micros(),
+                        },
+                        Err(error) => WorkerEventKind::MailboxOpenFailed {
+                            name,
+                            error: WorkerError::from_error(error),
+                        },
                     },
-                    Err(error) => WorkerEventKind::MailboxOpenFailed {
-                        name, error: WorkerError::from_error(error),
-                    },
-                })
+                )
             }
-            ActionKind::QueryMailbox { name, view, cached_ids, offset, limit } => {
+            ActionKind::QueryMailbox {
+                name,
+                view,
+                cached_ids,
+                offset,
+                limit,
+            } => {
                 Ok(match backend.query_mailbox(&name, &view, offset, limit) {
                     Ok(page) => {
                         let mut memberships = backend.cached_thread_memberships(&cached_ids);
                         // JMAP already includes its native thread IDs in each summary.
-                        memberships.extend(page.messages.iter().filter_map(|message| Some((message.id.clone(), message.thread_id.clone()?))));
+                        memberships.extend(page.messages.iter().filter_map(|message| {
+                            Some((message.id.clone(), message.thread_id.clone()?))
+                        }));
                         WorkerEventKind::MailboxQueried {
                             identity: backend.mailbox_cache_identity(&name),
-                            name, page, memberships,
+                            name,
+                            page,
+                            memberships,
                             elapsed_micros: started.elapsed().as_micros(),
                         }
+                    }
+                    Err(error) => WorkerEventKind::MailboxOpenFailed {
+                        name,
+                        error: WorkerError::from_error(error),
                     },
-                    Err(error) => WorkerEventKind::MailboxOpenFailed { name, error: WorkerError::from_error(error) },
                 })
             }
-            ActionKind::DiscoverThread { name, view, cached_ids, limit } => Ok(discover_thread(backend, name, &view, &cached_ids, limit)),
-            ActionKind::FetchBody { mailbox, id, size_hint, html_width } => Ok(match backend.fetch_body_sized(&mailbox, &id, size_hint) {
-                Ok(mut body) => {
-                    if let Some(width) = html_width {
-                        crate::mail::layout_message_html(&mut body, width);
+            ActionKind::DiscoverThread {
+                name,
+                view,
+                cached_ids,
+                limit,
+            } => Ok(discover_thread(backend, name, &view, &cached_ids, limit)),
+            ActionKind::FetchBody {
+                mailbox,
+                id,
+                size_hint,
+                html_width,
+            } => Ok(
+                match fetch_selected_body(backend, &mailbox, &id, size_hint) {
+                    Ok(mut body) => {
+                        if let Some(width) = html_width {
+                            crate::mail::layout_message_html(&mut body, width);
+                        }
+                        WorkerEventKind::BodyLoaded(body)
                     }
-                    WorkerEventKind::BodyLoaded(body)
+                    Err(error) => WorkerEventKind::BodyLoadFailed {
+                        error: WorkerError::from_error(error),
+                    },
                 },
-                Err(error) => WorkerEventKind::BodyLoadFailed { error: WorkerError::from_error(error) },
-            }),
-            ActionKind::PrefetchBodies { .. } | ActionKind::WarmMailbox { .. } => unreachable!("prefetch requires background worker"),
+            ),
+            ActionKind::PrefetchBodies { .. } | ActionKind::WarmMailbox { .. } => {
+                unreachable!("prefetch requires background worker")
+            }
             ActionKind::FetchRawForCompose { mailbox, id, cache } => {
                 Ok(WorkerEventKind::DraftPrepared {
                     id: id.clone(),
@@ -225,43 +269,79 @@ pub(super) fn run_worker(
                         .map(Box::new)
                         .map_err(|error| format!("{error:#}")),
                 })
-            },
-            ActionKind::PrepareCompose { mailbox, id, summary, intent, own_addresses, cache, cache_only } => {
-                Ok(WorkerEventKind::ComposePrepared {
-                    id: id.clone(),
-                    result: (if cache_only {
-                        cached_compose_raw(&mailbox, &id, cache.as_ref())
-                    } else {
-                        fetch_raw_cached(backend, &mailbox, &id, cache.as_ref())
-                    })
-                        .and_then(|raw| crate::app::Composer::prepare_original(
-                            &summary, id, raw, intent, &own_addresses,
-                        ))
-                        .map(Box::new)
-                        .map_err(|error| format!("{error:#}")),
+            }
+            ActionKind::PrepareCompose {
+                mailbox,
+                id,
+                summary,
+                intent,
+                own_addresses,
+                cache,
+                cache_only,
+            } => Ok(WorkerEventKind::ComposePrepared {
+                id: id.clone(),
+                result: (if cache_only {
+                    cached_compose_raw(&mailbox, &id, cache.as_ref())
+                } else {
+                    fetch_raw_cached(backend, &mailbox, &id, cache.as_ref())
                 })
-            },
-            ActionKind::FetchAttachments { mailbox, id, cache } =>
-                attachment_event(backend, &mailbox, &id, cache.as_ref()),
-            ActionKind::RemoteAttachment { mailbox, job } => Ok(WorkerEventKind::RemoteAttachmentCompleted(
-                download_attachment_job(backend, &mailbox, job).map_err(|e| format!("{e:#}")))),
-            ActionKind::ExportRaw { mailbox, id, path, cache, cache_only, keepalive: _keepalive } =>
-                write_export_stream(&path, |output| {
-                    if let Ok(raw) = cached_compose_raw(&mailbox, &id, cache.as_ref()) {
-                        output.write_all(&raw)?;
-                        return Ok(());
-                    }
-                    if cache_only {
-                        anyhow::bail!("original MIME not cached; reconnect and retry");
-                    }
-                    backend.export_raw_into(&mailbox, &id, output)
-                }).map(|()| WorkerEventKind::MessageExported { path }),
-            ActionKind::SetFlagColor { mailbox, identity, ids, color } => {
+                .and_then(|raw| {
+                    crate::app::Composer::prepare_original(
+                        &summary,
+                        id,
+                        raw,
+                        intent,
+                        &own_addresses,
+                    )
+                })
+                .map(Box::new)
+                .map_err(|error| format!("{error:#}")),
+            }),
+            ActionKind::FetchAttachments {
+                mailbox,
+                id,
+                cache,
+                encrypted,
+            } => attachment_event(backend, &mailbox, &id, cache.as_ref(), encrypted),
+            ActionKind::RemoteAttachment { mailbox, job } => {
+                Ok(WorkerEventKind::RemoteAttachmentCompleted(
+                    download_attachment_job(backend, &mailbox, job).map_err(|e| format!("{e:#}")),
+                ))
+            }
+            ActionKind::ExportRaw {
+                mailbox,
+                id,
+                path,
+                cache,
+                cache_only,
+                keepalive: _keepalive,
+            } => write_export_stream(&path, |output| {
+                if let Ok(raw) = cached_compose_raw(&mailbox, &id, cache.as_ref()) {
+                    output.write_all(&raw)?;
+                    return Ok(());
+                }
+                if cache_only {
+                    anyhow::bail!("original MIME not cached; reconnect and retry");
+                }
+                backend.export_raw_into(&mailbox, &id, output)
+            })
+            .map(|()| WorkerEventKind::MessageExported { path }),
+            ActionKind::SetFlagColor {
+                mailbox,
+                identity,
+                ids,
+                color,
+            } => {
                 let requested = ids.len();
                 let mut changed = Vec::with_capacity(requested);
-                let mut error = backend.validate_flag_identity(&mailbox, &identity).err().map(WorkerError::from_error);
+                let mut error = backend
+                    .validate_flag_identity(&mailbox, &identity)
+                    .err()
+                    .map(WorkerError::from_error);
                 for id in ids {
-                    if error.is_some() { break; }
+                    if error.is_some() {
+                        break;
+                    }
                     match backend.set_flag_color(&mailbox, &id, color) {
                         Ok(()) => changed.push(id),
                         Err(err) => {
@@ -271,7 +351,12 @@ pub(super) fn run_worker(
                     }
                 }
                 Ok(WorkerEventKind::FlagColorChanged {
-                    mailbox, identity, ids: changed, requested, color, error,
+                    mailbox,
+                    identity,
+                    ids: changed,
+                    requested,
+                    color,
+                    error,
                 })
             }
             ActionKind::SetSeen { mailbox, id, seen } => backend
@@ -283,37 +368,60 @@ pub(super) fn run_worker(
             ActionKind::DeleteMany { mailbox, ids } => backend
                 .delete_many(&mailbox, &ids)
                 .map(|()| WorkerEventKind::MutationComplete),
-            ActionKind::Move { source, destination, id } => backend
+            ActionKind::Move {
+                source,
+                destination,
+                id,
+            } => backend
                 .move_to(&source, &destination, &id)
                 .map(|()| WorkerEventKind::MutationComplete),
-            ActionKind::MoveMany { source, destination, ids } => backend
+            ActionKind::MoveMany {
+                source,
+                destination,
+                ids,
+            } => backend
                 .move_many_with_undo(&source, &destination, &ids)
                 .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
-            ActionKind::ArchiveMany { source, destination, ids } => backend
+            ActionKind::ArchiveMany {
+                source,
+                destination,
+                ids,
+            } => backend
                 .archive_many_with_undo(&source, &destination, &ids)
                 .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
-            ActionKind::UndoMove { receipt } => backend.undo_move(&receipt)
+            ActionKind::UndoMove { receipt } => backend
+                .undo_move(&receipt)
                 .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
-            ActionKind::UnarchiveMany { source, destination, ids } => backend
+            ActionKind::UnarchiveMany {
+                source,
+                destination,
+                ids,
+            } => backend
                 .unarchive_many(&source, &destination, &ids)
                 .map(|()| WorkerEventKind::MutationComplete),
             ActionKind::SaveDraft { message, mailbox } => {
                 // Save failures must not invalidate unrelated mailbox state.
                 // A local recovery copy is already on disk at this point.
-                Ok(match crate::outgoing::build_draft(&message, &message.from)
-                    .and_then(|raw| backend.append_draft(&mailbox, &raw)) {
-                    Ok(()) => WorkerEventKind::DraftSaved { mailbox },
-                    Err(error) => WorkerEventKind::DraftSaveFailed {
-                        mailbox, error: WorkerError::from_error(error),
+                Ok(
+                    match crate::outgoing::build_draft(&message, &message.from)
+                        .and_then(|raw| backend.append_draft(&mailbox, &raw))
+                    {
+                        Ok(()) => WorkerEventKind::DraftSaved { mailbox },
+                        Err(error) => WorkerEventKind::DraftSaveFailed {
+                            mailbox,
+                            error: WorkerError::from_error(error),
+                        },
                     },
-                })
+                )
             }
             ActionKind::Send {
                 message,
                 sent_mailbox,
                 copy_to,
             } => (|| -> anyhow::Result<WorkerEventKind> {
-                if let Some(receipt) = backend.submit_message(&message, sent_mailbox.as_deref(), copy_to.as_deref())? {
+                if let Some(receipt) =
+                    backend.submit_message(&message, sent_mailbox.as_deref(), copy_to.as_deref())?
+                {
                     return Ok(WorkerEventKind::MessageSent {
                         smtp_status: "JMAP".to_owned(),
                         sent_mailbox: receipt.sent_mailbox,
@@ -338,14 +446,17 @@ pub(super) fn run_worker(
                                 Err(_error) => {
                                     // SMTP already succeeded; never retry the send
                                     // merely because a server-side Sent APPEND fails.
-                                    sent_copy_warning = Some(format!(
-                                        "Could not save a copy in {mailbox:?}"
-                                    ));
+                                    sent_copy_warning =
+                                        Some(format!("Could not save a copy in {mailbox:?}"));
                                 }
                             }
                         }
-                        if copy_to.is_none() && !receipt.server_files_sent_copy && targets.is_empty() {
-                            sent_copy_warning = Some("No Sent folder was available for a copy".to_owned());
+                        if copy_to.is_none()
+                            && !receipt.server_files_sent_copy
+                            && targets.is_empty()
+                        {
+                            sent_copy_warning =
+                                Some("No Sent folder was available for a copy".to_owned());
                         }
                         WorkerEventKind::MessageSent {
                             smtp_status: receipt.smtp_status,

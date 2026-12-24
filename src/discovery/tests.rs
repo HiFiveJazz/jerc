@@ -157,18 +157,12 @@ fn pacc_digest_uses_decoded_bytes_and_requires_valid_txt() {
 #[test]
 fn oauth_metadata_requires_exact_issuer_and_registration() {
     assert!(
-        super::validate_public_oauth_metadata(
-            VALID_OAUTH_METADATA,
-            "https://mail.fivejazz.com"
-        )
-        .is_ok()
+        super::validate_public_oauth_metadata(VALID_OAUTH_METADATA, "https://mail.fivejazz.com")
+            .is_ok()
     );
     assert!(
-        super::validate_public_oauth_metadata(
-            VALID_OAUTH_METADATA,
-            "https://other.example.com"
-        )
-        .is_err()
+        super::validate_public_oauth_metadata(VALID_OAUTH_METADATA, "https://other.example.com")
+            .is_err()
     );
     assert!(super::validate_public_oauth_metadata("{}", "https://mail.fivejazz.com").is_err());
     assert!(
@@ -191,8 +185,7 @@ fn oauth_metadata_rejects_missing_pkce_mail_scope_or_refresh() {
         VALID_OAUTH_METADATA.replace("\"refresh_token\"", "\"client_credentials\""),
     ] {
         assert!(
-            super::validate_public_oauth_metadata(&changed, "https://mail.fivejazz.com")
-                .is_err()
+            super::validate_public_oauth_metadata(&changed, "https://mail.fivejazz.com").is_err()
         );
     }
 }
@@ -289,8 +282,7 @@ fn srv_parsing_ignores_invalid_and_prioritizes_valid_endpoints() {
 #[test]
 fn mx_suggestion_requires_same_domain_mail_hostname() {
     use super::self_hosted_mx_suggestion;
-    let ok =
-        self_hosted_mx_suggestion("hi@fivejazz.com", &["mail.fivejazz.com".into()]).unwrap();
+    let ok = self_hosted_mx_suggestion("hi@fivejazz.com", &["mail.fivejazz.com".into()]).unwrap();
     assert_eq!(ok.imap.port, 993);
     assert_eq!(ok.smtp.port, 465);
     assert_eq!(ok.smtp.auth, "password-cleartext");
@@ -465,22 +457,12 @@ fn two_provider_university_requires_explicit_selection() {
 fn mx_ispdb_accepts_mail_host_domain_without_accepting_unrelated_domain() {
     assert!(parse_autoconfig("user@campus.edu", SAMPLE, "mx-ispdb").is_err());
     assert!(
-        parse_autoconfig_with_domain(
-            "user@campus.edu",
-            SAMPLE,
-            "mx-ispdb",
-            Some("example.edu")
-        )
-        .is_ok()
+        parse_autoconfig_with_domain("user@campus.edu", SAMPLE, "mx-ispdb", Some("example.edu"))
+            .is_ok()
     );
     assert!(
-        parse_autoconfig_with_domain(
-            "user@campus.edu",
-            SAMPLE,
-            "mx-ispdb",
-            Some("unrelated.org")
-        )
-        .is_err()
+        parse_autoconfig_with_domain("user@campus.edu", SAMPLE, "mx-ispdb", Some("unrelated.org"))
+            .is_err()
     );
 }
 #[test]

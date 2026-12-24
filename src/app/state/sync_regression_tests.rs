@@ -365,7 +365,10 @@ fn background_send_uses_original_account_and_does_not_close_reader_on_completion
     app.select_account(1);
     assert_eq!(app.account_index, 1);
     app.refresh_toasts(Instant::now());
-    assert!(app.visible_toasts().any(|toast| toast.text.contains("switch back to undo")));
+    assert!(
+        app.visible_toasts()
+            .any(|toast| toast.text.contains("switch back to undo"))
+    );
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
     assert!(app.send_grace_deadline().is_some(), "Undo is per account");
     app.message_open = true;
@@ -397,7 +400,10 @@ fn background_send_uses_original_account_and_does_not_close_reader_on_completion
     assert!(app.pending_send.is_none());
     app.refresh_toasts(Instant::now());
     assert!(app.visible_toasts().any(|toast| toast.text == "Email sent"));
-    assert!(!app.visible_toasts().any(|toast| toast.text.starts_with("Sending")));
+    assert!(
+        !app.visible_toasts()
+            .any(|toast| toast.text.starts_with("Sending"))
+    );
 
     // A subsequent failed transmission is also owned by its original account.
     app.select_account(0);
@@ -418,7 +424,10 @@ fn background_send_uses_original_account_and_does_not_close_reader_on_completion
     assert!(!app.should_quit);
     app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
     assert_eq!(app.account_index, 0);
-    assert_eq!(app.composer.as_ref().unwrap().body, "do not lose this message");
+    assert_eq!(
+        app.composer.as_ref().unwrap().body,
+        "do not lose this message"
+    );
     assert!(app.detached_send.is_none());
 }
 
@@ -1019,9 +1028,12 @@ fn footer_stops_spinning_after_failed_mailbox_list() {
     // the error is displayed before advancing the toast's dismissal deadline.
     assert!(!app.syncing_with_server());
     let account = &app.accounts[0];
-    assert!(account.visible_message_indices().iter().any(|&index| {
-        account.messages[index].id == cached_id
-    }));
+    assert!(
+        account
+            .visible_message_indices()
+            .iter()
+            .any(|&index| { account.messages[index].id == cached_id })
+    );
     assert!(app.visible_toasts().any(|toast| toast.is_error));
     let row = (0..100u16)
         .map(|x| buffer[(x, 1)].symbol())

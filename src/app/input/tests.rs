@@ -217,8 +217,7 @@ fn help_documents_the_real_smooth_message_scroll_keys() {
     let entry = HELP_ENTRIES
         .iter()
         .find(|entry| {
-            entry.category == "Navigation"
-                && entry.description == "smooth scroll the message list"
+            entry.category == "Navigation" && entry.description == "smooth scroll the message list"
         })
         .expect("help should document smooth message scrolling");
     assert_eq!(entry.key, "Ctrl-j / Ctrl-k");
@@ -334,18 +333,12 @@ fn help_does_not_advertise_count_combinations_as_keybindings() {
 #[test]
 fn thread_shortcuts_are_discoverable_in_searchable_help() {
     let matches = ranked_help_matches(HELP_ENTRIES, "thread");
-    assert!(
-        matches
-            .iter()
-            .any(|&index| HELP_ENTRIES[index].category == "Navigation"
-                && HELP_ENTRIES[index].key == "t")
-    );
-    assert!(
-        matches
-            .iter()
-            .any(|&index| HELP_ENTRIES[index].category == "Navigation"
-                && HELP_ENTRIES[index].key == "o")
-    );
+    assert!(matches.iter().any(
+        |&index| HELP_ENTRIES[index].category == "Navigation" && HELP_ENTRIES[index].key == "t"
+    ));
+    assert!(matches.iter().any(
+        |&index| HELP_ENTRIES[index].category == "Navigation" && HELP_ENTRIES[index].key == "o"
+    ));
     assert!(matches.iter().any(|&index| {
         HELP_ENTRIES[index].category == "Navigation" && HELP_ENTRIES[index].key == "O"
     }));

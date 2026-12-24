@@ -489,9 +489,9 @@ fn outgoing_review_html_uses_received_mime_alternative_in_reply() {
             .preview_visual_range()
             .is_some()
     );
-    assert!((0..24).any(|y| (0..80).any(|x| {
-        terminal.backend().buffer()[(x, y)].bg == app.theme().visual_selection_bg
-    })));
+    assert!((0..24).any(|y| {
+        (0..80).any(|x| terminal.backend().buffer()[(x, y)].bg == app.theme().visual_selection_bg)
+    }));
 }
 
 #[test]

@@ -10,9 +10,7 @@ pub(super) enum MailUndo {
     // The actual draft remains in App::detached_send. This marker is
     // session-only: a checkpoint must never replay a previously staged send.
     #[serde(skip)]
-    Send {
-        due: Instant,
-    },
+    Send { due: Instant },
     Seen {
         mailbox: String,
         identity: Option<CacheIdentity>,
@@ -859,7 +857,10 @@ pub(super) fn checkpoint_path(config: &Config) -> Option<PathBuf> {
         .config_path
         .clone()
         .unwrap_or_else(crate::config::default_config_path);
-    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, path.to_string_lossy().as_bytes());
+    let hash = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        path.to_string_lossy().as_bytes(),
+    );
     let key = hash.as_ref()[..16]
         .iter()
         .map(|b| format!("{b:02x}"))

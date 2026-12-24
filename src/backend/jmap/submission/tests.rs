@@ -14,6 +14,7 @@ fn outgoing() -> OutgoingMessage {
         in_reply_to: None,
         references: Vec::new(),
         forwarded_raw: None,
+        openpgp: None,
     }
 }
 
@@ -138,9 +139,7 @@ fn validates_implicit_email_set_and_preserves_confirmed_acceptance() {
                 .unwrap()
         );
     }
-    assert!(
-        !submission_result(json!({"methodResponses":[accepted()]}), "a", "e", true).unwrap()
-    );
+    assert!(!submission_result(json!({"methodResponses":[accepted()]}), "a", "e", true).unwrap());
 }
 
 #[test]
@@ -163,9 +162,7 @@ fn malformed_submission_invocation_is_rejected_but_filing_failure_preserves_acce
         json!(["EmailSubmission/set", "not an object", "m1"]),
         json!(["EmailSubmission/set", {}, 123]),
     ] {
-        assert!(
-            submission_result(json!({"methodResponses":[malformed]}), "a", "e", true).is_err()
-        );
+        assert!(submission_result(json!({"methodResponses":[malformed]}), "a", "e", true).is_err());
     }
     let wrong_call = json!(["Email/set", {"accountId":"a", "updated":{"e":null}}, "wrong"]);
     assert!(

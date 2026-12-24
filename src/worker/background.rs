@@ -59,7 +59,7 @@ pub(super) fn run_status_worker(
                         backend.connect()?;
                         connected = true;
                     }
-                    backend.fetch_body_sized(&mailbox, &id, size_hint)
+                    fetch_selected_body(&mut *backend, &mailbox, &id, size_hint)
                 })();
                 if result.is_err() {
                     connected = false;
@@ -189,7 +189,12 @@ pub(super) fn run_status_worker(
                     break;
                 }
             }
-            ActionKind::FetchAttachments { mailbox, id, cache } => {
+            ActionKind::FetchAttachments {
+                mailbox,
+                id,
+                cache,
+                encrypted,
+            } => {
                 // A cache hit works even when IMAP is offline or authenticating.
                 // Otherwise connect this independent read-only session and
                 // validate UIDVALIDITY during the server fetch.
@@ -197,7 +202,7 @@ pub(super) fn run_status_worker(
                     if let Some((dir, validity)) = cache.as_ref()
                         && let Some(raw) =
                             (RawStore { dir: dir.clone() }).read(&mailbox, validity, &id)
-                        && let Ok(attachments) = crate::mail::extract_attachments(&raw)
+                        && let Ok(attachments) = reader_attachments(&raw)
                     {
                         crate::perf::record("attachment_raw_disk_hit", None, Duration::ZERO, true);
                         return Ok(WorkerEventKind::AttachmentsLoaded {
@@ -210,7 +215,7 @@ pub(super) fn run_status_worker(
                         backend.connect()?;
                         connected = true;
                     }
-                    attachment_event(&mut *backend, &mailbox, &id, cache.as_ref())
+                    attachment_event(&mut *backend, &mailbox, &id, cache.as_ref(), encrypted)
                 })();
                 if result.is_err() {
                     connected = false;
@@ -396,7 +401,9 @@ pub(super) fn run_status_worker(
                         fetched_at.elapsed(),
                         result.is_ok(),
                     );
-                    if let Ok(mut body) = result {
+                    if let Ok(mut body) = result
+                        && !body.openpgp
+                    {
                         if let Some(width) = html_width.take() {
                             crate::mail::layout_message_html(&mut body, width);
                         }

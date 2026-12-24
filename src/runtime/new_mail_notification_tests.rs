@@ -145,6 +145,10 @@ fn terminal_bell_is_the_last_resort_and_does_not_request_desktop_audio() {
     );
     assert_eq!(
         audio_actions(true, "message-new-email", true, false, false),
-        ["play-file", "string:sound-name:message-new-email", "terminal-bell"]
+        [
+            "play-file",
+            "string:sound-name:message-new-email",
+            "terminal-bell"
+        ]
     );
 }

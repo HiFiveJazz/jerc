@@ -543,6 +543,7 @@ impl MailBackend for TestBackend {
             html_text: None,
             html_lines: None,
             html_renderer: None,
+            openpgp: false,
             html_render_width: 0,
             attachment_count: 0,
             attachment_names: Vec::new(),
@@ -777,6 +778,7 @@ fn attachment_request_does_not_wait_for_foreground_header_fetch() {
         .expect("foreground headers should block");
     let requested = worker
         .post(ActionKind::FetchAttachments {
+            encrypted: false,
             mailbox: "INBOX".into(),
             id: MessageId("imap-uid:42:7".into()),
             cache: None,
@@ -808,6 +810,7 @@ fn attachment_preempts_prefetch_and_survives_status_queue_compaction() {
             ids: vec![],
         }),
         Action::new(ActionKind::FetchAttachments {
+            encrypted: false,
             mailbox: "INBOX".into(),
             id: attachment_id.clone(),
             cache: None,
@@ -894,6 +897,7 @@ fn raw_mime_disk_hit_does_not_use_imap() {
     let mut worker = WorkerHandle::spawn(0, Box::new(Offline), Some(Box::new(Offline)), None, tx);
     let requested = worker
         .post(ActionKind::FetchAttachments {
+            encrypted: false,
             mailbox: "INBOX".into(),
             id,
             cache: Some((store.dir, CacheIdentity::Imap(42))),

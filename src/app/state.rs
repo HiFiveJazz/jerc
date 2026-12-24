@@ -79,8 +79,8 @@ pub(crate) use self::manual_review::{ReviewItem, ReviewOperation};
 use self::notice_ack::{NoticeAcknowledgments, key_digest};
 pub(crate) use self::notices::{NoticeBrowser, NoticeRow};
 mod attachment_actions;
-mod compose_actions;
 mod background_actions;
+mod compose_actions;
 mod composer;
 mod contacts;
 mod file_picker;
@@ -708,6 +708,10 @@ pub struct Composer {
     /// Hard-wrap newly written reply prose, leaving quoted source lines untouched.
     #[serde(default)]
     pub reply_wrap: bool,
+    /// Replies, forwards and drafts originating from encrypted mail may never
+    /// be sent or uploaded unencrypted, even after restarting or changing config.
+    #[serde(default)]
+    pub require_openpgp: bool,
     pub field: ComposeField,
     pub mode: ComposeMode,
     pub cursor: usize,
@@ -955,6 +959,7 @@ pub struct AccountState {
     pub from: String,
     pub outgoing_configured: bool,
     pub copy_to: Option<String>,
+    pub openpgp: Option<crate::openpgp::OpenPgpConfig>,
     pub capabilities: Option<Capabilities>,
     pub mailboxes: Vec<Mailbox>,
     pub mailbox_index: usize,
@@ -1429,12 +1434,6 @@ pub struct App {
 }
 
 #[cfg(test)]
-mod inbox_poll_tests;
-#[cfg(test)]
-mod preview_width_tests;
-#[cfg(test)]
-mod received_attachment_browser_tests;
-#[cfg(test)]
 mod attachment_tests;
 #[cfg(test)]
 mod cache_tests;
@@ -1443,6 +1442,8 @@ mod compose_tests;
 #[cfg(test)]
 mod contacts_tests;
 #[cfg(test)]
+mod inbox_poll_tests;
+#[cfg(test)]
 mod mouse_tests;
 #[cfg(test)]
 mod mutation_tests;
@@ -1450,6 +1451,10 @@ mod mutation_tests;
 mod navigation_tests;
 #[cfg(test)]
 mod notice_tests;
+#[cfg(test)]
+mod preview_width_tests;
+#[cfg(test)]
+mod received_attachment_browser_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]

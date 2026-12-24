@@ -1,11 +1,10 @@
 //! Direct sendmail-compatible local submission, with no shell or SMTP credentials.
 //! Recipients come from the RFC 5321 envelope, not just visible To/Cc fields,
 //! so Bcc reaches the MTA without being disclosed as a message header.
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::model::OutgoingMessage;
 use crate::outgoing::{MailSender, SendReceipt};
@@ -44,8 +43,7 @@ impl SendmailSender {
 
 impl MailSender for SendmailSender {
     fn send(&mut self, message: &OutgoingMessage) -> Result<SendReceipt> {
-        let email = crate::outgoing::build_outgoing(message, &message.from)?;
-        let raw_message = email.formatted();
+        let (email, raw_message) = crate::outgoing::prepare_wire(message, &message.from)?;
         let envelope = email.envelope();
         let mut command = Command::new(&self.executable);
         command.arg("-i"); // Do not treat a dot-only line as end of message.
@@ -61,24 +59,16 @@ impl MailSender for SendmailSender {
         for recipient in envelope.to() {
             command.arg(recipient);
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("starting sendmail executable")?;
-        let write_error = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("sendmail stdin unavailable"))?
-            .write_all(&raw_message)
-            .err();
-        let output = child
-            .wait_with_output()
-            .context("waiting for sendmail submission")?;
-        if let Some(error) = write_error {
-            return Err(error).context("writing email to sendmail");
-        }
+        // Concurrent bounded I/O prevents a local helper from deadlocking on
+        // stderr. A timeout is an ambiguous submission failure; never retry.
+        let output = crate::process_safety::run(
+            &mut command,
+            Some(&raw_message),
+            16 * 1024,
+            16 * 1024,
+            std::time::Duration::from_secs(120),
+        )
+        .context("sendmail submission result uncertain")?;
         if !output.status.success() {
             // Avoid echoing arbitrary stderr which could contain mail headers or
             // secrets injected by the local MTA.

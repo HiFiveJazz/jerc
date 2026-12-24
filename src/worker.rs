@@ -111,6 +111,7 @@ pub enum ActionKind {
         cache_only: bool,
     },
     FetchAttachments {
+        encrypted: bool,
         mailbox: String,
         id: MessageId,
         /// Present only for generation-scoped IMAP UIDs; never trust a

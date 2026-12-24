@@ -24,9 +24,7 @@ fn notice_table_header_matches_visible_row_offsets() {
     let rows = vec![review_row()];
     let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
     terminal
-        .draw(|frame| {
-            draw_notice_list(frame, &mut app, &theme, Rect::new(0, 0, 120, 16), &rows)
-        })
+        .draw(|frame| draw_notice_list(frame, &mut app, &theme, Rect::new(0, 0, 120, 16), &rows))
         .unwrap();
     let buffer = terminal.backend().buffer();
     let row_text = |y| {
@@ -104,9 +102,7 @@ fn notice_counter_uses_singular_plural_at_bottom_right() {
         let rows = vec![review_row(); count];
         let mut terminal = Terminal::new(TestBackend::new(80, 15)).unwrap();
         terminal
-            .draw(|frame| {
-                draw_notice_list(frame, &mut app, &theme, Rect::new(0, 0, 80, 15), &rows)
-            })
+            .draw(|frame| draw_notice_list(frame, &mut app, &theme, Rect::new(0, 0, 80, 15), &rows))
             .unwrap();
         let bottom = terminal.backend().buffer();
         let line = (0..80)

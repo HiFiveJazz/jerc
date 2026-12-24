@@ -121,9 +121,7 @@ fn mail_review_highlight_follows_scroll_and_keeps_selected_email_visible() {
         .collect::<Vec<_>>();
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
     terminal
-        .draw(|frame| {
-            draw_mail_review_dialog(frame, &theme, "Archive 50 emails?", &rows, 34, true)
-        })
+        .draw(|frame| draw_mail_review_dialog(frame, &theme, "Archive 50 emails?", &rows, 34, true))
         .unwrap();
     let rendered = (0u16..20)
         .map(|y| {
@@ -156,14 +154,7 @@ fn mail_review_fits_small_terminal_without_adding_a_second_row() {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                draw_mail_review_dialog(
-                    frame,
-                    &theme,
-                    "Move 1 email to Trash?",
-                    &rows,
-                    0,
-                    false,
-                );
+                draw_mail_review_dialog(frame, &theme, "Move 1 email to Trash?", &rows, 0, false);
             })
             .unwrap();
         let rendered = (0..height)

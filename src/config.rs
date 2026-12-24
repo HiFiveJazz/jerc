@@ -118,6 +118,8 @@ pub struct AccountConfig {
     /// storing long-lived credentials in config.toml.
     #[serde(default)]
     pub source_cred_cmd: Option<String>,
+    #[serde(default)]
+    pub openpgp: Option<crate::openpgp::OpenPgpConfig>,
     /// RFC 5322 From value used for new outgoing messages, e.g.
     /// `Jazz Bhatia <jazz@example.com>`. If omitted, the SMTP username is used.
     #[serde(default)]
@@ -218,6 +220,7 @@ impl std::fmt::Debug for AccountConfig {
                 "source_cred_cmd",
                 &self.source_cred_cmd.as_ref().map(|_| "<configured>"),
             )
+            .field("openpgp_enabled", &self.openpgp.is_some())
             .field("from", &self.from)
             .field(
                 "outgoing",
@@ -566,6 +569,7 @@ impl Config {
                 default_mailbox: default_mailbox(),
                 exclude_mailboxes: Vec::new(),
                 source_cred_cmd: None,
+                openpgp: None,
                 from: None,
                 outgoing: None,
                 outgoing_cred_cmd: None,

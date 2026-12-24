@@ -50,26 +50,19 @@ impl App {
             return;
         };
 
-        let directory = dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("jerc")
-            .join("browser");
-        if let Err(error) = std::fs::create_dir_all(&directory) {
-            self.status = StatusLine::error(format!(
-                "could not create browser preview directory: {error}"
-            ));
-            return;
-        }
-        let path = directory.join("message.html");
-        if let Err(error) = std::fs::write(&path, html.as_bytes()) {
-            self.status = StatusLine::error(format!("could not write browser preview: {error}"));
-            return;
-        }
+        let path = match write_browser_preview("message.html", &html) {
+            Ok(path) => path,
+            Err(error) => {
+                self.status =
+                    StatusLine::error(format!("could not write browser preview: {error}"));
+                return;
+            }
+        };
 
         match open_url(path.to_string_lossy().as_ref()) {
             Ok(()) => {
                 self.status = StatusLine::temporary(
-                    "opened original HTML email in browser",
+                    "opened isolated HTML email preview in browser",
                     Duration::from_secs(3),
                 );
             }

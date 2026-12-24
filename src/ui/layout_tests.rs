@@ -27,8 +27,7 @@ fn destination_panels_are_contiguous_and_inside_popup() {
 
 #[test]
 fn attachment_panels_are_inside_popup() {
-    let (_, list, preview, footer) =
-        attachment_regions(ratatui::layout::Rect::new(0, 0, 120, 40));
+    let (_, list, preview, footer) = attachment_regions(ratatui::layout::Rect::new(0, 0, 120, 40));
     assert_eq!(list.x + list.width, preview.x);
     assert_eq!(preview.y + preview.height, footer.y);
     assert_eq!(footer.height, 0);

@@ -203,14 +203,17 @@ impl App {
                 // There will be no further acknowledgement from this worker.
                 // Its Outbox entries already durably say NeedsReview; remove
                 // only the live IDs so progress ends and review is available.
-                let journaled_send = self.pending_send
-                    .is_some_and(|(owner, request)| owner == event.account
-                        && account.inflight_outbox.contains_key(&request));
+                let journaled_send = self.pending_send.is_some_and(|(owner, request)| {
+                    owner == event.account && account.inflight_outbox.contains_key(&request)
+                });
                 account.inflight_outbox.clear();
                 account.connecting = false;
                 account.connect_request_id = None;
                 account.mark_disconnected();
-                self.status = if self.pending_send.is_some_and(|(owner, _)| owner == event.account) {
+                self.status = if self
+                    .pending_send
+                    .is_some_and(|(owner, _)| owner == event.account)
+                {
                     self.pending_send = None;
                     self.pending_send_recovery = None;
                     if journaled_send {

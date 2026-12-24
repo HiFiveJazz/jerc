@@ -179,6 +179,7 @@ pub fn from_source(source: &str) -> Result<Box<dyn MailBackend>> {
         default_mailbox: "INBOX".to_owned(),
         exclude_mailboxes: Vec::new(),
         source_cred_cmd: None,
+        openpgp: None,
         from: None,
         outgoing: None,
         outgoing_cred_cmd: None,

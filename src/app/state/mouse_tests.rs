@@ -1,5 +1,5 @@
-use super::*;
 use super::test_support::bulk_seen_fixture;
+use super::*;
 
 fn test_left_click(app: &mut super::App, x: u16, y: u16, width: u16, height: u16) {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};

@@ -1137,6 +1137,7 @@ fn body(id: MessageId, text: &str) -> MessageBody {
         html_text: None,
         html_lines: None,
         html_renderer: None,
+        openpgp: false,
         html_render_width: 0,
         attachment_count: 0,
         attachment_names: vec![],

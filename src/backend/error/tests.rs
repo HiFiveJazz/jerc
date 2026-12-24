@@ -1,8 +1,7 @@
 use super::*;
 #[test]
 fn explicit_classification_wins_over_context() {
-    let error =
-        anyhow::Error::new(BackendError::http("JMAP API", 403)).context("connection reset");
+    let error = anyhow::Error::new(BackendError::http("JMAP API", 403)).context("connection reset");
     assert_eq!(classify(&error), ErrorKind::PermissionDenied);
     assert!(!classify(&error).is_connection_failure());
 }

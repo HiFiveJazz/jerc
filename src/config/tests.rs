@@ -50,10 +50,9 @@ fn flag_icon_style_defaults_to_unicode_and_accepts_nerd() {
     assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Unicode);
     let config: Config = toml::from_str("[ui]\nflag_icon_style = \"nerd\"").unwrap();
     assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Nerd);
-    let config: Config = toml::from_str(
-        "[ui]\nnotification_icon_style = \"nerd\"\nflag_icon_style = \"unicode\"",
-    )
-    .unwrap();
+    let config: Config =
+        toml::from_str("[ui]\nnotification_icon_style = \"nerd\"\nflag_icon_style = \"unicode\"")
+            .unwrap();
     assert_eq!(config.ui.flag_icon_style, FlagIconStyle::Unicode);
 }
 
@@ -143,10 +142,9 @@ fn new_mail_audio_defaults_on_and_can_be_muted_without_muting_notifications() {
             Some("sounds/new-mail.oga")
         );
     }
-    let config: Config = toml::from_str(
-        "[ui]\nnew_mail_sound_enabled = false\nnew_mail_notifications = true",
-    )
-    .unwrap();
+    let config: Config =
+        toml::from_str("[ui]\nnew_mail_sound_enabled = false\nnew_mail_notifications = true")
+            .unwrap();
     assert!(!config.ui.new_mail_sound_enabled);
     assert!(config.ui.new_mail_notifications);
 }
@@ -392,8 +390,7 @@ fn google_workspace_uses_oauth_provider_even_with_custom_email_domain() {
             .host,
         "imap.gmail.com"
     );
-    let smtp =
-        crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
+    let smtp = crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
     assert_eq!(smtp.host, "smtp.gmail.com");
     assert_eq!(smtp.port, 587);
 }
@@ -421,8 +418,7 @@ fn microsoft_preset_uses_starttls_587() {
             .host,
         "outlook.office365.com"
     );
-    let smtp =
-        crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
+    let smtp = crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
     assert_eq!(smtp.host, "smtp.office365.com");
     assert_eq!(smtp.port, 587);
 }
@@ -446,8 +442,7 @@ fn custom_provider_requires_explicit_hosts_and_respects_port_overrides() {
     config.normalize_accounts();
     let account = &config.accounts[0];
     let imap = crate::backend::ImapSource::parse(&account.source).unwrap();
-    let smtp =
-        crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
+    let smtp = crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
     assert_eq!(imap.port, 1993);
     assert_eq!(imap.host, "mail.example.org");
     assert_eq!(smtp.port, 2525);
@@ -627,8 +622,7 @@ fn separate_auth_usernames_preserve_display_identity() {
     config.normalize_accounts();
     let account = &config.accounts[0];
     let imap = crate::backend::ImapSource::parse(&account.source).unwrap();
-    let smtp =
-        crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
+    let smtp = crate::outgoing::SmtpSource::parse(account.outgoing.as_deref().unwrap()).unwrap();
     assert_eq!(imap.username, "f00851y@dartmouth.edu");
     assert_eq!(smtp.username, "f00851y@dartmouth.edu");
     assert_eq!(smtp.host, "smtp.office365.com");
@@ -655,9 +649,8 @@ fn full_smtp_uri_is_not_overwritten_by_shorthand_username() {
     )
     .unwrap();
     config.normalize_accounts();
-    let smtp =
-        crate::outgoing::SmtpSource::parse(config.accounts[0].outgoing.as_deref().unwrap())
-            .unwrap();
+    let smtp = crate::outgoing::SmtpSource::parse(config.accounts[0].outgoing.as_deref().unwrap())
+        .unwrap();
     assert_eq!(smtp.username, "explicit@example.com");
 }
 #[test]
