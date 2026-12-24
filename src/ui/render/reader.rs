@@ -222,7 +222,8 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // sequence is indivisible. In particular, Kitty marks its first upload
     // as consumed during widget rendering, even if a later popup clears it.
     // Keep the cached protocol/layout, but do not draw underneath a modal.
-    let graphics_visible = !app.attachment_picker_visible
+    let graphics_visible = !app.has_visible_toasts()
+        && !app.attachment_picker_visible
         && !app.help_visible
         && !app.theme_picker_visible
         && !app.show_startup_warnings

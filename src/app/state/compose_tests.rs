@@ -1532,11 +1532,96 @@ fn undo_send_cancels_before_worker_submission_and_preserves_editor() {
     composer.prepare_send_preview().unwrap();
     app.composer = Some(composer);
     app.handle_composer_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let due = app.send_grace_deadline().expect("pending send");
+    let due = app.mail_undo_deadline().expect("pending send");
+    assert_eq!(app.send_grace_deadline(), Some(due));
+    assert!(app.has_waiting_mail_actions());
     assert!(app.pending_send.is_none());
-    app.handle_composer_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
-    assert!(!app.commit_due_send(due));
+    assert!(app.composer.is_none(), "undo window must not lock Compose");
+    app.refresh_toasts(Instant::now());
+    assert!(
+        app.visible_toasts()
+            .any(|toast| toast.text.contains("u to undo"))
+    );
+    app.handle_command(Command::Quit);
+    assert!(!app.should_quit);
+    // Ctrl+n resumes saved/failed drafts, not the shared pending-send undo.
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    assert!(app.composer.is_none());
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(!app.commit_due_mail_actions(due));
+    assert!(!app.has_waiting_mail_actions());
     assert!(!app.composer.as_ref().unwrap().sending);
     assert_eq!(app.composer.as_ref().unwrap().body, "keep this draft");
     assert!(app.pending_send.is_none());
+}
+
+#[test]
+fn send_and_delete_follow_the_same_undo_stack_in_reverse_order() {
+    let (_root, mut app) = super::test_support::bulk_seen_fixture();
+    app.account_mut().unwrap().unverified_mailboxes.clear();
+    let first = app.account().unwrap().messages[0].id.clone();
+    let second = app.account().unwrap().messages[1].id.clone();
+
+    app.start_mutation("INBOX".into(), vec![first], MutationKind::Delete);
+    let mut composer = Composer::new();
+    composer.to = "friend@example.org".into();
+    composer.body = "keep this draft".into();
+    composer.prepare_send_preview().unwrap();
+    app.composer = Some(composer);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.composer.is_none());
+
+    app.start_mutation("INBOX".into(), vec![second], MutationKind::Delete);
+    assert_eq!(app.account().unwrap().visible_message_indices(), vec![2, 3, 4]);
+
+    // The newest deletion is undone first. Nothing has been submitted yet.
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(app.composer.is_none());
+    assert!(app.send_grace_deadline().is_some());
+    assert_eq!(app.account().unwrap().visible_message_indices(), vec![1, 2, 3, 4]);
+
+    // A counted undo must stop when it restores the editor, rather than
+    // quietly applying more mailbox undo operations behind Compose.
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert_eq!(app.composer.as_ref().unwrap().body, "keep this draft");
+    assert!(app.send_grace_deadline().is_none());
+    assert!(app.pending_send.is_none());
+    assert!(app.has_waiting_mail_actions());
+    assert_eq!(app.account().unwrap().visible_message_indices(), vec![1, 2, 3, 4]);
+
+    // Sending again requires a fresh explicit confirmation; there is no
+    // dangerous redo entry for the send itself.
+    assert!(app.account().unwrap().mail_redo.iter().all(|entry| {
+        !matches!(entry, super::mail_undo::MailUndo::Send { .. })
+    }));
+}
+
+#[test]
+fn full_pending_undo_history_never_submits_or_loses_a_confirmed_draft() {
+    let (_root, mut app) = local_account_fixture();
+    // Fill the bounded history with live pending actions; none may be evicted.
+    for index in 0..32 {
+        // Use different IDs; staging uses no network and no optimistic rows
+        // when these IDs are not in the current message view.
+        app.start_mutation(
+            "INBOX".into(),
+            vec![MessageId(format!("id-{index}"))],
+            MutationKind::Delete,
+        );
+    }
+    assert_eq!(app.account().unwrap().mail_undo.len(), 32);
+    let mut composer = Composer::new();
+    composer.to = "friend@example.org".into();
+    composer.body = "retain me".into();
+    composer.prepare_send_preview().unwrap();
+    app.composer = Some(composer);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(app.pending_send.is_none());
+    assert!(app.detached_send.is_none());
+    assert!(app.send_grace_deadline().is_none());
+    assert_eq!(app.composer.as_ref().unwrap().body, "retain me");
+    assert!(app.status.is_error);
+    assert_eq!(app.account().unwrap().mail_undo.len(), 32);
 }

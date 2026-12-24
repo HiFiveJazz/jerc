@@ -339,13 +339,13 @@ pub(super) fn run_worker(
                                     // SMTP already succeeded; never retry the send
                                     // merely because a server-side Sent APPEND fails.
                                     sent_copy_warning = Some(format!(
-                                        "SMTP accepted the message, but saving a Sent copy to {mailbox:?} failed"
+                                        "Could not save a copy in {mailbox:?}"
                                     ));
                                 }
                             }
                         }
                         if copy_to.is_none() && !receipt.server_files_sent_copy && targets.is_empty() {
-                            sent_copy_warning = Some("message submitted, but no Sent mailbox was advertised".to_owned());
+                            sent_copy_warning = Some("No Sent folder was available for a copy".to_owned());
                         }
                         WorkerEventKind::MessageSent {
                             smtp_status: receipt.smtp_status,

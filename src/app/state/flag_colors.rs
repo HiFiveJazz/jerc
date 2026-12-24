@@ -417,7 +417,7 @@ impl App {
                     self.visual_anchor = None;
                     self.message_marked.clear();
                 }
-                StatusLine::info(format!("updating {total} message flag(s)…"))
+                StatusLine::context(format!("updating {total} message flag(s)…"))
             }
             Err(_) => StatusLine::error("flag update could not be queued; worker busy"),
         };

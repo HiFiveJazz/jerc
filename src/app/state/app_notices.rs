@@ -386,7 +386,7 @@ impl App {
         if !self.status.expired() {
             return false;
         }
-        self.status = StatusLine::info("ready");
+        self.status = StatusLine::context("ready");
         true
     }
 }

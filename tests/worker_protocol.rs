@@ -486,6 +486,17 @@ fn worker_files_the_exact_smtp_bytes_in_sent() {
 
 #[test]
 fn sent_append_failure_is_reported_and_not_retried_as_smtp_send() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountedSender(Arc<AtomicUsize>);
+    impl MailSender for CountedSender {
+        fn send(&mut self, message: &OutgoingMessage) -> Result<SendReceipt> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            FakeSender.send(message)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
     let appended = Arc::new(Mutex::new(Vec::new()));
     let backend = AppendingBackend {
         appended: Arc::clone(&appended),
@@ -493,8 +504,13 @@ fn sent_append_failure_is_reported_and_not_retried_as_smtp_send() {
         native: None,
     };
     let (tx, rx) = sync_channel(8);
-    let mut worker =
-        WorkerHandle::spawn(0, Box::new(backend), None, Some(Box::new(FakeSender)), tx);
+    let mut worker = WorkerHandle::spawn(
+        0,
+        Box::new(backend),
+        None,
+        Some(Box::new(CountedSender(Arc::clone(&calls)))),
+        tx,
+    );
     worker
         .post(ActionKind::Send {
             message: OutgoingMessage {
@@ -517,6 +533,7 @@ fn sent_append_failure_is_reported_and_not_retried_as_smtp_send() {
         .unwrap();
     let event = recv_initial_foreground(&rx);
     let WorkerEventKind::MessageSent {
+        smtp_status,
         sent_copy_saved,
         sent_copy_warning,
         ..
@@ -524,10 +541,15 @@ fn sent_append_failure_is_reported_and_not_retried_as_smtp_send() {
     else {
         panic!("SMTP accepted message but worker returned error");
     };
+    // The accepted receipt, not the user-facing warning's phrasing, proves
+    // SMTP succeeded. The warning must identify the failed Sent copy.
+    assert_eq!(smtp_status, "2.0.0");
     assert!(!sent_copy_saved);
-    assert!(sent_copy_warning.unwrap().contains("SMTP accepted"));
+    let warning = sent_copy_warning.expect("Sent append failure must be reported");
+    assert!(warning.contains("Sent"), "{warning}");
     assert!(appended.lock().unwrap().is_empty());
     worker.shutdown();
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "must not retry SMTP");
 }
 
 #[test]

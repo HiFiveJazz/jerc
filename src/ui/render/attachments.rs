@@ -129,7 +129,9 @@ pub(super) fn draw_attachments(frame: &mut Frame<'_>, app: &mut App) {
     let preview_h = preview_area.height.saturating_sub(6);
     // Do not upload an image beneath a covering modal. Kitty may mark the
     // first transmission as consumed before the modal's Clear overwrites it.
-    let graphics_visible = !app.help_visible && app.attachment_destination_picker.is_none();
+    let graphics_visible = !app.has_visible_toasts()
+        && !app.help_visible
+        && app.attachment_destination_picker.is_none();
     if graphics_visible {
         app.ensure_attachment_preview(preview_w, preview_h);
     } else if app.attachment_preview().is_some() {

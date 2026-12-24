@@ -96,7 +96,7 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
         app.open_cli_compose(compose);
     }
     if options.offline {
-        app.status = crate::app::StatusLine::info("offline mode — cached mail only");
+        app.status = crate::app::StatusLine::context("offline mode — cached mail only");
     }
     app.attach_setup_sender(runtime_tx.clone());
     app.startup_warnings.extend(configuration_warnings);
@@ -577,9 +577,6 @@ fn event_loop(
                 render(terminal, app)?;
             }
         }
-        if app.commit_due_send(now) {
-            render(terminal, app)?;
-        }
         if app.commit_due_mail_actions(now) {
             render(terminal, app)?;
         }
@@ -591,7 +588,10 @@ fn event_loop(
                 render(terminal, app)?;
             }
         }
-        if app.expire_status() {
+        // Observe pending alerts before status expiration can replace them.
+        let toast_changed = app.refresh_toasts(Instant::now());
+        let status_changed = app.expire_status();
+        if toast_changed || status_changed {
             render(terminal, app)?;
         }
         if !offline && now >= next_recovery_check {
@@ -605,6 +605,9 @@ fn event_loop(
         if !offline && now >= next_inbox_poll {
             app.poll_inboxes();
             next_inbox_poll = now + app.inbox_poll_interval();
+        }
+        if app.refresh_toasts(Instant::now()) {
+            render(terminal, app)?;
         }
         if app.animation_active() {
             let now = Instant::now();
@@ -669,9 +672,6 @@ fn event_loop(
             .mail_undo_deadline()
             .map_or(deadline, |due| deadline.min(due));
         let deadline = app
-            .send_grace_deadline()
-            .map_or(deadline, |due| deadline.min(due));
-        let deadline = app
             .panel_width_save_deadline()
             .map_or(deadline, |due| deadline.min(due));
         let deadline = app
@@ -679,6 +679,9 @@ fn event_loop(
             .map_or(deadline, |due| deadline.min(due));
         let deadline = app
             .status_expiration_deadline()
+            .map_or(deadline, |due| deadline.min(due));
+        let deadline = app
+            .toast_deadline()
             .map_or(deadline, |due| deadline.min(due));
         // Only wake for child reaping while there are notification processes.
         let deadline = if notification_children.is_empty() {
@@ -762,6 +765,7 @@ fn event_loop(
         if app.should_quit {
             break;
         }
+        redraw |= app.refresh_toasts(Instant::now());
 
         if open_first_message && app.open_cli_first_message() {
             open_first_message = false;
@@ -773,7 +777,7 @@ fn event_loop(
             // still queued. Keep processing events until every write is
             // acknowledged; never re-run or silently discard it on reload.
             if app.has_waiting_mail_actions()
-                || app.send_grace_deadline().is_some()
+                || app.has_detached_send()
                 || app
                     .accounts
                     .iter()
@@ -809,6 +813,7 @@ fn event_loop(
                     let mut old = std::mem::replace(app, fresh);
                     app.inherit_image_runtime(&mut old);
                     app.inherit_notification_sound(&old);
+                    app.inherit_toasts(&mut old);
                     for account in &mut old.accounts {
                         account.worker.retire_for_reload();
                     }

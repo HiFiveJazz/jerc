@@ -26,7 +26,7 @@ impl App {
         account.messages_loading = false;
         account.restore_message_index = Some(account.message_index);
         if account.request_connect() {
-            self.status = StatusLine::info("reconnecting to mail server…");
+            self.status = StatusLine::context("reconnecting to mail server…");
         }
     }
 

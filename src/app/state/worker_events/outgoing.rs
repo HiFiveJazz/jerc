@@ -275,18 +275,18 @@ impl App {
                         "draft saved, but old draft cleanup was not queued; check Drafts for duplicates",
                     )
                 } else {
-                    StatusLine::info(format!(
+                    StatusLine::notify(format!(
                         "draft saved in {mailbox}; Ctrl+n resumes editing local recovery copy"
                     ))
                 };
             }
             WorkerEventKind::MessageSent {
-                smtp_status,
+                smtp_status: _,
                 sent_mailbox,
                 affected_mailboxes,
-                sent_copy_saved,
+                sent_copy_saved: _,
                 sent_copy_warning,
-                sent_copy_disabled,
+                sent_copy_disabled: _,
             } => {
                 let queued_outbox = account.finish_outbox(event.request_id, true);
                 if let Some(queued) = queued_outbox.as_ref()
@@ -301,12 +301,14 @@ impl App {
                 }
                 let completed_current_send =
                     self.pending_send == Some((event.account, event.request_id));
-                if completed_current_send {
+                let completed_draft = if completed_current_send {
                     self.pending_send = None;
-                }
-                if completed_current_send
-                    && self.contacts_writable
-                    && let Some(composer) = &self.composer
+                    self.detached_send.take()
+                } else {
+                    None
+                };
+                if self.contacts_writable
+                    && let Some(composer) = completed_draft.as_ref().map(|held| &held.composer)
                 {
                     let mut changed = false;
                     for field in [&composer.to, &composer.cc, &composer.bcc] {
@@ -370,12 +372,9 @@ impl App {
                 }
                 Self::pump_mailbox_status(account);
 
-                if completed_current_send
-                    && event.account == self.account_index
-                    && let Some(source) = self
-                        .composer
-                        .as_ref()
-                        .and_then(|composer| composer.draft_source.clone())
+                if let Some(source) = completed_draft
+                    .as_ref()
+                    .and_then(|held| held.composer.draft_source.clone())
                 {
                     // Retire the server-side draft only after SMTP accepted the
                     // outgoing message. A failure leaves the draft untouched.
@@ -384,22 +383,14 @@ impl App {
                         id: source.id,
                     });
                 }
-                if completed_current_send && self.resumed_draft_account == Some(event.account) {
-                    if let Ok(root) = Self::postponed_drafts_root() {
-                        let _ = crate::outgoing::drafts::delete_draft(&root, &account.name);
-                    }
-                    self.resumed_draft_account = None;
-                }
-                if completed_current_send && event.account == self.account_index {
-                    self.composer = None;
-                    self.pending_compose = None;
+                if completed_draft
+                    .as_ref()
+                    .is_some_and(|held| held.resumed_local_draft)
+                    && let Ok(root) = Self::postponed_drafts_root()
+                {
+                    let _ = crate::outgoing::drafts::delete_draft(&root, &account.name);
                 }
                 account.pump_outbox();
-                let accepted = if smtp_status == "JMAP" {
-                    "JMAP accepted".to_owned()
-                } else {
-                    format!("SMTP accepted ({smtp_status})")
-                };
                 self.status = if let Some(error) = account
                     .outbox_checkpoint_error
                     .as_ref()
@@ -410,27 +401,17 @@ impl App {
                         .map_or_else(String::new, |warning| format!("; {warning}"));
                     StatusLine::temporary_error(
                         format!(
-                            "{accepted}; local Outbox save failed: {error}; do not resend{warning}"
+                            "Email sent; local Outbox save failed: {error}; do not resend{warning}"
                         ),
                         Duration::from_secs(8),
                     )
                 } else if let Some(warning) = sent_copy_warning {
-                    StatusLine::temporary(format!("{accepted}; {warning}"), Duration::from_secs(8))
-                } else if sent_copy_disabled {
-                    StatusLine::temporary(
-                        format!("{accepted}; Sent copy disabled"),
-                        Duration::from_secs(5),
-                    )
-                } else if sent_copy_saved {
-                    StatusLine::temporary(
-                        format!("{accepted}; saved to Sent"),
-                        Duration::from_secs(5),
+                    StatusLine::notify_for(
+                        format!("Email sent. {warning}"),
+                        Duration::from_secs(8),
                     )
                 } else {
-                    StatusLine::temporary(
-                        format!("{accepted}; provider handles Sent copy"),
-                        Duration::from_secs(5),
-                    )
+                    StatusLine::notify_for("Email sent", Duration::from_secs(5))
                 };
             }
             _ => unreachable!("worker event routed to wrong handler"),

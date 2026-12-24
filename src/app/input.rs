@@ -126,6 +126,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Mail actions",
+        key: "Ctrl-n",
+        description: "resume saved or failed draft",
+    },
+    HelpEntry {
+        category: "Mail actions",
         key: "Ctrl-y",
         description: "redo last mail action",
     },
@@ -172,7 +177,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Mail actions",
         key: "u",
-        description: "undo last mail action",
+        description: "undo last mail action or send",
     },
     HelpEntry {
         category: "Mail actions",
@@ -307,6 +312,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
 /// Context-specific shortcuts for the Notices browser, rendered by the
 /// same searchable help palette as Contacts, mail, and attachment views.
 pub const NOTICE_HELP_ENTRIES: &[HelpEntry] = &[
+    HelpEntry {
+        category: "Window",
+        key: "Tab",
+        description: "switch notices / toast history",
+    },
     HelpEntry {
         category: "Actions",
         key: "d",
@@ -930,11 +940,6 @@ pub const COMPOSE_HELP_ENTRIES: &[HelpEntry] = &[
         category: "Send preview",
         key: "Enter / Esc",
         description: "send email / return to editor",
-    },
-    HelpEntry {
-        category: "Send preview",
-        key: "u / Esc (pending)",
-        description: "cancel unsent email",
     },
     HelpEntry {
         category: "Send preview",

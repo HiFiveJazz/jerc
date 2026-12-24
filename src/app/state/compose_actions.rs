@@ -1,6 +1,7 @@
 //! Compose actions behavior.
 
 use super::*;
+use anyhow::Context;
 
 impl AccountState {
     fn queue_outgoing(
@@ -139,6 +140,9 @@ impl AccountState {
 
 impl App {
     pub(super) fn prepare_draft_resume(&mut self) {
+        if self.detached_send.is_some() {
+            return; // Reading Drafts is still allowed.
+        }
         let Some(account) = self.account() else {
             return;
         };
@@ -184,13 +188,18 @@ impl App {
                 message_id,
                 composer: None,
             });
-            self.status = StatusLine::info("loading draft for preview…");
+            self.status = StatusLine::context("loading draft for preview…");
         } else {
             self.status = StatusLine::error("could not load draft: worker busy");
         }
     }
 
     pub(super) fn resume_server_draft(&mut self) {
+        if self.detached_send.is_some() {
+            self.pending_draft = None;
+            let _ = self.send_slot_available();
+            return;
+        }
         let Some(mut pending) = self.pending_draft.take() else {
             return;
         };
@@ -238,6 +247,9 @@ impl App {
     }
 
     pub(super) fn begin_compose(&mut self) {
+        if !self.send_slot_available() {
+            return;
+        }
         let Some(account) = self.account() else {
             return;
         };
@@ -282,6 +294,9 @@ impl App {
     /// The worker may read the immutable raw cache immediately; it must not
     /// fetch an unverified UID from the server.
     pub(super) fn begin_compose_from_selected(&mut self, intent: ComposeIntent) {
+        if !self.send_slot_available() {
+            return;
+        }
         let Some(account) = self.account() else {
             return;
         };
@@ -563,18 +578,6 @@ impl App {
             return;
         };
         if composer.sending {
-            if self.send_grace.is_some() && matches!(key.code, KeyCode::Char('u') | KeyCode::Esc) {
-                self.send_grace = None;
-                if let Some(composer) = self.composer.as_mut() {
-                    composer.sending = false;
-                }
-                self.status = StatusLine::temporary("send cancelled", Duration::from_secs(2));
-                return;
-            }
-            if key.code == KeyCode::Esc {
-                self.status =
-                    StatusLine::temporary("send is already in progress", Duration::from_secs(2));
-            }
             return;
         }
         if composer.exit_prompt {
@@ -1304,8 +1307,9 @@ impl App {
             self.composer = None;
             self.pending_compose = None;
             self.resumed_draft_account = None;
-            self.status =
-                StatusLine::info("saved locally; original MIME still missing (Ctrl+n to resume)");
+            self.status = StatusLine::notify(
+                "saved locally; original MIME still missing (Ctrl+n to resume)",
+            );
             return;
         }
         let draft_mailbox = account
@@ -1348,13 +1352,21 @@ impl App {
         self.pending_compose = None;
         self.resumed_draft_account = None;
         self.status = if draft_request.is_some() {
-            StatusLine::info("saved local recovery copy; saving to Drafts folder…")
+            StatusLine::context("saved local recovery copy; saving to Drafts folder…")
         } else {
             StatusLine::error("saved locally only: no Drafts mailbox found; Ctrl+n resumes")
         };
     }
 
     pub(super) fn restore_postponed_composer(&mut self) {
+        if self.detached_send.is_some() {
+            if self.send_grace_deadline().is_some() {
+                self.status = StatusLine::info("Use u in the sending account to undo the send");
+            } else {
+                self.restore_detached_send(false);
+            }
+            return;
+        }
         let Some(account) = self.account() else {
             return;
         };
@@ -1399,130 +1411,177 @@ impl App {
         }
     }
 
-    fn begin_send_grace(&mut self) {
-        if let Some(composer) = self.composer.as_mut() {
-            if composer.sending {
-                return;
-            }
-            composer.sending = true;
-            self.send_grace = Some(Instant::now() + Duration::from_secs(10));
-            self.status = StatusLine::info("sending message…");
+    /// A single direct send may be outstanding. Browsing never needs to
+    /// acquire this slot; only starting another draft or changing accounts'
+    /// configuration does. A failed send is retained until Ctrl+n restores it.
+    pub(super) fn send_slot_available(&mut self) -> bool {
+        if self.pending_send.is_some() || self.send_grace_deadline().is_some() {
+            self.status = StatusLine::info("Email is still sending");
+            false
+        } else if self.detached_send.is_some() {
+            self.status = StatusLine::error("Recover the previous email with Ctrl+n first");
+            false
+        } else {
+            true
         }
     }
 
-    pub fn send_grace_deadline(&self) -> Option<Instant> {
-        self.send_grace
+    pub(crate) fn has_detached_send(&self) -> bool {
+        self.detached_send.is_some() || self.pending_send.is_some()
     }
 
-    pub fn commit_due_send(&mut self, now: Instant) -> bool {
-        if self.send_grace.is_none_or(|due| due > now) {
+    fn detach_current_composer(&mut self) -> bool {
+        if !self.send_slot_available() {
             return false;
         }
-        self.send_grace = None;
-        if let Some(composer) = self.composer.as_mut() {
-            composer.sending = false;
-        }
-        self.send_composer();
-        true
-    }
-
-    pub(super) fn send_composer(&mut self) {
         let Some(composer) = self.composer.as_ref() else {
-            return;
+            return false;
         };
         if composer.sending {
-            return;
+            return false;
         }
         if composer.original_loading {
             self.status = StatusLine::error(
                 "original MIME/recipients not ready; wait for cached or verified source",
             );
-            return;
+            return false;
         }
         if composer.to.trim().is_empty()
             && composer.cc.trim().is_empty()
             && composer.bcc.trim().is_empty()
         {
             self.status = StatusLine::error("Add at least one To, Cc or Bcc recipient");
-            return;
+            return false;
         }
         if let Err(error) =
             crate::outgoing::validate_recipients(&composer.to, &composer.cc, &composer.bcc)
         {
             self.status = StatusLine::error(format!("invalid recipient: {error:#}"));
+            return false;
+        }
+        if self.account().is_none() {
+            return false;
+        }
+        let mut composer = self.composer.take().expect("validated composer");
+        composer.close_send_preview();
+        self.detached_send = Some(DetachedSend {
+            account: self.account_index,
+            composer,
+            resumed_local_draft: self.resumed_draft_account.take() == Some(self.account_index),
+        });
+        self.pending_compose = None;
+        self.pending_draft = None;
+        // The progress card is driven by the send state, not by footer text.
+        self.status = StatusLine::context("ready");
+        true
+    }
+
+    fn begin_send_grace(&mut self) {
+        if self.detach_current_composer()
+            && !self.account_mut().is_some_and(AccountState::stage_send_undo)
+        {
+            // A full or busy undo queue must not turn confirmation into an
+            // immediate send. Restore the editor without losing its contents.
+            self.restore_detached_send(false);
+            self.status = StatusLine::error("mail undo queue busy; try sending again");
+        }
+    }
+
+    pub(super) fn restore_detached_send(&mut self, cancelled: bool) -> bool {
+        if self.pending_send.is_some() {
+            self.status = StatusLine::info("Email is still sending");
+            return false;
+        }
+        if self.composer.is_some() {
+            return false;
+        }
+        let Some(mut held) = self.detached_send.take() else {
+            return false;
+        };
+        self.select_account(held.account);
+        self.close_message();
+        held.composer.sending = false;
+        held.composer.close_send_preview();
+        self.composer = Some(held.composer);
+        self.resumed_draft_account = held.resumed_local_draft.then_some(held.account);
+        self.status = if cancelled {
+            StatusLine::notify_for("Send cancelled", Duration::from_secs(3))
+        } else {
+            StatusLine::info("Restored previous email for editing")
+        };
+        true
+    }
+
+    // Test the immediate submission path without waiting ten seconds.
+    #[cfg(test)]
+    pub(super) fn send_composer(&mut self) {
+        if self.detach_current_composer() {
+            self.submit_detached_send(false);
+        }
+    }
+
+    // A classified pre-submission failure can take the existing durable
+    // offline queue path, even if the user has switched to another account.
+    pub(super) fn submit_detached_send(&mut self, force_queue: bool) {
+        if self.pending_send.is_some() {
             return;
         }
-        let Some(account) = self.account() else {
-            return;
+        if let Err(error) = self.try_submit_detached_send(force_queue) {
+            self.status = StatusLine::error(format!(
+                "{error:#}; press Ctrl+n to restore your email"
+            ));
+        }
+    }
+
+    fn try_submit_detached_send(&mut self, force_queue: bool) -> anyhow::Result<()> {
+        let Some(held) = self.detached_send.as_ref() else {
+            return Ok(());
         };
-        let message = match outgoing_from_composer(composer, &account.from) {
-            Ok(message) => message,
-            Err(error) => {
-                self.status = StatusLine::error(format!("cannot prepare email: {error:#}"));
-                return;
-            }
-        };
+        let owner = held.account;
+        let account = self
+            .accounts
+            .get(owner)
+            .ok_or_else(|| anyhow::anyhow!("sending account no longer available"))?;
+        let composer = &held.composer;
+        let message =
+            outgoing_from_composer(composer, &account.from).context("cannot prepare email")?;
         let copy_to = crate::outgoing::sent_copy_targets(account.copy_to.as_deref());
         let sent_mailbox = account
             .mailboxes
             .iter()
             .find(|mailbox| mailbox.role == MailboxRole::Sent)
             .map(|mailbox| mailbox.name.clone());
-        // Validate the entire wire format BEFORE putting a send on the worker:
-        // headers, MIME, attachments, and SMTP envelope must all be buildable.
-        // Invalid mail remains editable and is never submitted to the relay.
-        if let Err(error) = crate::outgoing::build_outgoing(&message, &account.from) {
-            self.status = StatusLine::error(format!("cannot prepare outgoing email: {error:#}"));
-            return;
-        }
-        if account.capabilities.is_none() {
+        // Validate all headers, MIME and SMTP envelope before submission.
+        crate::outgoing::build_outgoing(&message, &account.from)
+            .context("cannot prepare outgoing email")?;
+        if force_queue || account.capabilities.is_none() {
             let draft_source = composer
                 .draft_source
                 .as_ref()
                 .map(|source| (source.mailbox.clone(), source.id.clone()));
-            let queued = match crate::outgoing::outbox::QueuedSend::new(
+            let queued = crate::outgoing::outbox::QueuedSend::new(
                 message,
                 sent_mailbox,
                 copy_to,
                 draft_source,
-            ) {
-                Ok(queued) => queued,
-                Err(error) => {
-                    self.status =
-                        StatusLine::error(format!("cannot queue offline email: {error:#}"));
-                    return;
-                }
-            };
-            if let Err(error) = self
-                .account_mut()
-                .expect("account exists")
+            )
+            .context("cannot queue offline email")?;
+            self.accounts[owner]
                 .queue_outgoing(queued)
-            {
-                self.status = StatusLine::error(format!("cannot queue offline email: {error:#}"));
-                return;
-            }
-            self.composer = None;
-            self.pending_compose = None;
-            self.resumed_draft_account = None;
-            self.status = StatusLine::info("message saved in offline Outbox; sends on reconnect");
-            return;
+                .context("cannot queue offline email")?;
+            self.detached_send = None;
+            self.status = StatusLine::notify("Email queued; will send when back online");
+            return Ok(());
         }
-        match account.worker.post(ActionKind::Send {
-            message,
-            sent_mailbox,
-            copy_to,
-        }) {
-            Ok(request_id) => {
-                self.pending_send = Some((self.account_index, request_id));
-                if let Some(composer) = self.composer.as_mut() {
-                    composer.sending = true;
-                }
-                self.status = StatusLine::info("sending message…");
-            }
-            Err(_) => {
-                // An enqueue failure definitely did not send; retain the draft.
-                self.status = StatusLine::error("mail worker queue is busy; message was not sent");
-            }
-        }
+        let request_id = account
+            .worker
+            .post(ActionKind::Send {
+                message,
+                sent_mailbox,
+                copy_to,
+            })
+            .map_err(|_| anyhow::anyhow!("mail worker queue is busy; email was not sent"))?;
+        self.pending_send = Some((owner, request_id));
+        Ok(())
     }
 }

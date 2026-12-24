@@ -242,7 +242,7 @@ impl App {
                 self.manual_review_selected = self
                     .manual_review_selected
                     .min(self.manual_review_count().saturating_sub(1));
-                self.status = StatusLine::temporary(
+                self.status = StatusLine::notify_for(
                     "review item resolved; no operation was retried",
                     Duration::from_secs(6),
                 );

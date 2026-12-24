@@ -20,7 +20,7 @@ impl App {
             account.normalize_search_selection();
             account.search_query.clone()
         };
-        self.status = StatusLine::info(format!("/{query}"));
+        self.status = StatusLine::context(format!("/{query}"));
     }
 
     pub(super) fn handle_search_key(&mut self, key: KeyEvent) {
@@ -93,7 +93,7 @@ impl App {
         self.status = if cleared {
             StatusLine::temporary("filter cleared", Duration::from_secs(1))
         } else {
-            StatusLine::info(status)
+            StatusLine::context(status)
         };
     }
 
@@ -278,7 +278,7 @@ impl App {
             account.native_search_editing = true;
             account.smooth_message_target = None;
         }
-        self.status = StatusLine::info("Server search: text, from:, subject:, is:unread");
+        self.status = StatusLine::context("Server search: text, from:, subject:, is:unread");
     }
 
     fn handle_native_search_key(&mut self, key: KeyEvent) {
@@ -522,7 +522,7 @@ impl App {
             if preview_split {
                 account.request_selected_body();
             }
-            self.status = StatusLine::info(if account.messages.is_empty() {
+            self.status = StatusLine::context(if account.messages.is_empty() {
                 format!("{label}…")
             } else {
                 format!("{label}: showing cached messages; checking server…")

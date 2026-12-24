@@ -149,11 +149,9 @@ impl App {
                 let uncertain_outbox_send = outbox_was_inflight && !outbox_requeued;
                 let send_failed = self.pending_send == Some((event.account, event.request_id));
                 if send_failed {
+                    // Keep the detached draft regardless of the currently
+                    // selected account. Never modify an unrelated editor.
                     self.pending_send = None;
-                    if let Some(composer) = self.composer.as_mut() {
-                        composer.sending = false;
-                        composer.close_send_preview();
-                    }
                 }
                 if mutation_failed && let Some(name) = account.current_mailbox.clone() {
                     account.invalidate_current_cache();
@@ -178,33 +176,43 @@ impl App {
                     // SMTP may have accepted DATA before the transport failed.
                     // Do not auto-retry; keep the composer/draft intact.
                     format!(
-                        "send failed or status uncertain: {error}; check Sent before retrying (draft retained)"
+                        "Email delivery uncertain: {error}; check Sent before retrying. Ctrl+n restores your draft"
                     )
                 } else {
                     format!("{}: {error}", account.name)
                 };
                 self.status = if outbox_requeued {
-                    StatusLine::temporary(message, Duration::from_secs(5))
+                    StatusLine::notify_for(message, Duration::from_secs(5))
                 } else {
                     StatusLine::temporary_error(message, Duration::from_secs(10))
                 };
                 if send_failed && safe_to_requeue {
-                    // We now know delivery was never attempted. The composer
-                    // still contains the complete message and attachments;
-                    // send_composer takes the offline Outbox path because the
-                    // connection failure cleared account.capabilities above.
-                    // If persistence fails, it retains the editable composer.
-                    self.send_composer();
+                    // Only a known pre-submission failure can automatically
+                    // fall back to the durable Outbox. Use the original owner,
+                    // not whichever account the user is browsing now.
+                    self.submit_detached_send(true);
                 }
             }
             WorkerEventKind::Stopped => {
+                // There will be no further acknowledgement from this worker.
+                // Its Outbox entries already durably say NeedsReview; remove
+                // only the live IDs so progress ends and review is available.
+                account.inflight_outbox.clear();
                 account.connecting = false;
                 account.connect_request_id = None;
                 account.mark_disconnected();
-                self.status = StatusLine::temporary_error(
-                    format!("{}: mail worker stopped; restart Jerc", account.name),
-                    Duration::from_secs(10),
-                );
+                self.status = if self.pending_send.is_some_and(|(owner, _)| owner == event.account) {
+                    self.pending_send = None;
+                    StatusLine::temporary_error(
+                        "Email delivery uncertain: mail worker stopped. Check Sent before retrying; Ctrl+n restores your draft",
+                        Duration::from_secs(10),
+                    )
+                } else {
+                    StatusLine::temporary_error(
+                        format!("{}: mail worker stopped; restart Jerc", account.name),
+                        Duration::from_secs(10),
+                    )
+                };
             }
             _ => unreachable!("worker event routed to wrong handler"),
         }

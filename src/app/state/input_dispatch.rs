@@ -72,7 +72,9 @@ impl App {
             && !self.theme_picker_visible
             && !self.attachment_picker_visible
         {
-            self.setup = Some(SetupWizard::new(false));
+            if self.send_slot_available() {
+                self.setup = Some(SetupWizard::new(false));
+            }
             return;
         }
         if self.manual_review_visible {
@@ -178,7 +180,9 @@ impl App {
             && !self.message_open
             && self.sidebar_visible
         {
-            if let Some(account) = self.account() {
+            if self.send_slot_available()
+                && let Some(account) = self.account()
+            {
                 self.remove_account_confirmation = Some(account.name.clone());
             }
             return;
@@ -236,7 +240,7 @@ impl App {
 
     pub fn handle_command(&mut self, command: Command) {
         if self.status.expired() {
-            self.status = StatusLine::info("ready");
+            self.status = StatusLine::context("ready");
         }
 
         match command {
@@ -244,8 +248,12 @@ impl App {
                 // Abrupt process exit could interrupt SMTP after the server
                 // accepted DATA, or cut short a queued move/delete. Wait for
                 // these tracked write operations, not for read-only fetching.
-                if self.pending_send.is_some() {
+                if self.pending_send.is_some() || self.send_grace_deadline().is_some() {
                     self.status = StatusLine::info("message still sending");
+                } else if self.detached_send.is_some() {
+                    self.status = StatusLine::error(
+                        "Recover your unsent email with Ctrl+n before quitting",
+                    );
                 } else if self.accounts.iter().any(|account| {
                     !account.pending_mutation_labels.is_empty()
                         || account.has_blocking_quit_writes()
@@ -352,7 +360,7 @@ impl App {
             Command::UndoMail => {
                 let count = self.take_count(1);
                 for _ in 0..count {
-                    if !self.undo_mail_action() {
+                    if !self.undo_mail_action() || self.composer.is_some() {
                         break;
                     }
                 }

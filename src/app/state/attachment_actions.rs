@@ -66,7 +66,7 @@ impl App {
             if self.attachment_pending.as_ref() == Some(&id)
                 && self.attachment_source.as_ref() == Some(&source)
             {
-                self.status = StatusLine::info("checking attachments…");
+                self.status = StatusLine::context("checking attachments…");
                 return;
             }
             let cache = account.raw_cache_key(&mailbox, &id);
@@ -82,7 +82,7 @@ impl App {
             self.attachment_source = Some(source);
             self.attachment_pending = Some(id);
             self.attachment_pending_request_id = Some(request_id);
-            self.status = StatusLine::info("checking attachments…");
+            self.status = StatusLine::context("checking attachments…");
             // Don't show a popup until MIME extraction confirms files exist.
             return;
         }
@@ -837,7 +837,7 @@ impl App {
         if let Some(error) = first_error {
             self.status = StatusLine::error(format!("saved {saved} file(s), error: {error}"));
         } else {
-            self.status = StatusLine::temporary(
+            self.status = StatusLine::notify_for(
                 format!("saved {saved} attachment(s) to {}", directory.display()),
                 Duration::from_secs(5),
             );
@@ -876,7 +876,7 @@ impl App {
         }) {
             Ok(id) => {
                 self.remote_transfer_request = Some(id);
-                self.status = StatusLine::info("downloading selected attachment(s)…");
+                self.status = StatusLine::context("downloading selected attachment(s)…");
                 true
             }
             Err(_) => {
@@ -1014,7 +1014,7 @@ impl App {
                     self.status =
                         StatusLine::error(format!("saved {count} file(s), error: {error}"));
                 } else {
-                    self.status = StatusLine::info(format!(
+                    self.status = StatusLine::notify(format!(
                         "saved {count} attachment(s) to {}",
                         directory.display()
                     ));

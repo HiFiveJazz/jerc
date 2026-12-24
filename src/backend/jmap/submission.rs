@@ -340,9 +340,9 @@ impl JmapBackend {
             affected_mailboxes: affected,
             sent_copy_saved: filed && !targets.is_empty(),
             sent_copy_warning: (!filed).then(|| if targets.is_empty() {
-                "JMAP submission accepted, but removing the temporary draft could not be confirmed".to_owned()
+                "Could not confirm removal of the temporary draft; check Drafts".to_owned()
             } else {
-                "JMAP submission accepted, but filing the Sent copy could not be confirmed; check Drafts and Sent".to_owned()
+                "Could not confirm the Sent copy; check Drafts and Sent".to_owned()
             }),
         }))
     }

@@ -34,7 +34,7 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
             compose_mode_style(mode, theme),
         ));
         spans.push(Span::raw(" "));
-        if !app.status.text.is_empty() {
+        if !app.status.is_toast() && !app.status.text.is_empty() {
             spans.push(Span::styled(
                 app.status.text.as_str(),
                 if app.status.is_error {
@@ -97,13 +97,8 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ));
         } else if account.is_loading_body() {
             spans.push(Span::raw("Loading message…"));
-        } else {
-            let style = if app.status.is_error {
-                theme.error()
-            } else {
-                theme.text()
-            };
-            spans.push(Span::styled(app.status.text.as_str(), style));
+        } else if !app.status.is_toast() {
+            spans.push(Span::styled(app.status.text.as_str(), theme.text()));
         }
         if !app.message_marked.is_empty() {
             spans.push(Span::styled(
@@ -114,7 +109,7 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         if app.preview_split {
             spans.push(Span::styled("    SPLIT", theme.muted()));
         }
-    } else {
+    } else if !app.status.is_toast() {
         spans.push(Span::raw(app.status.text.as_str()));
     }
     if let Some(count) = app.count_prefix {
@@ -142,12 +137,6 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
             mode_spans.push(Span::styled(
                 format!("  {} marked", app.notices.marked.len()),
                 theme.accent(),
-            ));
-        }
-        if app.status.is_error && !app.status.text.is_empty() {
-            mode_spans.push(Span::styled(
-                format!("  {}", app.status.text),
-                theme.error(),
             ));
         }
         frame.render_widget(

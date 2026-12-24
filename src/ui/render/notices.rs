@@ -7,7 +7,11 @@ pub(super) fn draw_notices(frame: &mut Frame<'_>, app: &mut App) {
     let area = centered_rect(frame.area(), 116, 88);
     frame.render_widget(Clear, area);
     let block = Block::default()
-        .title(format!(" {} Notices ", crate::ui::NOTICE_HAZARD_ICON))
+        .title(if app.notices.toast_history {
+            " Toast history · Tab: notices ".to_owned()
+        } else {
+            format!(" {} Notices · Tab: history ", crate::ui::NOTICE_HAZARD_ICON)
+        })
         .borders(Borders::ALL)
         .border_type(theme.border_type)
         .border_style(Style::default().fg(theme.warning))
@@ -128,6 +132,7 @@ fn draw_notice_list(
         let number = relative_number(position, app_modal.selected);
         let level_color = match notice.level {
             "Error" => theme.error,
+            "Info" if notice.kind == "Toast" => theme.accent,
             _ => theme.warning,
         };
         let mut cells = vec![
@@ -171,7 +176,11 @@ fn draw_notice_list(
     );
     if rows.is_empty() {
         let empty = if app_modal.query.is_empty() {
-            " No active notices"
+            if app_modal.toast_history {
+                " No recent messages"
+            } else {
+                " No active notices"
+            }
         } else {
             " No matching notices"
         };
@@ -181,8 +190,11 @@ fn draw_notice_list(
         );
     }
     let bottom = area.y + area.height.saturating_sub(footer_height);
-    let guidance =
-        "Queued work syncs when safe. Manual-review work is never retried automatically.";
+    let guidance = if app_modal.toast_history {
+        "Recent messages are kept for this session only. Enter to read details."
+    } else {
+        "Queued work syncs when safe. Manual-review work is never retried automatically."
+    };
     frame.render_widget(
         Paragraph::new(truncate_display_width(guidance, usize::from(area.width)))
             .style(theme.muted()),
@@ -252,11 +264,15 @@ fn notice_reader_lines(
         reader_labeled_line("Type: ", row.kind, label_style),
         reader_divider(theme, width),
         Line::raw(""),
-        Line::styled(
-            row.summary.clone(),
-            theme.text().add_modifier(Modifier::BOLD),
-        ),
     ];
+    if row.kind == "Toast" {
+        lines.extend(row.details.lines().map(|line| notice_detail_line(line, theme)));
+        return lines;
+    }
+    lines.push(Line::styled(
+        row.summary.clone(),
+        theme.text().add_modifier(Modifier::BOLD),
+    ));
     // Manual-review details already carry an account heading, which the new
     // reader header provides. Don't print it twice.
     let prefix = format!("{}  |  Manual review\n\n", row.account);

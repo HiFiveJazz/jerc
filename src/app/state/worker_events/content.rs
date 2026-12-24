@@ -293,7 +293,7 @@ impl App {
                 }
             }
             WorkerEventKind::MessageExported { path } => {
-                self.status = StatusLine::temporary(
+                self.status = StatusLine::notify_for(
                     format!("raw message exported to {}", path.display()),
                     Duration::from_secs(8),
                 );

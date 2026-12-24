@@ -57,6 +57,8 @@ mod app_controls;
 mod app_core;
 mod app_navigation;
 mod app_notices;
+mod toasts;
+pub(crate) use toasts::ToastEntry;
 mod app_reader;
 mod app_recovery;
 mod app_setup;
@@ -249,14 +251,48 @@ pub struct StatusLine {
     pub text: String,
     pub is_error: bool,
     expires_at: Option<Instant>,
+    revision: u64,
+    toast: bool,
 }
 
 impl StatusLine {
-    pub(crate) fn info(text: impl Into<String>) -> Self {
+    fn next_revision() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Persistent context (progress, search or idle state), not an alert.
+    pub(crate) fn context(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             is_error: false,
             expires_at: None,
+            revision: Self::next_revision(),
+            toast: false,
+        }
+    }
+
+    pub(crate) fn is_toast(&self) -> bool {
+        self.toast
+    }
+
+    /// Routine feedback belongs in the footer, not the notification history.
+    pub(crate) fn info(text: impl Into<String>) -> Self {
+        Self::context(text)
+    }
+
+    /// Explicitly announce a meaningful result, rather than routine feedback.
+    pub(crate) fn notify(text: impl Into<String>) -> Self {
+        Self {
+            toast: true,
+            ..Self::context(text)
+        }
+    }
+
+    pub(crate) fn notify_for(text: impl Into<String>, duration: Duration) -> Self {
+        Self {
+            toast: true,
+            ..Self::temporary(text, duration)
         }
     }
 
@@ -265,14 +301,19 @@ impl StatusLine {
             text: text.into(),
             is_error: true,
             expires_at: None,
+            revision: Self::next_revision(),
+            toast: true,
         }
     }
 
+    /// Short-lived footer feedback, without creating a toast.
     pub fn temporary(text: impl Into<String>, duration: Duration) -> Self {
         Self {
             text: text.into(),
             is_error: false,
             expires_at: Some(Instant::now() + duration),
+            revision: Self::next_revision(),
+            toast: false,
         }
     }
 
@@ -281,6 +322,8 @@ impl StatusLine {
             text: text.into(),
             is_error: true,
             expires_at: Some(Instant::now() + duration),
+            revision: Self::next_revision(),
+            toast: true,
         }
     }
 
@@ -773,6 +816,15 @@ struct PendingCompose {
     initial_body: String,
 }
 
+/// Ownership of a confirmed outgoing draft is independent of the active
+/// account and editor. Keep it until submission succeeds, is safely queued,
+/// or the user explicitly restores it (including after an ambiguous failure).
+struct DetachedSend {
+    account: usize,
+    composer: Composer,
+    resumed_local_draft: bool,
+}
+
 /// A pending read-only Drafts preview. Enter opens the normal reader first;
 /// the Yes/No dialog is shown only once the original MIME is ready.
 struct PendingDraft {
@@ -1228,6 +1280,7 @@ pub struct App {
     pub account_index: usize,
     pub focus: Focus,
     pub status: StatusLine,
+    toasts: toasts::ToastState,
     sync_spinner_frame: usize,
     pub startup_warnings: Vec<String>,
     pub show_startup_warnings: bool,
@@ -1360,9 +1413,9 @@ pub struct App {
     pending_draft: Option<PendingDraft>,
     /// Draft replacement cleanup is tied to the exact APPEND response.
     pending_draft_replacements: HashMap<(usize, u64), DraftSource>,
-    /// Only the corresponding SMTP worker response may close the composer.
+    /// Only the corresponding worker response may resolve the detached send.
     pending_send: Option<(usize, u64)>,
-    send_grace: Option<Instant>,
+    detached_send: Option<DetachedSend>,
     undo_checkpoint_path: Option<PathBuf>,
     contact_undo: VecDeque<contacts::ContactChange>,
     contact_redo: VecDeque<contacts::ContactChange>,

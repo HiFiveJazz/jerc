@@ -76,16 +76,18 @@ fn unrelated_worker_failure_cannot_unlock_or_discard_an_inflight_send() {
     app.send_composer();
     let (account_id, send_id) = app.pending_send.expect("send queued");
     assert_eq!(account_id, 0);
-    assert!(app.composer.as_ref().unwrap().sending);
+    assert!(app.composer.is_none(), "sending must not lock the editor");
+    assert!(app.detached_send.is_some());
     app.handle_worker_event(WorkerEvent {
         account: 0,
         request_id: send_id.saturating_add(1000),
         kind: WorkerEventKind::Error("unrelated mailbox error".into()),
     });
     assert!(
-        app.composer.as_ref().unwrap().sending,
-        "unrelated error cannot end a send"
+        app.detached_send.is_some(),
+        "unrelated error cannot discard a detached send"
     );
+    assert!(app.composer.is_none());
     assert_eq!(app.pending_send, Some((account_id, send_id)));
     let RuntimeEvent::ForegroundWorker { event, .. } =
         rx.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -95,6 +97,9 @@ fn unrelated_worker_failure_cannot_unlock_or_discard_an_inflight_send() {
     assert_eq!(event.request_id, send_id);
     app.handle_worker_event(event);
     assert!(app.pending_send.is_none());
+    assert!(app.composer.is_none(), "failure should not interrupt the reader");
+    assert!(app.status.text.contains("Ctrl+n"));
+    app.restore_postponed_composer();
     let composer = app.composer.as_ref().expect("unsent composer preserved");
     assert!(!composer.sending);
     assert_eq!(composer.body, "Unsent private message");
@@ -358,8 +363,11 @@ fn oauth_network_failure_before_smtp_automatically_queues_current_composer() {
     composer.to = "friend@example.net".into();
     composer.subject = "Offline reconnect".into();
     composer.body = "Message retained safely".into();
-    composer.sending = true;
-    app.composer = Some(composer);
+    app.detached_send = Some(DetachedSend {
+        account: 0,
+        composer,
+        resumed_local_draft: false,
+    });
     app.pending_send = Some((0, 814));
 
     app.handle_worker_event(WorkerEvent {
@@ -368,6 +376,7 @@ fn oauth_network_failure_before_smtp_automatically_queues_current_composer() {
         kind: WorkerEventKind::Error("OAuth token request failed (network/TLS error)".into()),
     });
     assert!(app.pending_send.is_none());
+    assert!(app.detached_send.is_none());
     assert!(app.accounts[0].capabilities.is_none());
     assert!(
         app.composer.is_none(),

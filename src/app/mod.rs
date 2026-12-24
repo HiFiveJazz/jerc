@@ -19,5 +19,5 @@ pub use state::{
 
 pub(crate) use state::{
     COMPOSE_TAB_SPACES, MailReviewItem, NoticeBrowser, NoticeRow, PatchDialog, SendPreviewMode,
-    Stage, attachment_safe_name, compose_body_rows,
+    Stage, ToastEntry, attachment_safe_name, compose_body_rows,
 };

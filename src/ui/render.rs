@@ -54,6 +54,7 @@ mod reader;
 mod send_review;
 mod setup;
 mod status;
+mod toasts;
 
 use self::attachments::*;
 use self::common::*;
@@ -76,6 +77,7 @@ use self::setup::*;
 use self::status::*;
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
+    app.refresh_toasts(std::time::Instant::now());
     app.reader_mouse_links.active = false;
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -210,6 +212,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     if !app.reader_mouse_links.active {
         app.reader_mouse_links = crate::ui::ReaderMouseLinks::default();
     }
+    toasts::draw_toasts(frame, app);
 }
 
 fn draw_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {

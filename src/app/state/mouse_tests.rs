@@ -703,7 +703,7 @@ fn mouse_send_review_selects_without_sending() {
     let composer = app.composer.as_ref().unwrap();
     assert!(composer.confirm_send);
     assert!(!composer.sending);
-    assert!(app.send_grace.is_none());
+    assert!(app.send_grace_deadline().is_none());
 }
 
 #[test]

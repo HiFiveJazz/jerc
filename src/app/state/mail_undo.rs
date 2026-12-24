@@ -7,6 +7,12 @@ const GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) enum MailUndo {
+    // The actual draft remains in App::detached_send. This marker is
+    // session-only: a checkpoint must never replay a previously staged send.
+    #[serde(skip)]
+    Send {
+        due: Instant,
+    },
     Seen {
         mailbox: String,
         identity: Option<CacheIdentity>,
@@ -33,6 +39,38 @@ pub(super) enum UndoState {
     Unavailable,
 }
 
+impl MailUndo {
+    fn is_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Send { .. }
+                | Self::Mutation {
+                    state: UndoState::Waiting(_) | UndoState::Queued | UndoState::InFlight(_),
+                    ..
+                }
+        )
+    }
+
+    fn waiting_deadline(&self, account: &AccountState) -> Option<Instant> {
+        match self {
+            Self::Send { due } => Some(*due),
+            Self::Mutation {
+                state: UndoState::Waiting(due),
+                identity,
+                source,
+                ..
+            } if !matches!(identity, Some(CacheIdentity::Jmap { .. }))
+                || (account.capabilities.is_some()
+                    && !account.connecting
+                    && !account.unverified_mailboxes.contains(source)) =>
+            {
+                Some(*due)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct WaitingMailProjection {
     identity: Option<CacheIdentity>,
     ids: Arc<HashSet<MessageId>>,
@@ -53,15 +91,7 @@ impl AccountState {
 
     fn push_undo(&mut self, entry: MailUndo) -> bool {
         if self.mail_undo.len() >= HISTORY_LIMIT {
-            let Some(index) = self.mail_undo.iter().position(|entry| {
-                !matches!(
-                    entry,
-                    MailUndo::Mutation {
-                        state: UndoState::Waiting(_) | UndoState::Queued | UndoState::InFlight(_),
-                        ..
-                    }
-                )
-            }) else {
+            let Some(index) = self.mail_undo.iter().position(|entry| !entry.is_pending()) else {
                 return false;
             };
             self.mail_undo.remove(index);
@@ -75,17 +105,19 @@ impl AccountState {
         self.pending_undo_refresh.is_empty()
             && count <= IDS_LIMIT
             && (self.mail_undo.len() < HISTORY_LIMIT
-                || self.mail_undo.iter().any(|entry| {
-                    !matches!(
-                        entry,
-                        MailUndo::Mutation {
-                            state: UndoState::Waiting(_)
-                                | UndoState::Queued
-                                | UndoState::InFlight(_),
-                            ..
-                        }
-                    )
-                }))
+                || self.mail_undo.iter().any(|entry| !entry.is_pending()))
+    }
+
+    pub(super) fn stage_send_undo(&mut self) -> bool {
+        if !self.pending_undo_refresh.is_empty()
+            || !self.push_undo(MailUndo::Send {
+                due: Instant::now() + GRACE,
+            })
+        {
+            return false;
+        }
+        self.mail_redo.clear();
+        true
     }
 
     /// Pending actions only affect the view. Keep canonical rows, pagination
@@ -374,10 +406,11 @@ impl App {
             a.mail_undo.iter().any(|entry| {
                 matches!(
                     entry,
-                    MailUndo::Mutation {
-                        state: UndoState::Waiting(_),
-                        ..
-                    }
+                    MailUndo::Send { .. }
+                        | MailUndo::Mutation {
+                            state: UndoState::Waiting(_),
+                            ..
+                        }
                 )
             })
         })
@@ -390,23 +423,23 @@ impl App {
                 account
                     .mail_undo
                     .iter()
-                    .filter_map(move |entry| match entry {
-                        MailUndo::Mutation {
-                            state: UndoState::Waiting(due),
-                            identity,
-                            source,
-                            ..
-                        } if !matches!(identity, Some(CacheIdentity::Jmap { .. }))
-                            || (account.capabilities.is_some()
-                                && !account.connecting
-                                && !account.unverified_mailboxes.contains(source)) =>
-                        {
-                            Some(*due)
-                        }
-                        _ => None,
-                    })
+                    .filter_map(move |entry| entry.waiting_deadline(account))
             })
             .min()
+    }
+
+    /// Only needed for send-specific progress and draft recovery. Submission
+    /// itself is scheduled by mail_undo_deadline / commit_due_mail_actions.
+    pub(super) fn send_grace_deadline(&self) -> Option<Instant> {
+        let held = self.detached_send.as_ref()?;
+        self.accounts
+            .get(held.account)?
+            .mail_undo
+            .iter()
+            .find_map(|entry| match entry {
+                MailUndo::Send { due } => Some(*due),
+                _ => None,
+            })
     }
 
     /// The runtime wakes at the exact deadline, not via an idle polling thread.
@@ -414,13 +447,32 @@ impl App {
         let mut changed = false;
         for index in 0..self.accounts.len() {
             loop {
-                let next = self.accounts[index].mail_undo.iter().position(|entry| {
-                    matches!(entry, MailUndo::Mutation { state: UndoState::Waiting(due), identity, source, .. } if *due <= now
-                        && (!matches!(identity, Some(CacheIdentity::Jmap { .. })) || (self.accounts[index].capabilities.is_some() && !self.accounts[index].connecting && !self.accounts[index].unverified_mailboxes.contains(source))))
+                let account = &self.accounts[index];
+                let next = account.mail_undo.iter().position(|entry| {
+                    entry
+                        .waiting_deadline(account)
+                        .is_some_and(|due| due <= now)
                 });
                 let Some(position) = next else {
                     break;
                 };
+                if matches!(
+                    self.accounts[index].mail_undo[position],
+                    MailUndo::Send { .. }
+                ) {
+                    // Remove the cancellable marker BEFORE submission. Once
+                    // posted, u must never attempt to recall or retry email.
+                    self.accounts[index].mail_undo.remove(position);
+                    if self
+                        .detached_send
+                        .as_ref()
+                        .is_some_and(|held| held.account == index)
+                    {
+                        self.submit_detached_send(false);
+                    }
+                    changed = true;
+                    continue;
+                }
                 self.accounts[index].waiting_mail_cache.get_mut().clear();
                 let (source, identity, ids, kind) =
                     match &mut self.accounts[index].mail_undo[position] {
@@ -536,6 +588,19 @@ impl App {
         let mut success = false;
         let mut redo = None;
         let status = match entry {
+            MailUndo::Send { .. } => {
+                // The stack already popped this marker. Restore the exact
+                // draft; only an explicit new confirmation can send it again.
+                if self
+                    .detached_send
+                    .as_ref()
+                    .is_some_and(|held| held.account == self.account_index)
+                {
+                    return self.restore_detached_send(true);
+                }
+                self.status = StatusLine::error("pending send draft not found");
+                return false;
+            }
             MailUndo::Seen {
                 mailbox,
                 identity,
@@ -667,7 +732,7 @@ impl App {
                     );
                     // Stop counted undo until the inverse is acknowledged; no
                     // assumption that the server actually applied it yet.
-                    StatusLine::info("undo syncing with server")
+                    StatusLine::context("undo syncing with server")
                 } else {
                     keep = Some(MailUndo::Mutation {
                         source,
@@ -810,6 +875,7 @@ pub(super) fn checkpoint_path(config: &Config) -> Option<PathBuf> {
 fn valid_history(entries: &VecDeque<MailUndo>) -> bool {
     entries.len() <= HISTORY_LIMIT
         && entries.iter().all(|entry| match entry {
+            MailUndo::Send { .. } => false,
             MailUndo::Seen { ids, .. } => !ids.is_empty() && ids.len() <= IDS_LIMIT,
             MailUndo::Mutation { ids, rows, .. } => {
                 !ids.is_empty()
@@ -822,6 +888,11 @@ fn valid_history(entries: &VecDeque<MailUndo>) -> bool {
 
 impl App {
     pub(super) fn save_undo_checkpoint(&mut self) -> std::io::Result<()> {
+        if self.send_grace_deadline().is_some() {
+            return Err(std::io::Error::other(
+                "pending send is session-only; undo or finish it first",
+            ));
+        }
         let Some(path) = self.undo_checkpoint_path.as_ref() else {
             return if self.has_waiting_mail_actions() {
                 Err(std::io::Error::other("undo storage unavailable"))
@@ -1009,6 +1080,11 @@ impl App {
             return false;
         };
         match entry {
+            MailUndo::Send { .. } => {
+                // An undone send reopens Compose, never a redo-able SMTP request.
+                self.status = StatusLine::error("confirm the restored draft to send again");
+                return false;
+            }
             MailUndo::Seen {
                 mailbox,
                 identity,
@@ -1105,7 +1181,7 @@ impl App {
                             },
                         ),
                     );
-                    self.status = StatusLine::info("redo syncing with server");
+                    self.status = StatusLine::context("redo syncing with server");
                 } else {
                     account.mail_redo.push_back(MailUndo::Mutation {
                         source,

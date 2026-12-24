@@ -28,7 +28,7 @@ impl App {
             cache_only: false,
             keepalive: None,
         }) {
-            Ok(_) => self.status = StatusLine::info("exporting raw message…"),
+            Ok(_) => self.status = StatusLine::context("exporting raw message…"),
             Err(_) => {
                 self.status = StatusLine::error("mail worker queue is busy; export not started");
             }
@@ -352,7 +352,7 @@ impl App {
             && loader.request(source.clone()).is_ok()
         {
             self.reader_image_pending = Some(source);
-            self.status = StatusLine::info("loading remote email image…");
+            self.status = StatusLine::context("loading remote email image…");
         } else {
             self.reader_image_size_hint = None;
         }

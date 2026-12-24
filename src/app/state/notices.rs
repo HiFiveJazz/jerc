@@ -5,6 +5,8 @@ use super::*;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NoticeBrowser {
+    /// Separate, non-persistent history of recent UI messages.
+    pub toast_history: bool,
     pub selected: usize,
     /// Stable identity so an arriving notice does not steal the cursor.
     pub focus_id: Option<String>,
@@ -229,6 +231,10 @@ impl App {
     }
 
     fn dismiss_notices(&mut self, ids: &[String]) -> bool {
+        if self.notices.toast_history {
+            // Session-only dismissal never touches notice acknowledgments or journals.
+            return self.dismiss_toast_history(ids);
+        }
         let active = self
             .notice_rows()
             .into_iter()
@@ -276,7 +282,11 @@ impl App {
     }
 
     pub(crate) fn filtered_notices(&self) -> Vec<NoticeRow> {
-        let mut rows = self.notice_rows();
+        let mut rows = if self.notices.toast_history {
+            self.toast_history_rows()
+        } else {
+            self.notice_rows()
+        };
         if !self.notices.query.trim().is_empty() {
             let query = self.notices.query.to_lowercase();
             rows.retain(|row| {
@@ -409,6 +419,13 @@ impl App {
         let count = self.notices.count.unwrap_or(1).min(9999);
         let mut preserve = false;
         match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.notices = NoticeBrowser {
+                    toast_history: !self.notices.toast_history,
+                    ..NoticeBrowser::default()
+                };
+                return;
+            }
             KeyCode::Esc
                 if self.notices.visual_anchor.is_some() || !self.notices.marked.is_empty() =>
             {

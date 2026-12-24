@@ -372,10 +372,12 @@ impl App {
                     // UID+FLAGS page before we reuse any old summary. Dropping
                     // the cache here would force full header downloads on
                     // precisely the refreshes that benefit from delta fetches.
-                    self.status = StatusLine::temporary(
-                        format!("{} new message(s) in {}", new_count, account.name,),
-                        Duration::from_secs(6),
-                    );
+                    let message = format!("{} new message(s) in {}", new_count, account.name);
+                    self.status = if self.new_mail_notifications_enabled {
+                        StatusLine::notify_for(message, Duration::from_secs(6))
+                    } else {
+                        StatusLine::temporary(message, Duration::from_secs(6))
+                    };
                     if self.new_mail_notifications_enabled {
                         // Read-only worker, never change Seen or block the UI.
                         if let Some(notice) =
@@ -558,7 +560,7 @@ impl App {
                     account.overlay_deferred_seen();
                     account.clamp_selection();
                     account.normalize_search_selection();
-                    self.status = StatusLine::info(format!(
+                    self.status = StatusLine::context(format!(
                         "{label}: {} messages loaded (Esc to exit)",
                         account.messages.len()
                     ));

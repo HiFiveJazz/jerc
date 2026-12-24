@@ -236,14 +236,221 @@ fn muted_audio_still_queues_one_notice_per_detected_arrival() {
                 inbox: None,
             },
         ));
+        app.refresh_toasts(Instant::now());
         if arrivals != 0 {
             let notice = app.take_new_mail_notice().expect("desktop notice");
             assert_eq!(notice.count, arrivals);
+            assert!(
+                app.toast_history_rows()[0]
+                    .details
+                    .contains("new message(s)")
+            );
         }
         assert!(app.take_new_mail_notice().is_none());
         assert!(!app.new_mail_sound_enabled());
     }
     assert_eq!(app.new_mail_count(), 3);
+    assert_eq!(app.toast_history_rows().len(), 2);
+}
+
+#[test]
+fn muted_new_mail_notifications_do_not_create_toasts() {
+    let (_root, mut app, _rx) = fixture();
+    online(&mut app);
+    app.accounts[0].capabilities = None;
+    app.accounts[0].current_mailbox = None;
+    app.new_mail_notifications_enabled = true;
+    app.handle_command(Command::ToggleNotifications);
+    assert!(!app.notifications_enabled());
+
+    assert!(!app.refresh_toasts(Instant::now()));
+    for (request_id, total) in [(60_030, 500), (60_031, 501)] {
+        app.accounts[0].status_requests.start(
+            request_id,
+            StatusRequest {
+                name: "INBOX".into(),
+                reason: StatusReason::Refresh,
+            },
+        );
+        app.handle_worker_event(event(
+            request_id,
+            WorkerEventKind::MailboxStatus {
+                name: "INBOX".into(),
+                total,
+                unread: 10,
+                inbox: None,
+            },
+        ));
+        assert!(!app.refresh_toasts(Instant::now()));
+        assert!(app.take_new_mail_notice().is_none());
+    }
+    assert_eq!(app.accounts[0].mailboxes[0].total, 501);
+    assert_eq!(app.new_mail_count(), 0);
+    assert!(!app.has_visible_toasts());
+    assert!(app.toast_history_rows().is_empty());
+}
+
+#[test]
+fn switching_accounts_keeps_feedback_out_of_toast_history() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["cur", "new", "tmp"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    let mut config = Config::single_maildir("Personal".into(), root.path().into());
+    let mut work = config.accounts[0].clone();
+    work.name = "Work".into();
+    config.accounts.push(work);
+
+    let (tx, _rx) = sync_channel(32);
+    let workers = (0..config.accounts.len())
+        .map(|index| {
+            WorkerHandle::spawn(
+                index,
+                Box::new(crate::backend::MaildirBackend::new(root.path().into())),
+                None,
+                None,
+                tx.clone(),
+            )
+        })
+        .collect();
+    let mut app = App::new(&config, workers);
+    app.select_account(1);
+    assert_eq!(app.account_index, 1);
+    assert_eq!(app.status.text, "account: Work");
+    assert!(!app.refresh_toasts(Instant::now()));
+    app.select_account(0);
+    assert_eq!(app.status.text, "account: Personal");
+    assert!(!app.refresh_toasts(Instant::now()));
+    assert!(!app.has_visible_toasts());
+    assert!(app.toast_history_rows().is_empty());
+}
+
+#[test]
+fn background_send_uses_original_account_and_does_not_close_reader_on_completion() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["cur", "new", "tmp"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    let mut config = Config::single_maildir("Personal".into(), root.path().into());
+    config.accounts[0].from = Some("sender@example.org".into());
+    let mut work = config.accounts[0].clone();
+    work.name = "Work".into();
+    work.from = Some("other@example.org".into());
+    config.accounts.push(work);
+
+    let (tx, _rx) = sync_channel(32);
+    let workers = (0..config.accounts.len())
+        .map(|index| {
+            WorkerHandle::spawn(
+                index,
+                Box::new(crate::backend::MaildirBackend::new(root.path().into())),
+                None,
+                None, // No transport: no real network delivery in the test.
+                tx.clone(),
+            )
+        })
+        .collect();
+    let mut app = App::new(&config, workers);
+    online(&mut app);
+    let mut composer = Composer::new();
+    composer.to = "friend@example.org".into();
+    composer.body = "send from my original account".into();
+    composer.prepare_send_preview().unwrap();
+    app.composer = Some(composer);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let due = app.mail_undo_deadline().expect("undo window");
+    assert!(app.composer.is_none());
+    assert!(app.pending_send.is_none());
+
+    app.select_account(1);
+    assert_eq!(app.account_index, 1);
+    app.refresh_toasts(Instant::now());
+    assert!(app.visible_toasts().any(|toast| toast.text.contains("switch back to undo")));
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(app.send_grace_deadline().is_some(), "Undo is per account");
+    app.message_open = true;
+    assert!(app.commit_due_mail_actions(due));
+    assert!(app.send_grace_deadline().is_none());
+    let (owner, request_id) = app.pending_send.expect("original account send");
+    assert_eq!(owner, 0);
+    assert!(app.message_open);
+    app.refresh_toasts(Instant::now());
+    assert!(app.visible_toasts().any(|toast| toast.text == "Sending…"));
+
+    // Only the matching result releases the held draft. The inbox/reader
+    // selected in the meantime must not be closed or switched.
+    app.handle_worker_event(event(
+        request_id,
+        WorkerEventKind::MessageSent {
+            smtp_status: "250 2.0.0 Accepted".into(),
+            sent_mailbox: None,
+            affected_mailboxes: vec![],
+            sent_copy_saved: false,
+            sent_copy_warning: None,
+            sent_copy_disabled: false,
+        },
+    ));
+    assert_eq!(app.account_index, 1);
+    assert!(app.message_open);
+    assert!(app.composer.is_none());
+    assert!(app.detached_send.is_none());
+    assert!(app.pending_send.is_none());
+    app.refresh_toasts(Instant::now());
+    assert!(app.visible_toasts().any(|toast| toast.text == "Email sent"));
+    assert!(!app.visible_toasts().any(|toast| toast.text.starts_with("Sending")));
+
+    // A subsequent failed transmission is also owned by its original account.
+    app.select_account(0);
+    let mut composer = Composer::new();
+    composer.to = "friend@example.org".into();
+    composer.body = "do not lose this message".into();
+    app.composer = Some(composer);
+    app.send_composer();
+    let (owner, failed_request_id) = app.pending_send.expect("second send");
+    assert_eq!(owner, 0);
+    app.select_account(1);
+    app.handle_worker_event(error(failed_request_id, "submission result unknown"));
+    assert!(app.pending_send.is_none());
+    assert!(app.composer.is_none());
+    assert_eq!(app.account_index, 1);
+    assert!(app.detached_send.is_some());
+    app.handle_command(Command::Quit);
+    assert!(!app.should_quit);
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    assert_eq!(app.account_index, 0);
+    assert_eq!(app.composer.as_ref().unwrap().body, "do not lose this message");
+    assert!(app.detached_send.is_none());
+}
+
+#[test]
+fn confirmed_send_and_raw_export_still_announce_results() {
+    let (root, mut app, _rx) = fixture();
+    app.pending_send = Some((0, 60_040));
+    app.handle_worker_event(event(
+        60_040,
+        WorkerEventKind::MessageSent {
+            smtp_status: "250 OK".into(),
+            sent_mailbox: None,
+            affected_mailboxes: vec![],
+            sent_copy_saved: false,
+            sent_copy_warning: None,
+            sent_copy_disabled: false,
+        },
+    ));
+    assert!(app.pending_send.is_none());
+    assert!(app.refresh_toasts(Instant::now()));
+    assert_eq!(app.toast_history_rows()[0].details, "Email sent");
+
+    app.handle_worker_event(event(
+        60_041,
+        WorkerEventKind::MessageExported {
+            path: root.path().join("message.eml"),
+        },
+    ));
+    assert!(app.refresh_toasts(Instant::now()));
+    let rows = app.toast_history_rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].details.contains("raw message exported"));
 }
 
 #[test]
@@ -791,7 +998,7 @@ fn footer_stops_spinning_after_failed_mailbox_list() {
     use ratatui::{Terminal, backend::TestBackend};
     let (_root, mut app, _rx) = fixture();
     waiting_for_list(&mut app, 74);
-    cached_message(&mut app);
+    let cached_id = cached_message(&mut app);
     app.sidebar_visible = false;
     app.handle_worker_event(error(74, "broken pipe"));
     let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
@@ -807,13 +1014,44 @@ fn footer_stops_spinning_after_failed_mailbox_list() {
         !footer.contains("Syncing with server"),
         "stale footer: {footer}"
     );
+    // The non-modal toast temporarily covers the right-hand part of the
+    // first message row. Verify the cached message is still navigable and
+    // the error is displayed before advancing the toast's dismissal deadline.
+    assert!(!app.syncing_with_server());
+    let account = &app.accounts[0];
+    assert!(account.visible_message_indices().iter().any(|&index| {
+        account.messages[index].id == cached_id
+    }));
+    assert!(app.visible_toasts().any(|toast| toast.is_error));
+    let row = (0..100u16)
+        .map(|x| buffer[(x, 1)].symbol())
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(row.contains("Error"), "missing error toast: {row}");
+
+    // Expire without sleeping, just as the runtime's deadline handler does.
+    let deadline = app.toast_deadline().expect("error toast deadline");
+    assert!(app.refresh_toasts(deadline));
+    assert!(!app.has_visible_toasts());
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
     let row = (0..100u16)
         .map(|x| buffer[(x, 1)].symbol())
         .collect::<Vec<_>>()
         .concat();
     assert!(
         row.contains("Safe offline message"),
-        "cached message lost: {row}"
+        "cached message lost after toast expiration: {row}"
+    );
+    let footer = (0..100u16)
+        .map(|x| buffer[(x, 11)].symbol())
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(
+        !footer.contains("Syncing with server"),
+        "stale footer after toast expiration: {footer}"
     );
 }
 

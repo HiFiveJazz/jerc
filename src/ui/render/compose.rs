@@ -407,7 +407,9 @@ pub(super) fn draw_compose_file_picker(frame: &mut Frame<'_>, app: &mut App) {
             }
         };
         frame.render_widget(Paragraph::new(lines), preview);
-        if let Some(protocol) = app.compose_file_preview_image() {
+        if !app.has_visible_toasts()
+            && let Some(protocol) = app.compose_file_preview_image()
+        {
             let size = protocol.size();
             if size.width <= preview.width && size.height <= preview.height {
                 let image_area = Rect::new(

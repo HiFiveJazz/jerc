@@ -39,6 +39,9 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) {
+        if self.handle_toast_mouse(mouse) {
+            return;
+        }
         let viewport = ratatui::layout::Rect::new(0, 0, width, height);
         if self.flag_picker.is_some() {
             if self.help_visible {
@@ -768,10 +771,7 @@ impl App {
             {
                 return true;
             }
-            if entry.category == "Send preview"
-                && !composer.confirm_send
-                && !(entry.key.contains("pending") && self.send_grace.is_some())
-            {
+            if entry.category == "Send preview" && !composer.confirm_send {
                 return true;
             }
             if !composer.confirm_send
