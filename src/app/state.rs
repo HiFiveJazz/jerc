@@ -1377,7 +1377,25 @@ mod preview_width_tests;
 #[cfg(test)]
 mod received_attachment_browser_tests;
 #[cfg(test)]
-mod tests;
+mod attachment_tests;
+#[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
+mod compose_tests;
+#[cfg(test)]
+mod contacts_tests;
+#[cfg(test)]
+mod mouse_tests;
+#[cfg(test)]
+mod mutation_tests;
+#[cfg(test)]
+mod navigation_tests;
+#[cfg(test)]
+mod notice_tests;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod test_support;
 
 // Simulate arbitrary worker completion order, disconnections, and reconnections.
 // Keep these tests separate from reader/editor behavior tests.

@@ -74,8 +74,9 @@ behavior and cache-size limits intact when reorganizing them.
 
 ## Where tests belong
 
-Large unit and regression suites live in `tests.rs` or named `*_tests.rs`
-files **beside their production module**, for example:
+All unit and regression tests live in `tests.rs` or named `*_tests.rs`
+files **beside their production module**. This applies even to a single test.
+Use focused sibling modules instead of a catch-all test file, for example:
 
 - `src/backend/jmap/tests.rs` exercises JMAP parsing and synchronization.
 - `src/backend/imap/tests.rs` exercises IMAP behavior.
@@ -85,12 +86,19 @@ files **beside their production module**, for example:
   cover persistence, cache compatibility, and offline mutations.
 - `src/mail/tests.rs`, `src/ui/render/tests.rs`, and `src/setup/tests.rs`
   cover MIME/HTML, rendering, and onboarding respectively.
+- `src/app/state/compose_tests.rs`, `src/app/state/notice_tests.rs`, and
+  `src/app/state/mutation_tests.rs` cover their state-machine responsibilities;
+  shared state-test fixtures live in `src/app/state/test_support.rs`.
+- A unit suite for `src/config.rs` lives in `src/config/tests.rs`.
+- Root `tests/` is reserved for Cargo integration tests against public APIs.
 
 These files are declared as ordinary `#[cfg(test)] mod ...;` child modules.
 Tests retain access to the immediate parent's private helpers through
 `super::`, without making production APIs public just for testing.
-Keep a small local test next to a helper when it clarifies the implementation;
-move a large suite out when it obscures the code newcomers need to read.
+Do not put test bodies or inline test modules in production source files.
+Keep existing platform/feature guards and privacy boundaries when moving tests.
+Test-only helpers that must access private implementation details may remain
+behind `#[cfg(test)]`; shared fixtures should live with the test suites.
 Avoid real provider credentials in tests, and use deterministic fixtures.
 
 ## Local checks

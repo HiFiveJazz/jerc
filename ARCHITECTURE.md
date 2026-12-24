@@ -20,7 +20,7 @@ Remote image worker ── bounded fetch/decode ─────┤
 
 The renderer is divided by surface (`src/ui/render/{mail_list,reader,compose,contacts,attachments,dialogs,help,status,setup}.rs`) with shared formatting in `common.rs`. The root `src/ui/render.rs` owns layout and overlay ordering. These modules use the same app state and theme; the split is organizational and does not change rendering behavior.
 
-`src/app/state.rs` defines the single UI-owned `App`/`AccountState` data model, configuration-independent limits, and state types. Methods are grouped by responsibility under `src/app/state/`: `account_state.rs` holds per-account selection/prefetch behavior; `app_core.rs`, `app_recovery.rs`, and `app_notices.rs` handle common state, connection recovery, and warnings; `app_setup.rs`, `app_animation.rs`, `app_navigation.rs`, `app_reader.rs`, and `app_controls.rs` implement the corresponding app interactions. Reusable MIME, clipboard, attachment, and viewport utilities have dedicated `*_util.rs` modules. Existing feature modules (`initialization.rs`, `input_dispatch.rs`, `mouse.rs`, `reader_text.rs`, Compose, Contacts, cache and worker events) remain separate. **All of these files implement or support the same state types**, not separate state stores. State regression tests live beside the implementation.
+`src/app/state.rs` defines the single UI-owned `App`/`AccountState` data model, configuration-independent limits, and state types. Methods are grouped by responsibility under `src/app/state/`: `account_state.rs` holds per-account selection/prefetch behavior; `app_core.rs`, `app_recovery.rs`, and `app_notices.rs` handle common state, connection recovery, and warnings; `app_setup.rs`, `app_animation.rs`, `app_navigation.rs`, `app_reader.rs`, and `app_controls.rs` implement the corresponding app interactions. Reusable MIME, clipboard, attachment, and viewport utilities have dedicated `*_util.rs` modules. Existing feature modules (`initialization.rs`, `input_dispatch.rs`, `mouse.rs`, `reader_text.rs`, Compose, Contacts, cache and worker events) remain separate. **All of these files implement or support the same state types**, not separate state stores. State regression tests live in focused sibling test modules (for example, `compose_tests.rs`, `notice_tests.rs`, and `mutation_tests.rs`), with shared fixtures in `test_support.rs`.
 
 The shared behavior layer is:
 
@@ -111,9 +111,10 @@ Esc follows modal semantics: VISUAL → NORMAL, INSERT → NORMAL, and only Esc 
 - **Presentation:** `src/ui/render.rs` orchestrates draw order; individual
   renderers only borrow current state and format it for Ratatui.
 
-Large tests for a module live in its adjacent `tests.rs`, while smaller focused
-regressions may remain in named sibling test modules. Moving a test does not
-change its `#[cfg(test)]` build conditions, module path, or access permissions.
+All unit tests live in adjacent `tests.rs` or focused `*_tests.rs` modules,
+never inline in production implementation files. Root `tests/` contains
+Cargo integration tests. Preserve platform and feature guards, private access,
+and test behavior when moving tests; regrouped suites may have new module paths.
 
 ## Performance invariants
 
