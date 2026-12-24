@@ -230,6 +230,93 @@ impl App {
         (!self.notice_rows().is_empty()).then(|| format!("  {}", crate::ui::NOTICE_HAZARD_ICON))
     }
 
+    /// Only prune presentation metadata, never a durable journal. A review
+    /// entry may be temporarily invisible while an operation is in flight.
+    /// Keep its acknowledgment/dismissal until that record actually leaves
+    /// the queue. Unreadable journals cannot prove that an identity is stale.
+    pub(super) fn pruned_notice_metadata(&self) -> (HashSet<String>, HashMap<String, u64>) {
+        if self.accounts.iter().any(|account| {
+            account
+                .cache_writer
+                .as_ref()
+                .is_some_and(|writer| !writer.mutations_available())
+                || account
+                    .outbox_store
+                    .as_ref()
+                    .is_some_and(|store| !store.is_readable())
+        }) {
+            return (
+                self.acknowledged_warning_keys.clone(),
+                self.notice_first_seen.clone(),
+            );
+        }
+        let mut identities: HashSet<_> = self.notice_identity_digests().into_iter().collect();
+        let mut dismissals: HashSet<_> = self
+            .all_notice_rows()
+            .iter()
+            .map(|row| notices::dismissed_notice_key(&row.id))
+            .collect();
+        for account in &self.accounts {
+            for entry in &account.deferred_mutations {
+                let key = mutation_notice_key(entry);
+                let review = key_digest(&format!("review-mutation:{}:{key}", account.name));
+                dismissals.insert(notices::dismissed_notice_key(&review));
+                identities.insert(review);
+                identities.insert(key_digest(&format!("queue-mutation:{}:{key}", account.name)));
+            }
+            for entry in &account.outbox {
+                let review = key_digest(&format!("review-outbox:{}:{}", account.name, entry.id));
+                dismissals.insert(notices::dismissed_notice_key(&review));
+                identities.insert(review);
+                identities.insert(key_digest(&format!("queue-send:{}:{}", account.name, entry.id)));
+            }
+        }
+
+        let mut keys = self.acknowledged_warning_keys.clone();
+        keys.retain(|key| identities.contains(key) || dismissals.contains(key));
+        let mut first_seen = self.notice_first_seen.clone();
+        first_seen.retain(|key, _| identities.contains(key));
+        (keys, first_seen)
+    }
+
+    /// Write only changed metadata; commit to the UI after the atomic write.
+    /// A failed save leaves the previous in-memory and on-disk state intact,
+    /// so maintenance can retry without silently losing an acknowledgment.
+    pub(super) fn persist_notice_metadata(
+        &mut self,
+        keys: HashSet<String>,
+        first_seen: HashMap<String, u64>,
+    ) -> std::io::Result<bool> {
+        if keys == self.acknowledged_warning_keys && first_seen == self.notice_first_seen {
+            return Ok(false);
+        }
+        if let Some(store) = &self.notice_ack_store {
+            store.save_state(&keys, &first_seen)?;
+        }
+        self.acknowledged_warning_keys = keys;
+        self.notice_first_seen = first_seen;
+        Ok(true)
+    }
+
+    /// Periodic UI-state maintenance does not mark any new warning as seen,
+    /// submit a mail operation, or modify either recovery journal.
+    pub(crate) fn prune_stale_notice_metadata(&mut self) -> bool {
+        if self.acknowledged_warning_keys.is_empty() && self.notice_first_seen.is_empty() {
+            return false;
+        }
+        let (keys, first_seen) = self.pruned_notice_metadata();
+        match self.persist_notice_metadata(keys, first_seen) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.status = StatusLine::temporary_error(
+                    format!("could not compact notice acknowledgments: {error}"),
+                    Duration::from_secs(6),
+                );
+                true
+            }
+        }
+    }
+
     /// Store only digests of the inspected identities, never mailbox names or
     /// message UIDs. Acknowledgment silences the banner, not the durable WAL.
     pub fn inspect_warnings(&mut self) {
@@ -238,29 +325,14 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let active = current.iter().cloned().collect::<HashSet<_>>();
-        self.notice_first_seen
-            .retain(|identity, _| active.contains(identity));
+        let (mut keys, mut first_seen) = self.pruned_notice_metadata();
         for (order, identity) in current.iter().enumerate() {
-            self.notice_first_seen
+            first_seen
                 .entry(identity.clone())
                 .or_insert(now.saturating_add(order as u64));
         }
-        // Keep explicit dismissals of still-active rows separate from the
-        // ordinary banner acknowledgment. Both are digests in the same private
-        // persisted store, so no new journal or persistence component is needed.
-        let active_dismissals = self
-            .all_notice_rows()
-            .iter()
-            .map(|row| notices::dismissed_notice_key(&row.id))
-            .collect::<HashSet<_>>();
-        self.acknowledged_warning_keys
-            .retain(|key| active_dismissals.contains(key));
-        self.acknowledged_warning_keys.extend(current);
-        if let Some(store) = &self.notice_ack_store
-            && let Err(error) =
-                store.save_state(&self.acknowledged_warning_keys, &self.notice_first_seen)
-        {
+        keys.extend(current);
+        if let Err(error) = self.persist_notice_metadata(keys, first_seen) {
             self.status = StatusLine::temporary_error(
                 format!("could not persist notice acknowledgment: {error}"),
                 Duration::from_secs(6),

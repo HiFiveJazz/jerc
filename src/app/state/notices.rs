@@ -234,7 +234,7 @@ impl App {
             .into_iter()
             .map(|row| row.id)
             .collect::<HashSet<_>>();
-        let mut keys = self.acknowledged_warning_keys.clone();
+        let (mut keys, first_seen) = self.pruned_notice_metadata();
         let mut removed = 0;
         for id in ids {
             if active.contains(id) && keys.insert(dismissed_notice_key(id)) {
@@ -246,16 +246,13 @@ impl App {
         }
         // Save before mutating the live view. Failure never silently discards
         // a warning, and no mail/server operation is invoked by dismissal.
-        if let Some(store) = &self.notice_ack_store
-            && let Err(error) = store.save_state(&keys, &self.notice_first_seen)
-        {
+        if let Err(error) = self.persist_notice_metadata(keys, first_seen) {
             self.status = StatusLine::temporary_error(
                 format!("could not save dismissed notices: {error}"),
                 Duration::from_secs(6),
             );
             return false;
         }
-        self.acknowledged_warning_keys = keys;
         self.status = StatusLine::temporary(
             format!(
                 "{removed} {} dismissed",

@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 1;
 const MAX_FILE_BYTES: u64 = 160 * 1024;
+// Older writers checked the number of keys but not the serialized size.
+// Accept bounded, structurally valid legacy files so maintenance can compact
+// them; new writes must always fit the original 160 KiB budget.
+const MAX_LEGACY_FILE_BYTES: u64 = 384 * 1024;
 const MAX_KEYS: usize = 2048;
 
 #[derive(Debug)]
@@ -75,14 +79,14 @@ impl NoticeAcknowledgments {
             }
             Err(error) => return Err(error),
         };
-        if !metadata.file_type().is_file() || metadata.len() > MAX_FILE_BYTES {
+        if !metadata.file_type().is_file() || metadata.len() > MAX_LEGACY_FILE_BYTES {
             return Err(std::io::Error::other("invalid notice acknowledgment file"));
         }
         let mut bytes = Vec::new();
         File::open(&self.path)?
-            .take(MAX_FILE_BYTES + 1)
+            .take(MAX_LEGACY_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
+        if bytes.len() as u64 > MAX_LEGACY_FILE_BYTES {
             return Err(std::io::Error::other(
                 "notice acknowledgment file too large",
             ));
@@ -119,6 +123,13 @@ impl NoticeAcknowledgments {
         }
         if keys.len() > MAX_KEYS || first_seen.len() > MAX_KEYS {
             return Err(std::io::Error::other("too many notice acknowledgments"));
+        }
+        if !keys
+            .iter()
+            .chain(first_seen.keys())
+            .all(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(std::io::Error::other("invalid notice acknowledgments"));
         }
         let parent = self
             .path
@@ -158,6 +169,12 @@ impl NoticeAcknowledgments {
                 first_seen: first_seen.clone(),
             },
         )?;
+        // Check the flushed JSON before replacing the last readable file.
+        if tmp.as_file().metadata()?.len() > MAX_FILE_BYTES {
+            return Err(std::io::Error::other(
+                "notice acknowledgments exceed the 160 KiB size limit",
+            ));
+        }
         tmp.as_file().sync_all()?;
         tmp.persist(&self.path).map_err(|error| error.error)?;
         #[cfg(unix)]
@@ -231,5 +248,58 @@ mod tests {
                 .unwrap()
                 .1
         );
+    }
+    #[test]
+    fn oversized_acknowledgment_save_preserves_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ack.json");
+        let store = NoticeAcknowledgments::for_test(path.clone());
+        let original = HashSet::from([key_digest("original")]);
+        store.save(&original).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let keys: HashSet<_> = (0..MAX_KEYS)
+            .map(|index| key_digest(&format!("notice:{index}")))
+            .collect();
+        let seen = keys
+            .iter()
+            .map(|key| (key.clone(), 1_797_600_000_000))
+            .collect();
+        assert!(store.save_state(&keys, &seen).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(store.read().unwrap(), original);
+    }
+
+    #[test]
+    fn valid_oversized_legacy_file_can_be_compacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ack.json");
+        let keys: Vec<_> = (0..MAX_KEYS)
+            .map(|index| key_digest(&format!("legacy:{index}")))
+            .collect();
+        let first_seen = keys
+            .iter()
+            .map(|key| (key.clone(), 1_797_600_000_000))
+            .collect();
+        let file = FileFormat {
+            version: VERSION,
+            keys: keys.clone(),
+            first_seen,
+        };
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert!(bytes.len() as u64 > MAX_FILE_BYTES);
+        assert!((bytes.len() as u64) <= MAX_LEGACY_FILE_BYTES);
+        fs::write(&path, bytes).unwrap();
+
+        let store = NoticeAcknowledgments::for_test(path.clone());
+        let (loaded, seen) = store.read_state().unwrap();
+        assert_eq!(loaded.len(), MAX_KEYS);
+        assert_eq!(seen.len(), MAX_KEYS);
+
+        let active = HashSet::from([keys[0].clone()]);
+        let timestamps = HashMap::from([(keys[0].clone(), seen[&keys[0]])]);
+        store.save_state(&active, &timestamps).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES);
+        assert_eq!(store.read_state().unwrap(), (active, timestamps));
     }
 }

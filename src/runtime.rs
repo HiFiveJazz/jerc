@@ -549,6 +549,7 @@ fn event_loop(
     let mut next_reconnect = Instant::now() + Duration::from_secs(10);
     let mut next_recovery_check = Instant::now() + Duration::from_secs(2);
     let mut next_size_check = Instant::now() + TERMINAL_SIZE_RECHECK;
+    let mut next_notice_maintenance = Instant::now() + Duration::from_secs(30);
     let mut resume_detector = ResumeGapDetector::new();
     let mut notification_children = Vec::new();
 
@@ -580,6 +581,12 @@ fn event_loop(
         }
         if app.commit_due_mail_actions(now) {
             render(terminal, app)?;
+        }
+        if now >= next_notice_maintenance {
+            next_notice_maintenance = now + Duration::from_secs(30);
+            if app.prune_stale_notice_metadata() {
+                render(terminal, app)?;
+            }
         }
         if app.expire_status() {
             render(terminal, app)?;
@@ -644,6 +651,7 @@ fn event_loop(
                 .min(next_recovery_check)
                 .min(next_size_check)
         };
+        let deadline = deadline.min(next_notice_maintenance);
         let deadline = if app.animation_active() {
             deadline.min(next_animation_frame)
         } else {

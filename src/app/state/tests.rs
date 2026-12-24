@@ -4932,6 +4932,117 @@ fn dismissed_notice_stays_hidden_across_acknowledgment_and_restart() {
 }
 
 #[test]
+fn notice_maintenance_bounds_long_running_metadata_without_acknowledging_new_warnings() {
+    use crate::worker::WorkerHandle;
+    use std::sync::mpsc::sync_channel;
+
+    let root = tempfile::tempdir().unwrap();
+    let (tx, _rx) = sync_channel(8);
+    let worker = WorkerHandle::spawn(
+        0,
+        Box::new(crate::backend::MaildirBackend::new(root.path().into())),
+        None,
+        None,
+        tx,
+    );
+    let config = crate::config::Config::single_maildir("Local".into(), root.path().into());
+    let mut app = super::App::new(&config, vec![worker]);
+
+    // Exceed the old 2,048-key cap over a long session. No filesystem
+    // writes in this stress loop; separate tests cover the on-disk limit.
+    for index in 0..3000 {
+        let warning = format!("transient configuration warning {index}");
+        app.startup_warnings = vec![warning.clone()];
+        app.inspect_warnings();
+        assert!(app.visible_warnings().is_empty());
+        assert_eq!(app.acknowledged_warning_keys.len(), 1);
+        assert_eq!(app.notice_first_seen.len(), 1);
+
+        app.startup_warnings = vec![format!("new uninspected warning {index}")];
+        assert!(app.prune_stale_notice_metadata());
+        assert!(app.acknowledged_warning_keys.is_empty());
+        assert!(app.notice_first_seen.is_empty());
+        assert_eq!(app.visible_warnings(), app.startup_warnings);
+        assert!(!app.prune_stale_notice_metadata());
+    }
+}
+
+#[test]
+fn notice_maintenance_preserves_hidden_inflight_review_and_prunes_only_resolved_metadata() {
+    use crate::app::state::notice_ack::NoticeAcknowledgments;
+    use crate::cache::{DeferredMutation, DeferredMutationKind, DeferredMutationState, Writer};
+    use crate::worker::WorkerHandle;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::sync::mpsc::sync_channel;
+
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("mutations.json");
+    let ack = root.path().join("ack.json");
+    let (tx, _rx) = sync_channel(8);
+    let worker = WorkerHandle::spawn(
+        0,
+        Box::new(crate::backend::MaildirBackend::new(root.path().into())),
+        None,
+        None,
+        tx,
+    );
+    let config = crate::config::Config::single_maildir("Local".into(), root.path().into());
+    let mut app = super::App::new(&config, vec![worker]);
+    app.startup_warnings.clear();
+    let entry = DeferredMutation {
+        mailbox: "INBOX".into(),
+        validity: 1,
+        ids: vec![MessageId("imap-uid:1:4225".into())],
+        kind: DeferredMutationKind::Delete,
+        state: DeferredMutationState::NeedsReview,
+    };
+    let writer = Writer::for_test_mutations(journal.clone());
+    writer.save_mutations(std::slice::from_ref(&entry)).unwrap();
+    app.accounts[0].cache_writer = Some(writer);
+    app.accounts[0].deferred_mutations.push(entry.clone());
+    app.notice_ack_store = Some(NoticeAcknowledgments::for_test(ack.clone()));
+    app.startup_warnings.push("old warning".into());
+    app.inspect_warnings();
+    let review_id = app
+        .filtered_notices()
+        .into_iter()
+        .find(|row| row.review.is_some())
+        .unwrap()
+        .id;
+    let dismiss = super::notices::dismissed_notice_key(&review_id);
+    app.notices.marked.insert(review_id.clone());
+    app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+
+    app.startup_warnings.clear();
+    app.accounts[0]
+        .inflight_deferred_mutations
+        .insert(42, entry.clone());
+    assert!(app.prune_stale_notice_metadata());
+    let (keys, seen) = NoticeAcknowledgments::for_test(ack.clone()).read_state().unwrap();
+    assert!(keys.contains(&dismiss));
+    assert!(keys.contains(&review_id));
+    assert!(seen.contains_key(&review_id));
+    assert_eq!(keys.len(), 2);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(app.accounts[0].deferred_mutations, vec![entry.clone()]);
+    let persisted = std::fs::read(&journal).unwrap();
+
+    app.accounts[0].inflight_deferred_mutations.clear();
+    assert!(app.filtered_notices().is_empty());
+    assert!(!app.prune_stale_notice_metadata());
+    assert_eq!(std::fs::read(&journal).unwrap(), persisted);
+
+    // Simulate a confirmed resolution. Maintenance itself must never touch
+    // the durable mutation file, even when removing obsolete UI metadata.
+    app.accounts[0].deferred_mutations.clear();
+    assert!(app.prune_stale_notice_metadata());
+    let (keys, seen) = NoticeAcknowledgments::for_test(ack).read_state().unwrap();
+    assert!(keys.is_empty());
+    assert!(seen.is_empty());
+    assert_eq!(std::fs::read(&journal).unwrap(), persisted);
+}
+
+#[test]
 fn compose_soft_wrap_keeps_words_and_source_offsets() {
     let body = "alpha beta gamma\nhello 世界 again\nabcdefghijklmnop\n";
     let rows = super::compose_body_rows(body, 8);

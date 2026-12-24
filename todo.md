@@ -15,6 +15,8 @@ Should move towards some type of toast system where issues are shown as a toast 
 Login hints for logins!
 Check login first, automatically fill in email when possible, providing login hint!
 
+compression algorithms for compressing the cache?
+
 Properly register jerc to use it's own google app and microsoft domain keys with logo!
 
 Protocol:

@@ -228,12 +228,11 @@ impl App {
             Ok(()) => {
                 // A future user action against the same UID must be capable
                 // of producing a new notice, even after this one is resolved.
-                self.acknowledged_warning_keys.remove(&notice_identity);
-                self.notice_first_seen.remove(&notice_identity);
-                if let Some(store) = &self.notice_ack_store
-                    && let Err(error) =
-                        store.save_state(&self.acknowledged_warning_keys, &self.notice_first_seen)
-                {
+                let (mut keys, mut first_seen) = self.pruned_notice_metadata();
+                keys.remove(&notice_identity);
+                keys.remove(&notices::dismissed_notice_key(&notice_identity));
+                first_seen.remove(&notice_identity);
+                if let Err(error) = self.persist_notice_metadata(keys, first_seen) {
                     self.status = StatusLine::temporary_error(
                         format!("resolved journal, but could not save notice state: {error}"),
                         Duration::from_secs(8),
