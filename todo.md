@@ -5,15 +5,7 @@ Issues to Fix:
 
 - Move to post quantum encryption because we love ai and government surveillance
 
-- Sending an email seems to force the user to wait a long time. I'm guessing this is due to the fact we have a undo mechanism for sending mail! Perhaps we implement the noice toast plugin notification system first, then have that integrate with this issue!
-
 Enhancements:
-UI:
-Should move towards some type of toast system where issues are shown as a toast than being cut off at the bottom, similar to a neovim's noice plugin! I think this would enhance UI.
-
-Login hints for logins!
-Check login first, automatically fill in email when possible, providing login hint!
-
 optional end to end encryption
 
 Properly register jerc to use it's own google app and microsoft domain keys with logo!
