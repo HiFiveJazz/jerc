@@ -367,6 +367,16 @@ impl AccountState {
             })
             .map(|mailbox| mailbox.name.clone())
             .collect::<Vec<_>>();
+        // Above/below is a local sidebar order, not an IMAP server property.
+        self.mailbox_placements.retain(|(name, anchor, _)| discovered.iter().any(|m| &m.name == name)
+            && discovered.iter().any(|m| &m.name == anchor));
+        for (name, anchor, above) in &self.mailbox_placements {
+            if let Some(index) = discovered.iter().position(|m| &m.name == name) {
+                let folder = discovered.remove(index);
+                let target = discovered.iter().position(|m| &m.name == anchor).unwrap_or(discovered.len());
+                discovered.insert((target + usize::from(!*above)).min(discovered.len()), folder);
+            }
+        }
         self.mailboxes = discovered;
         self.mailbox_warm_queue
             .retain(|name| self.mailboxes.iter().any(|mailbox| &mailbox.name == name));

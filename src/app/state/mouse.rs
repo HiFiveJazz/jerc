@@ -40,7 +40,7 @@ impl App {
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) {
         if self.crypto_prompt.is_some() || self.schedule_input.is_some()
-            || self.mailbox_edit_input.is_some() || self.mailbox_edit_request.is_some() || self.global_view.is_some() || self.scheduled_view.is_some() {
+            || self.mailbox_edit_input.is_some() || self.mailbox_edit_request.is_some() || (self.global_view.is_some() && !self.message_open) || self.scheduled_view.is_some() {
             return;
         }
         if self.handle_toast_mouse(mouse) {
@@ -804,6 +804,8 @@ impl App {
         }
         let binding = if context == 0 && !self.attachment_picker_visible {
             self.keymap.display_key(if self.message_open { "reader" } else { "mail" }, &entry)
+        } else if context == 1 {
+            self.keymap.display_key("contacts", &entry)
         } else if context == 4 {
             self.keymap.display_key(if self.composer.as_ref().is_some_and(|c| c.confirm_send) { "compose_review" } else { "compose_normal" }, &entry)
         } else { entry.key.to_owned() };

@@ -4,6 +4,37 @@ use super::*;
 
 impl App {
     pub(super) fn handle_mailbox_event(&mut self, mut event: WorkerEvent) {
+        if matches!(&event.kind, WorkerEventKind::MailboxQueried { .. } | WorkerEventKind::MailboxOpenFailed { .. })
+            && let Some(account) = self.accounts.get_mut(event.account)
+            && account.live_search_request.as_ref().is_some_and(|(id, _, _)| *id == event.request_id)
+        {
+            let (_, mailbox, query) = account.live_search_request.take().expect("matched live search");
+            if event.account != self.account_index || self.message_open || self.composer.is_some()
+                || account.current_mailbox.as_deref() != Some(mailbox.as_str())
+                || account.search_query.trim() != query || !account.native_search_editing
+            { return; }
+            if account.page_inflight.is_some() {
+                account.live_search_due = Some(Instant::now() + Duration::from_millis(250));
+                return;
+            }
+            match &event.kind {
+                WorkerEventKind::MailboxQueried { name, identity, .. } if name == &mailbox
+                    && account.cache_identities.get(name).is_some_and(|old| identity.as_ref().is_some_and(|new| old.same_generation(new))) =>
+                {
+                    account.save_current_cache();
+                    account.native_view = Some(crate::backend::MailboxView::Search(query));
+                    account.local_thread_view = None;
+                    account.page_request_id = Some(event.request_id);
+                    account.page_inflight = Some((mailbox, 0));
+                    account.live_search_due = None;
+                }
+                WorkerEventKind::MailboxOpenFailed { .. } => {
+                    self.status = StatusLine::info("Server search unavailable; showing cached matches");
+                    return;
+                }
+                _ => return,
+            }
+        }
         // A query can enrich a canonical snapshot only after verifying the
         // request, folder and generation. It cannot establish a generation.
         event.kind = match event.kind {

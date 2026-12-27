@@ -25,10 +25,9 @@ pub(crate) struct NoticeBrowser {
     pub help_scroll: usize,
     pub detail: Option<String>,
     pub detail_scroll: usize,
-    pub detail_line: usize,
-    pub detail_column: usize,
+    pub detail_navigation: ReaderNavigation,
+    pub detail_count: Option<usize>,
     pub detail_rows: Vec<String>,
-    pub detail_anchor: Option<ReaderPosition>,
     pub detail_height: usize,
     /// Stable IDs of selected notices awaiting dismiss confirmation.
     pub confirming: Vec<String>,
@@ -337,57 +336,46 @@ impl App {
             return;
         }
         if self.notices.detail.is_some() {
+            let text = self.notices.detail_rows.join("\n");
+            let rows = self.notices.detail_rows.len();
+            let nav = &mut self.notices.detail_navigation;
+            if let Some(motion) = crate::app::vim::read_motion(key, &mut self.notices.detail_count,
+                &mut nav.pending_g, rows, self.notices.detail_height, SMOOTH_SCROLL_ROWS, MAX_COUNT_PREFIX)
+            {
+                nav.execute(motion, &text, rows);
+                return;
+            }
             match key.code {
-                KeyCode::Esc if self.notices.detail_anchor.is_some() => self.notices.detail_anchor = None,
+                KeyCode::Esc if nav.visual_anchor.is_some() => nav.clear_visual(),
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     self.notices.detail = None;
                     self.notices.detail_scroll = 0;
-                    self.notices.detail_anchor = None;
+                    self.notices.detail_navigation = ReaderNavigation::default();
                 }
-                KeyCode::Char('j') | KeyCode::Down => self.notices.detail_line = self.notices.detail_line.saturating_add(1),
-                KeyCode::Char('k') | KeyCode::Up => self.notices.detail_line = self.notices.detail_line.saturating_sub(1),
-                KeyCode::Char('h') | KeyCode::Left => self.notices.detail_column = self.notices.detail_column.saturating_sub(1),
-                KeyCode::Char('l') | KeyCode::Right => self.notices.detail_column = self.notices.detail_column.saturating_add(1),
-                KeyCode::Char('0') | KeyCode::Home => self.notices.detail_column = 0,
-                KeyCode::Char('$') | KeyCode::End => self.notices.detail_column = usize::MAX,
-                KeyCode::PageDown => self.notices.detail_line = self.notices.detail_line.saturating_add(self.notices.detail_height.max(1)),
-                KeyCode::PageUp => self.notices.detail_line = self.notices.detail_line.saturating_sub(self.notices.detail_height.max(1)),
-                KeyCode::Char('g') => self.notices.detail_line = 0,
-                KeyCode::Char('G') => self.notices.detail_line = self.notices.detail_rows.len().saturating_sub(1),
-                KeyCode::Char('v') => {
-                    self.notices.detail_anchor = if self.notices.detail_anchor.is_some() { None } else {
-                        Some(ReaderPosition { line: self.notices.detail_line, column: self.notices.detail_column })
-                    };
-                }
+                KeyCode::Char('v' | 'V') => nav.toggle_visual(key.code == KeyCode::Char('V'), rows),
                 KeyCode::Char('y') => {
-                    let text = if let Some(anchor) = self.notices.detail_anchor.take() {
-                        reader_selection_text(&self.notices.detail_rows.join("\n"),
-                            ReaderSelection::from_anchor(anchor, ReaderPosition {
-                                line: self.notices.detail_line, column: self.notices.detail_column
-                            }, false))
+                    let linewise = nav.visual_linewise;
+                    let text = if let Some(selection) = nav.visual_range() {
+                        nav.clear_visual();
+                        reader_selection_text(&text, selection)
                     } else {
                         self.filtered_notices().into_iter().find(|row| Some(&row.id) == self.notices.detail.as_ref())
                             .map_or_else(String::new, |row| if row.details.is_empty() { row.summary } else { row.details })
                     };
                     if !text.is_empty()
-                        && let Some(status) = record_yank(&mut self.yank_register, YankRegister { text, linewise: false }) {
+                        && let Some(status) = record_yank(&mut self.yank_register, YankRegister { text, linewise }) {
                         self.status = status;
                     }
                 }
-                KeyCode::Char('?') if key.modifiers.is_empty() => {
+                KeyCode::Char('?') => {
                     self.notices.help = true;
                     self.notices.help_query.clear();
                     self.notices.help_selected = 0;
                     self.notices.help_scroll = 0;
                 }
-                KeyCode::Char('d' | 'D')
-                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-                {
-                    // Act on this detailed notice, not a different row
-                    // inserted above it while the reader was open.
+                KeyCode::Char('d' | 'D') if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                     if let Some(id) = self.notices.detail.take()
-                        && let Some(index) =
-                            self.filtered_notices().iter().position(|row| row.id == id)
+                        && let Some(index) = self.filtered_notices().iter().position(|row| row.id == id)
                     {
                         self.notices.selected = index;
                         self.notices.focus_id = Some(id);
@@ -396,9 +384,6 @@ impl App {
                 }
                 _ => {}
             }
-            self.notices.detail_line = self.notices.detail_line.min(self.notices.detail_rows.len().saturating_sub(1));
-            let count = self.notices.detail_rows.get(self.notices.detail_line).map_or(0, |line| line.chars().count());
-            self.notices.detail_column = self.notices.detail_column.min(count.saturating_sub(1));
             return;
         }
         if self.notices.searching {
@@ -493,10 +478,9 @@ impl App {
             KeyCode::Enter if length > 0 => {
                 self.notices.detail = Some(rows[self.notices.selected].id.clone());
                 self.notices.detail_scroll = 0;
-                self.notices.detail_line = 0;
-                self.notices.detail_column = 0;
+                self.notices.detail_navigation = ReaderNavigation::default();
+                self.notices.detail_count = None;
                 self.notices.detail_rows.clear();
-                self.notices.detail_anchor = None;
             }
             KeyCode::Char('d' | 'D') if length > 0 => {
                 let all = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();

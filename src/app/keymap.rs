@@ -13,13 +13,13 @@ impl Keys {
     fn names(&self) -> Vec<&str> {
         match self { Self::One(key) => vec![key], Self::Many(keys) => keys.iter().map(String::as_str).collect() }
     }
-    fn label(&self) -> String { self.names().join(" / ") }
+    fn label(&self) -> String { if self.names().is_empty() { "Unbound".to_owned() } else { self.names().join(" / ") } }
 }
 
 type Bindings = BTreeMap<String, Keys>;
 type Translation = Vec<(KeyEvent, KeyEvent)>;
 
-const CONTEXTS: &[&str] = &["mail", "reader", "compose_normal", "compose_review"];
+const CONTEXTS: &[&str] = &["mail", "reader", "contacts", "compose_normal", "compose_review"];
 
 #[derive(Debug, Default)]
 pub(crate) struct Keymap {
@@ -31,6 +31,7 @@ pub(crate) struct Keymap {
 fn entries(context: &str) -> Vec<&'static HelpEntry> {
     let all = match context {
         "mail" | "reader" => super::HELP_ENTRIES,
+        "contacts" => super::CONTACT_HELP_ENTRIES,
         "compose_normal" => super::COMPOSE_HELP_ENTRIES,
         "compose_review" => super::SEND_PREVIEW_HELP_ENTRIES,
         _ => return Vec::new(),
@@ -38,7 +39,7 @@ fn entries(context: &str) -> Vec<&'static HelpEntry> {
     all.iter().filter(|entry| match context {
         "mail" => !matches!(entry.category, "Message" | "Global search" | "Scheduled"),
         "reader" => !matches!(entry.category, "Global search" | "Scheduled")
-            && !(entry.category == "Mail actions" && matches!(entry.key, "m" | "v / V"))
+            && !(entry.category == "Mail actions" && matches!(entry.key, "m" | "v / V" | "[" | "]" | "}" | "Alt-r"))
             && !(entry.category == "Navigation" && matches!(entry.key, "o" | "O" | "t" | "/" | "F" | "Enter")),
         "compose_review" => entry.category != "Schedule",
         "compose_normal" => entry.category != "Send preview",
@@ -133,11 +134,43 @@ fn event_name(key: KeyEvent) -> Result<String> {
     Ok(name)
 }
 
+fn write_binding(writer: &mut impl Write, name: &str, keys: &Keys) -> Result<()> {
+    let value = match keys {
+        Keys::One(key) => toml::Value::String(key.clone()),
+        Keys::Many(keys) => toml::Value::Array(keys.iter().cloned().map(toml::Value::String).collect()),
+    };
+    writeln!(writer, "{} = {}", toml::Value::String(name.to_owned()), value)?;
+    Ok(())
+}
+
 impl Keymap {
     pub(crate) fn load(config: &Path) -> Result<Self> {
         let path = config.with_file_name("keymap.toml");
         let mut map = match std::fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text).with_context(|| format!("parsing {}", path.display()))?,
+            Ok(text) => {
+                let mut file: BTreeMap<String, Bindings> = toml::from_str(&text)
+                    .with_context(|| format!("parsing {}", path.display()))?;
+                let mut migrated = false;
+                for section in ["mail", "reader"] {
+                    if let Some(bindings) = file.get_mut(section) {
+                        for retired in ["search cached mail across accounts", "create, rename or delete mailbox"] {
+                            migrated |= bindings.remove(retired).is_some();
+                        }
+                    }
+                }
+                for (section, values) in defaults() {
+                    let bindings = file.entry(section).or_default();
+                    for (name, keys) in values {
+                        if let std::collections::btree_map::Entry::Vacant(entry) = bindings.entry(name) {
+                            entry.insert(keys);
+                            migrated = true;
+                        }
+                    }
+                }
+                let map = Self::from_file(file)?;
+                if migrated && !cfg!(test) { Self::write(&path, &map.file, false)?; }
+                map
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let map = Self::from_file(defaults())?;
                 if !cfg!(test) { Self::write(&path, &map.file, true)?; }
@@ -155,12 +188,27 @@ impl Keymap {
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         writeln!(temp, "# jerc keybindings. Action names match ?; a list assigns multiple keys.")?;
         writeln!(temp, "# Compound Vim sequences and reserved confirmation keys are fixed.")?;
-        temp.write_all(toml::to_string_pretty(file)?.as_bytes())?;
+        for &section in CONTEXTS {
+            let Some(bindings) = file.get(section) else { continue; };
+            writeln!(temp, "\n[{section}]")?;
+            let catalog = entries(section);
+            for entry in &catalog {
+                if let Some(keys) = bindings.get(entry.description) {
+                    write_binding(&mut temp, entry.description, keys)?;
+                }
+            }
+            for (name, keys) in bindings {
+                if !catalog.iter().any(|entry| entry.description == name) {
+                    write_binding(&mut temp, name, keys)?;
+                }
+            }
+        }
         temp.as_file().sync_all()?;
         if create { temp.persist_noclobber(path)?; } else { temp.persist(path)?; }
         Ok(())
     }
 
+    #[cfg(test)]
     fn parse(text: &str) -> Result<Self> {
         Self::from_file(toml::from_str(text)?)
     }
@@ -177,15 +225,20 @@ impl Keymap {
                 if let Some(entry) = catalog.iter().find(|entry| entry.description == name) {
                     if keys.label() == entry.key { continue; }
                     let target = canonical(entry).with_context(|| format!("fixed keybinding: {name}"))?;
-                    ensure!(!keys.names().is_empty(), "empty keybinding: {name}");
                     for raw in keys.names() {
                         let source = parse_key(raw)?;
                         ensure!(!matches!(source.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')), "reserved key {raw}");
                         ensure!(!assigned.iter().any(|&prior| same(prior, source)), "duplicate key {raw}");
-                        // Do not steal a fixed command or the canonical key of a different action.
+                        // A rebind may take a key from another editable action,
+                        // provided that action no longer owns it in the file.
                         for other in &catalog {
                             if other.description == name { continue; }
-                            if other.key.split(" / ").any(|part| parse_key(part).is_ok_and(|event| same(event, source))) {
+                            let effective = if canonical(other).is_some() {
+                                bindings.get(other.description).map_or_else(|| vec![other.key], Keys::names)
+                            } else {
+                                other.key.split(" / ").collect()
+                            };
+                            if effective.iter().any(|part| parse_key(part).is_ok_and(|event| same(event, source))) {
                                 anyhow::bail!("Key {raw} is reserved for {}", other.description);
                             }
                         }
@@ -221,7 +274,7 @@ impl Keymap {
         self.file.get(scope).and_then(|map| map.get(entry.description)).map_or_else(|| entry.key.to_owned(), Keys::label)
     }
 
-    pub(crate) fn rebind(&mut self, context: &str, entry: &HelpEntry, key: KeyEvent) -> Result<()> {
+    pub(crate) fn rebind(&mut self, context: &str, entry: &HelpEntry, key: KeyEvent) -> Result<Vec<String>> {
         let scope = if context == "mail" && entry.category == "Message" { "reader" }
             else if context == "reader" && (entry.category == "Navigation" || entry.category == "Mail actions")
                 && !entries("reader").contains(&entry) { "mail" } else { context };
@@ -231,12 +284,34 @@ impl Keymap {
         for (section, values) in &self.file {
             file.entry(section.clone()).or_default().extend(values.clone());
         }
-        file.entry(scope.to_owned()).or_default().insert(entry.description.to_owned(), Keys::One(event_name(key)?));
+        let name = event_name(key)?;
+        let source = parse_key(&name)?;
+        let section = file.entry(scope.to_owned()).or_default();
+        let mut displaced = Vec::new();
+        for other in entries(scope) {
+            if other.description == entry.description || canonical(other).is_none() { continue; }
+            if let Some(keys) = section.get(other.description) {
+                let kept = keys.names().into_iter().filter(|raw| !parse_key(raw).is_ok_and(|event| same(event, source)))
+                    .map(str::to_owned).collect::<Vec<_>>();
+                if kept.len() != keys.names().len() {
+                    displaced.push(if kept.is_empty() { format!("{} is now unbound", other.description) }
+                        else { format!("{} lost {name}", other.description) });
+                    section.insert(other.description.to_owned(), Keys::Many(kept));
+                }
+            }
+        }
+        // A legacy alias occupies the same physical shortcut, too.
+        let legacy = section.keys().find(|raw| parse_key(raw).is_ok_and(|event| same(event, source))).cloned();
+        if let Some(legacy) = legacy {
+            section.remove(&legacy);
+            displaced.push(format!("alias {legacy} is now unbound"));
+        }
+        section.insert(entry.description.to_owned(), Keys::One(name));
         let mut updated = Self::from_file(file)?;
         Self::write(&path, &updated.file, false)?;
         updated.path = Some(path);
         *self = updated;
-        Ok(())
+        Ok(displaced)
     }
 
     pub(crate) fn translate(&self, context: &str, event: KeyEvent) -> KeyEvent {

@@ -278,7 +278,7 @@ impl SetupWizard {
             Field(IMAP_LOGIN),
             BoxBottom,
             BoxTop(if self.is_jmap() {
-                "Outgoing · JMAP (blank SMTP server = native only)"
+                "Outgoing · JMAP"
             } else {
                 "Outgoing · SMTP"
             }),

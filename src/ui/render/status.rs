@@ -5,6 +5,17 @@ use super::*;
 pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme();
     let mut spans = Vec::new();
+    if app.scheduled_view.is_some() {
+        frame.render_widget(Paragraph::new(" Scheduled Email ").style(theme.accent()), area);
+        return;
+    }
+    if !app.message_open && let Some(view) = &app.global_view {
+        frame.render_widget(Paragraph::new(Line::from(vec![
+            Span::styled(if view.inbox_only { " [UNIFIED INBOX] " } else { " [GLOBAL SEARCH] " }, theme.accent()),
+            Span::styled(format!("{} cached messages", view.rows.len()), theme.muted()),
+        ])), area);
+        return;
+    }
     if let Some(composer) = app
         .composer
         .as_ref()
@@ -61,12 +72,7 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         };
         spans.push(Span::styled(format!(" {mode} "), mode_style(mode, theme)));
         spans.push(Span::raw(" "));
-        if account.native_search_editing {
-            spans.push(Span::styled(
-                "Server search • Enter to submit  ",
-                theme.accent(),
-            ));
-        } else if account.search_editing {
+        if account.search_editing {
             let matches = account.visible_message_indices().len();
             spans.push(Span::styled(
                 format!("{matches} match{}  ", if matches == 1 { "" } else { "es" }),

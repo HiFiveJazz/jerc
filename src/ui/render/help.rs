@@ -227,13 +227,11 @@ pub(super) fn draw_theme_picker(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" ↑↓", theme.accent()),
-            Span::styled(" preview   ", theme.muted()),
-            Span::styled("type", theme.accent()),
-            Span::styled(" filter   ", theme.muted()),
+            Span::styled(" preview  ", theme.muted()),
             Span::styled("Enter", theme.accent()),
-            Span::styled(" keep   ", theme.muted()),
+            Span::styled(if inner.width >= 34 { " keep  " } else { "  " }, theme.muted()),
             Span::styled("Esc", theme.accent()),
-            Span::styled(" cancel", theme.muted()),
+            Span::styled(if inner.width >= 34 { " cancel" } else { "" }, theme.muted()),
         ])),
         chunks[2],
     );

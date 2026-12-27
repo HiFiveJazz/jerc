@@ -37,6 +37,7 @@ image = { version = "0.25.10", default-features = false, features = ["gif", "jpe
 anyhow = "1.0.105"
 base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+iana-time-zone = "0.1.65"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
 dirs = "7.0.0"

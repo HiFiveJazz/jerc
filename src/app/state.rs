@@ -53,11 +53,13 @@ use crate::worker::{ActionKind, RuntimeEvent, WorkerEvent, WorkerEventKind, Work
 // and the serialized representation remain defined in this parent module.
 mod account_state;
 mod mailbox_edit;
+pub(crate) use mailbox_edit::{MailboxEditor, MailboxEditorKind};
 mod global_search;
 mod scheduled;
 mod schedule_dialog;
 pub(crate) use schedule_dialog::{ScheduleDialog, ScheduleStage};
 use scheduled::ScheduledView;
+pub(crate) use scheduled::SCHEDULED_HELP;
 use global_search::GlobalView;
 mod app_animation;
 mod app_controls;
@@ -125,7 +127,7 @@ pub(crate) const REPLY_WRAP_COLUMNS: usize = 72;
 const SMOOTH_SCROLL_ROWS: isize = 22;
 const SMOOTH_MAILBOX_ROWS: isize = SMOOTH_SCROLL_ROWS;
 const MAX_COUNT_PREFIX: usize = 99_999;
-const MESSAGE_SCROLL_OFF: usize = 4;
+const MESSAGE_SCROLL_OFF: usize = 3;
 const READER_SCROLL_OFF: usize = 3;
 const PAGE_PREFETCH_MIN: usize = 48;
 // Ordinary navigation needs a small working set. Ctrl-j/k temporarily expands
@@ -954,6 +956,7 @@ impl LocalSearchIndex {
 
 pub struct AccountState {
     pub(super) send_delay: Duration,
+    pub(super) mailbox_placements: Vec<(String, String, bool)>,
     pub name: String,
     pub default_mailbox: String,
     pub exclude_mailboxes: Vec<String>,
@@ -1002,6 +1005,8 @@ pub struct AccountState {
     pub search_query: String,
     pub search_editing: bool,
     pub native_search_editing: bool,
+    pub(super) live_search_due: Option<Instant>,
+    pub(super) live_search_request: Option<(u64, String, String)>,
     pub native_view: Option<crate::backend::MailboxView>,
     pub(crate) local_thread_view: Option<crate::threading::LocalThreadView>,
     /// Ordinary mailbox grouping preference, independent of temporary views.
@@ -1284,7 +1289,7 @@ pub struct App {
     pub(crate) military_time: bool,
     pub(crate) global_view: Option<GlobalView>,
     pub(crate) scheduled_view: Option<ScheduledView>,
-    pub(crate) mailbox_edit_input: Option<String>,
+    pub(crate) mailbox_edit_input: Option<MailboxEditor>,
     mailbox_edit_request: Option<(usize, u64)>,
     pub(crate) keymap: crate::app::keymap::Keymap,
     pub(crate) keymap_capture: bool,

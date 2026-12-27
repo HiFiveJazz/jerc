@@ -52,7 +52,12 @@ pub(super) fn draw_mailboxes(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             } else {
                 theme.text()
             };
-            Line::styled(mailbox_row_text(&mailbox.name, &count, width), style)
+            let name = if absolute_index == account.mailbox_index
+                && let Some(view) = app.global_view.as_ref()
+            {
+                if view.inbox_only { "UNIFIED INBOX" } else { "GLOBAL SEARCH" }
+            } else { mailbox.name.as_str() };
+            Line::styled(mailbox_row_text(name, &count, width), style)
         })
         .collect::<Vec<_>>();
 
@@ -507,7 +512,39 @@ pub(super) fn message_list_viewport(
     (start, end)
 }
 
-fn mail_columns(len: usize, width: u16) -> [Constraint; 5] {
+/// Cross-folder results use the regular mail browser's columns, relative
+/// numbering and unread styling. Their protocol identities stay separate.
+pub(super) fn draw_global_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    frame.render_widget(Clear, area);
+    let theme = app.theme().clone();
+    let selection_style = app.visual_selection_style;
+    let Some(view) = app.global_view.as_mut() else { return; };
+    let list_area = if view.editing {
+        let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
+        draw_search_prompt(frame, chunks[0], &view.query, &theme);
+        chunks[1]
+    } else { area };
+    view.height = usize::from(list_area.height.max(1));
+    view.scroll = crate::app::navigation::reveal_row(view.scroll, view.selected, view.height,
+        view.rows.len().saturating_sub(view.height), 3);
+    if view.rows.is_empty() {
+        frame.render_widget(Paragraph::new(" No cached matches").style(theme.muted()), list_area);
+        return;
+    }
+    let number_width = usize::from(relative_number_width(view.rows.len()));
+    let rows = view.rows.iter().enumerate().skip(view.scroll).take(view.height).map(|(index, hit)| {
+        let message = &hit.summary;
+        let sender = if message.from_name.is_empty() { &message.from_address } else { &message.from_name };
+        let number = relative_number(index, view.selected);
+        Row::new(vec![Cell::from(format!(" {number:>number_width$}")),
+            Cell::from(if message.unread() { "●" } else { " " }), Cell::from(sender.as_str()),
+            Cell::from(message.subject.as_str()), Cell::from(message.date_label.as_ref())])
+            .style(browser_row_style(&theme, selection_style, false, false, index == view.selected, message.unread()))
+    });
+    frame.render_widget(Table::new(rows, mail_columns(view.rows.len(), list_area.width)).column_spacing(1), list_area);
+}
+
+pub(super) fn mail_columns(len: usize, width: u16) -> [Constraint; 5] {
     // Preserve the proportional sender column on narrow panes, but give
     // extra space to subjects rather than senders on wide panes.
     let sender = if width > 100 {

@@ -135,6 +135,7 @@ impl App {
         account.search_query.clear();
         account.search_editing = false;
         account.native_search_editing = false;
+        account.live_search_due = None;
         account.native_view = None;
         account.local_thread_view = None;
         account.reset_inline_threads();

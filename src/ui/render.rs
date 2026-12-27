@@ -248,59 +248,33 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         app.reader_mouse_links = crate::ui::ReaderMouseLinks::default();
     }
     toasts::draw_toasts(frame, app);
-    if let Some(view) = &app.scheduled_view {
-        let theme = app.theme();
-        let area = centered_rect(frame.area(), 100, 70);
-        let inner = popup_inner(frame, theme, area, " Scheduled email ", theme.accent());
-        let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(inner);
-        let height = usize::from(chunks[0].height);
-        let start = view.selected.saturating_sub(height.saturating_sub(1));
-        let rows = view.rows.iter().enumerate().skip(start).take(height).map(|(index, row)| {
-            ListItem::new(truncate_display_width(&row.label, usize::from(chunks[0].width)))
-                .style(if index == view.selected { theme.selected() } else { theme.text() })
-        }).collect::<Vec<_>>();
-        frame.render_widget(List::new(rows), chunks[0]);
-        let footer = if view.confirm { "Discard this scheduled email? y: confirm • n: keep" }
-            else { "↑/↓ select • d cancel and discard • r refresh • Esc close" };
-        frame.render_widget(Paragraph::new(format!("{footer}\n{}", app.status.text))
-            .style(theme.muted()), chunks[1]);
-    }
-    if let Some(view) = &app.global_view {
-        let theme = app.theme();
-        let area = centered_rect(frame.area(), 112, 85);
-        let inner = popup_inner(frame, theme, area,
-            if view.inbox_only { " Unified Inbox (cached) " } else { " Global search (cached) " },
-            theme.accent());
-        let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)])
-            .split(inner);
-        frame.render_widget(Paragraph::new(format!("/ {}\n{} loaded matches (max 1000)", view.query, view.rows.len()))
-            .style(theme.text()), chunks[0]);
-        let height = usize::from(chunks[1].height.saturating_sub(1));
-        let start = view.selected.saturating_sub(height.saturating_sub(1));
-        let rows = view.rows.iter().enumerate().skip(start).take(height).map(|(index, hit)| {
-            let message = &hit.summary;
-            let sender = if message.from_name.is_empty() { &message.from_address } else { &message.from_name };
-            Row::new(vec![Cell::from(sender.as_str()), Cell::from(message.subject.as_str()),
-                Cell::from(message.date_label.as_ref()), Cell::from(app.global_hit_origin(hit))])
-                .style(browser_row_style(theme, app.visual_selection_style, false, false, index == view.selected, message.unread()))
-        });
-        frame.render_widget(Table::new(rows, [
-            Constraint::Percentage(24), Constraint::Percentage(41),
-            Constraint::Percentage(15), Constraint::Percentage(20),
-        ]).column_spacing(1).header(Row::new(["Sender", "Subject", "Date", "Account / mailbox"]).style(theme.muted())), chunks[1]);
-        frame.render_widget(Paragraph::new("Type to filter • ↑/↓ select • Enter open • Ctrl-r refresh • Esc")
-            .style(theme.muted()), chunks[2]);
+    if app.scheduled_view.is_some() {
+        schedule::draw_scheduled_email(frame, app);
     }
     if let Some(input) = &app.mailbox_edit_input {
+        use crate::app::MailboxEditorKind;
         let theme = app.theme();
-        let selected = app.account().and_then(|a| a.selected_mailbox())
-            .map_or("none", |folder| folder.name.as_str());
-        let area = centered_rect(frame.area(), 76, 42);
-        let inner = popup_inner(frame, theme, area, " Edit mailboxes ", theme.accent());
-        frame.render_widget(Paragraph::new(format!(
-            "Selected mailbox: {selected}\n\ncreate NAME   •   rename NEW_NAME\ndelete EXACT_CURRENT_NAME (empty folders only)\n\n{input}\n\nEnter: submit • Esc: cancel\n{}",
-            app.status.text
-        )).style(theme.text()).wrap(Wrap { trim: false }), inner);
+        let title = match input.kind {
+            MailboxEditorKind::Above => " Add Mailbox Above ",
+            MailboxEditorKind::Below => " Add Mailbox Below ",
+            MailboxEditorKind::Rename => " Rename Mailbox ",
+            MailboxEditorKind::Delete => " Remove Mailbox ",
+        };
+        let inner = popup_inner(frame, theme, centered_fixed_rect(frame.area(), 56, 7), title, theme.accent());
+        if inner.height >= 4 {
+            let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
+            let lines = if input.kind == MailboxEditorKind::Delete {
+                vec![Line::styled(format!("Remove {}?", input.anchor), theme.text()),
+                    Line::styled("Only empty, unprotected mailboxes can be removed.", theme.muted())]
+            } else {
+                vec![Line::styled(format!("Current: {}", input.anchor), theme.muted()),
+                    Line::from(vec![Span::styled("Name: ", theme.accent()), Span::raw(input.name.as_str())])]
+            };
+            frame.render_widget(Paragraph::new(lines), chunks[0]);
+            let labels = if input.kind == MailboxEditorKind::Delete { (" Remove (Enter) ", " Cancel (Esc) ") }
+                else { (" Save (Enter) ", " Cancel (Esc) ") };
+            draw_action_buttons(frame, theme, chunks[1], setup_button_style(theme), theme.current_line(), labels);
+        }
     }
     if app.schedule_input.is_some() {
         schedule::draw_schedule(frame, app);
@@ -336,14 +310,21 @@ fn draw_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn draw_main(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let Some(_account) = app.account() else {
-        frame.render_widget(
-            Paragraph::new("Welcome to jerc. Add an account with Alt-a.").style(app.theme().text()),
-            area,
-        );
+    if app.account().is_none() {
         return;
-    };
+    }
 
+    if app.global_view.is_some() && !app.message_open {
+        if app.sidebar_visible {
+            let width = super::mailbox_column_width(area.width, app.mailbox_width_percent);
+            let columns = Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).split(area);
+            draw_mailboxes(frame, app, columns[0]);
+            draw_global_messages(frame, app, columns[1]);
+        } else {
+            draw_global_messages(frame, app, area);
+        }
+        return;
+    }
     // A browser without a split previews the next fullscreen opening. The
     // split renderer overrides this hint with its exact pane width.
     app.remember_reader_html_width(usize::from(area.width).saturating_sub(5));

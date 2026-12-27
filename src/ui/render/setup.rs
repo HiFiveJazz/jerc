@@ -103,7 +103,7 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
             1,
         );
         frame.render_widget(
-            Paragraph::new(" Open account ")
+            Paragraph::new(" Open Account (Enter) ")
                 .alignment(Alignment::Center)
                 .style(setup_button_style(&theme)),
             button_area,
@@ -124,7 +124,7 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
             ),
             Line::raw(""),
             Line::styled(
-                "Press Esc to cancel. Browser closing is not detected; otherwise the attempt times out.",
+                "Esc to cancel.",
                 theme.muted(),
             ),
         ];

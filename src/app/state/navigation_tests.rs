@@ -223,12 +223,14 @@ fn message_view_keeps_neovim_style_scrolloff() {
     assert_eq!(message_view_offset(80, 99, 100, 20), 80);
     assert_eq!(message_view_offset(80, 95, 100, 20), 80);
     assert_eq!(message_view_offset(80, 90, 100, 20), 80);
-    assert_eq!(message_view_offset(80, 83, 100, 20), 79);
+    assert_eq!(message_view_offset(80, 83, 100, 20), 80);
+    assert_eq!(message_view_offset(80, 82, 100, 20), 79);
 
     // Likewise, moving down through the middle does not pin the cursor to
     // the bottom row; scrolling begins only inside the scrolloff guard.
     assert_eq!(message_view_offset(20, 30, 100, 20), 20);
-    assert_eq!(message_view_offset(20, 36, 100, 20), 21);
+    assert_eq!(message_view_offset(20, 36, 100, 20), 20);
+    assert_eq!(message_view_offset(20, 37, 100, 20), 21);
 }
 
 #[test]

@@ -66,11 +66,6 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Accounts",
-        key: "Alt-m",
-        description: "create, rename or delete mailbox",
-    },
-    HelpEntry {
-        category: "Accounts",
         key: "Alt-n / Alt-p",
         description: "next / previous email account",
     },
@@ -88,11 +83,6 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         category: "General",
         key: "Alt-c",
         description: "open the native contacts manager",
-    },
-    HelpEntry {
-        category: "General",
-        key: "Alt-f",
-        description: "search cached mail across accounts",
     },
     HelpEntry {
         category: "General",
@@ -147,12 +137,22 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Global search",
         key: "Enter / Esc",
-        description: "open result or close search",
+        description: "open result / finish or close search",
     },
     HelpEntry {
         category: "Global search",
         key: "Up / Down",
         description: "select global result",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "[",
+        description: "add mailbox above",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "]",
+        description: "add mailbox below",
     },
     HelpEntry {
         category: "Mail actions",
@@ -163,6 +163,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         category: "Mail actions",
         key: "A",
         description: "reply to all recipients",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "Alt-r",
+        description: "rename current mailbox",
     },
     HelpEntry {
         category: "Mail actions",
@@ -238,6 +243,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         category: "Mail actions",
         key: "z",
         description: "choose colored flag",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "}",
+        description: "remove mailbox (confirm)",
     },
     HelpEntry {
         category: "Message",
@@ -454,8 +464,12 @@ pub const NOTICE_HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry { category: "Reader", key: "h / l", description: "move cursor left / right" },
     HelpEntry { category: "Reader", key: "0 / $", description: "start / end of display row" },
-    HelpEntry { category: "Reader", key: "v", description: "select notice text" },
+    HelpEntry { category: "Reader", key: "v / V", description: "select notice text / lines" },
     HelpEntry { category: "Reader", key: "y", description: "copy selection or full notice" },
+    HelpEntry { category: "Reader", key: "w / b", description: "next / previous word" },
+    HelpEntry { category: "Reader", key: "{ / }", description: "previous / next paragraph" },
+    HelpEntry { category: "Reader", key: "Ctrl-j / Ctrl-k", description: "smooth scroll reader" },
+    HelpEntry { category: "Reader", key: "Ctrl-u / Ctrl-d", description: "half-page reader motion" },
 ];
 
 pub const CONTACT_HELP_ENTRIES: &[HelpEntry] = &[

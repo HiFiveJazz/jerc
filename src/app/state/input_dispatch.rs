@@ -8,7 +8,7 @@ impl App {
             self.handle_scheduled_key(key);
             return;
         }
-        if self.global_view.is_some() {
+        if self.global_view.is_some() && !self.message_open && !self.help_visible && self.composer.is_none() {
             self.handle_global_key(key);
             return;
         }
@@ -34,8 +34,10 @@ impl App {
             return;
         }
         // Never translate text typed into a search, compose field or modal.
-        let context = if self.crypto_prompt.is_some() || self.flag_picker.is_some()
-            || self.patch_dialog.is_some() || self.setup.is_some() || self.contacts_modal.is_some()
+        let context = if let Some(modal) = &self.contacts_modal {
+            if modal.help || modal.searching || modal.edit.is_some() || modal.confirm_delete { "" } else { "contacts" }
+        } else if self.crypto_prompt.is_some() || self.flag_picker.is_some()
+            || self.patch_dialog.is_some() || self.setup.is_some()
             || self.draft_resume_prompt_open() || self.manual_review_visible || self.show_startup_warnings
             || self.attachment_picker_visible || self.remove_account_confirmation.is_some()
             || self.confirmation.is_some() || self.theme_picker_visible || self.help_visible
@@ -243,15 +245,23 @@ impl App {
         }
         if !self.message_open && key.modifiers == KeyModifiers::ALT {
             match key.code {
-                KeyCode::Char('f') => { self.open_global_view(false); return; }
                 KeyCode::Char('i') => { self.open_global_view(true); return; }
                 KeyCode::Char('y') => { self.open_scheduled_view(); return; }
                 _ => {}
             }
         }
-        if !self.message_open && key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char('m') {
-            self.mailbox_edit_input = Some(String::new());
-            return;
+        if !self.message_open {
+            let edit = match (key.code, key.modifiers) {
+                (KeyCode::Char('r'), KeyModifiers::ALT) => Some(MailboxEditorKind::Rename),
+                (KeyCode::Char('['), KeyModifiers::NONE) => Some(MailboxEditorKind::Above),
+                (KeyCode::Char(']'), KeyModifiers::NONE) => Some(MailboxEditorKind::Below),
+                (KeyCode::Char('}'), _) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => Some(MailboxEditorKind::Delete),
+                _ => None,
+            };
+            if let Some(kind) = edit {
+                self.open_mailbox_editor(kind);
+                return;
+            }
         }
         // Alt-d removes the currently selected *local account*, never a remote
         // IMAP folder. Only available from the mailbox browser, with a prompt.

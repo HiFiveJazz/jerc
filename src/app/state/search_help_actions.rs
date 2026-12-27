@@ -108,7 +108,10 @@ impl App {
     /// Backspace edits a highlighted shortcut only with an empty query.
     /// Ctrl-e works even when the search field contains text.
     pub(super) fn maybe_edit_keymap(&mut self, key: KeyEvent) -> bool {
-        let (context, entries, selected, query_empty) = if let Some(composer) = &self.composer {
+        let (context, entries, selected, query_empty) = if let Some(modal) = &self.contacts_modal {
+            if !modal.help { self.keymap_capture = false; return false; }
+            ("contacts", CONTACT_HELP_ENTRIES, modal.help_selected, modal.help_query.is_empty())
+        } else if let Some(composer) = &self.composer {
             if !composer.help_visible { self.keymap_capture = false; return false; }
             (if composer.confirm_send { "compose_review" } else { "compose_normal" },
                 composer.compose_help_entries(), composer.help_selected, composer.help_query.is_empty())
@@ -125,7 +128,8 @@ impl App {
                 && let Some(entry) = entries.get(selected)
             {
                 self.status = match self.keymap.rebind(context, entry, key) {
-                    Ok(()) => StatusLine::info("Keybinding saved"),
+                    Ok(displaced) if displaced.is_empty() => StatusLine::info("Keybinding saved"),
+                    Ok(displaced) => StatusLine::info(format!("Keybinding saved; {}", displaced.join("; "))),
                     Err(error) => StatusLine::error(format!("Keybinding not changed: {error:#}")),
                 };
             }
@@ -304,53 +308,78 @@ impl App {
 
     pub(super) fn begin_native_search(&mut self) {
         if self.message_open { return; }
-        if !self.native_view_available() {
-            self.begin_search();
-            return;
-        }
-        self.visual_anchor = None;
-        if let Some(account) = self.account_mut() {
-            account.search_query.clear();
-            account.search_editing = true;
+        let native = self.native_view_available();
+        self.begin_search();
+        if native && let Some(account) = self.account_mut() {
             account.native_search_editing = true;
-            account.smooth_message_target = None;
+            if !account.search_query.trim().is_empty() {
+                account.live_search_due = Some(Instant::now() + Duration::from_millis(250));
+            }
         }
-        self.status = StatusLine::context("Server search: text, from:, subject:, is:unread");
     }
 
     fn handle_native_search_key(&mut self, key: KeyEvent) {
-        let Some(account) = self.account_mut() else {
+        let Some(account) = self.account_mut() else { return; };
+        if key.code == KeyCode::Enter {
+            account.search_editing = false;
+            if account.live_search_due.is_some() {
+                account.live_search_due = Some(Instant::now());
+            }
             return;
-        };
+        }
+        if key.code == KeyCode::Esc {
+            if account.native_view.is_some() { account.restore_thread_fallback(); }
+            account.search_query.clear();
+            account.search_editing = false;
+            account.native_search_editing = false;
+            account.live_search_due = None;
+            account.normalize_search_selection();
+            self.status = StatusLine::context("filter cleared");
+            return;
+        }
+        let mut query = account.search_query.clone();
         match key.code {
-            KeyCode::Esc => {
-                account.search_editing = false;
-                account.native_search_editing = false;
-                account.search_query.clear();
-            }
-            KeyCode::Enter => {
-                let query = std::mem::take(&mut account.search_query);
-                account.search_editing = false;
-                account.native_search_editing = false;
-                if !query.trim().is_empty() {
-                    self.enter_native_view(crate::backend::MailboxView::Search(query));
-                }
-            }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                account.search_query.clear()
-            }
-            KeyCode::Backspace => {
-                account.search_query.pop();
-            }
-            KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && account.search_query.len() < 4096 =>
-            {
-                account.search_query.push(ch);
-            }
-            _ => {}
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => query.clear(),
+            KeyCode::Backspace => { query.pop(); }
+            KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && query.len() + ch.len_utf8() <= 4096 => query.push(ch),
+            _ => return,
+        }
+        // Restore the canonical cache before filtering a different term.
+        // A remote page for an earlier query never becomes the next query's cache.
+        if account.native_view.is_some() {
+            account.restore_thread_fallback();
+        }
+        account.search_query = query;
+        account.search_editing = true;
+        account.native_search_editing = true;
+        account.normalize_search_selection();
+        account.live_search_due = (!account.search_query.trim().is_empty() && account.capabilities.is_some_and(|caps| caps.server_search))
+            .then(|| Instant::now() + Duration::from_millis(250));
+        self.status = StatusLine::context(format!("/{} • {} cached matches", account.search_query,
+            account.visible_message_indices().len()));
+    }
+
+    /// At most one outstanding native query per account. Keystrokes only
+    /// change the debounce deadline; the local cache remains interactive.
+    pub(super) fn pump_live_search(&mut self) {
+        let Some(account) = self.account_mut() else { return; };
+        if account.live_search_due.is_none_or(|due| due > Instant::now())
+            || account.live_search_request.is_some() || account.page_inflight.is_some()
+        { return; }
+        account.live_search_due = None;
+        if !account.native_search_editing || !account.capabilities.is_some_and(|caps| caps.server_search)
+            || account.cached_mailbox_unverified() || account.connecting { return; }
+        let Some(name) = account.current_mailbox.clone() else { return; };
+        let query = account.search_query.trim().to_owned();
+        if query.is_empty() { return; }
+        let cached_ids = account.canonical_messages().iter().take(cache::MAX_MESSAGES_PER_FOLDER)
+            .map(|message| message.id.clone()).collect();
+        if let Ok(request) = account.worker.post(ActionKind::QueryMailbox {
+            name: name.clone(), view: crate::backend::MailboxView::Search(query.clone()),
+            cached_ids, offset: 0, limit: account.page_size,
+        }) {
+            account.live_search_request = Some((request, name, query));
         }
     }
 
@@ -516,60 +545,6 @@ impl App {
         }
     }
 
-    fn enter_native_view(&mut self, view: crate::backend::MailboxView) {
-        if !self.thread_server_available() {
-            return;
-        }
-        self.visual_anchor = None;
-        self.message_marked.clear();
-        let label = view.label();
-        let preview_split = self.preview_split;
-        let Some(account) = self.account_mut() else {
-            return;
-        };
-        let Some(name) = account.current_mailbox.clone() else {
-            return;
-        };
-        if account.native_view.is_none() {
-            account.save_current_cache();
-            account.persist_current_navigation();
-        }
-        account.reset_inline_threads();
-        account.native_view = Some(view);
-        account.local_thread_view = None;
-        account.search_query.clear();
-        account.search_editing = false;
-        account.native_search_editing = false;
-        account.messages.clear();
-        account.bodies.clear();
-        account.pending_bodies.clear();
-        account.body_request_id = None;
-        account.last_prefetch_window = None;
-        account.last_prefetch_anchor = None;
-        account.message_index = 0;
-        account.trim_preview_bodies();
-        account.message_view_offset = 0;
-        account.smooth_message_target = None;
-        account.page_inflight = None;
-        account.page_request_id = None;
-        account.has_more = false;
-        account.next_page_offset = 0;
-        if account.request_mailbox_page(name, 0) {
-            account.normalize_search_selection();
-            if preview_split {
-                account.request_selected_body();
-            }
-            self.status = StatusLine::context(if account.messages.is_empty() {
-                format!("{label}…")
-            } else {
-                format!("{label}: showing cached messages; checking server…")
-            });
-        } else {
-            self.exit_native_view();
-            self.status = StatusLine::error("Could not schedule native mailbox query");
-        }
-    }
-
     pub(super) fn exit_native_view(&mut self) {
         self.visual_anchor = None;
         self.message_marked.clear();
@@ -580,6 +555,7 @@ impl App {
                 account.search_query.clear();
                 account.search_editing = false;
                 account.native_search_editing = false;
+                account.live_search_due = None;
                 account.normalize_search_selection();
             } else {
                 Self::activate_selected_mailbox(account, preview_split);

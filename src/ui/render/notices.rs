@@ -316,16 +316,12 @@ fn draw_notice_reader(
     }
     notice.detail_rows = lines.iter().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect::<String>()).collect();
     notice.detail_height = usize::from(area.height.saturating_sub(1)).max(1);
-    notice.detail_line = notice.detail_line.min(lines.len().saturating_sub(1));
-    let len = notice.detail_rows.get(notice.detail_line).map_or(0, |line| line.chars().count());
-    notice.detail_column = notice.detail_column.min(len.saturating_sub(1));
-    if notice.detail_line < notice.detail_scroll { notice.detail_scroll = notice.detail_line; }
-    if notice.detail_line >= notice.detail_scroll + notice.detail_height {
-        notice.detail_scroll = notice.detail_line + 1 - notice.detail_height;
-    }
-    let visual = notice.detail_anchor.map(|anchor| ReaderSelection::from_anchor(anchor,
-        crate::app::ReaderPosition { line: notice.detail_line, column: notice.detail_column }, false));
-    let view = ReaderView { cursor: notice.detail_line, column: notice.detail_column, visual,
+    let text = notice.detail_rows.join("\n");
+    let nav = &mut notice.detail_navigation;
+    nav.clamp_document(&text, lines.len());
+    notice.detail_scroll = crate::app::navigation::reveal_row(notice.detail_scroll, nav.row,
+        notice.detail_height, lines.len().saturating_sub(notice.detail_height), 3);
+    let view = ReaderView { cursor: nav.row, column: nav.column, visual: nav.visual_range(),
         active: true, quoted_diff_highlighting: false, theme };
     for (index, line) in lines.iter().enumerate().skip(notice.detail_scroll).take(notice.detail_height) {
         let len = notice.detail_rows[index].chars().count();
@@ -335,11 +331,11 @@ fn draw_notice_reader(
             spans.extend(reader_fragments(&span.content, line.style.patch(span.style), start, len, index, view, &[]));
             start += span.content.chars().count();
         }
-        if len == 0 && index == notice.detail_line { spans.push(Span::styled(" ", reader_cursor_style())); }
+        if len == 0 && index == notice.detail_navigation.row { spans.push(Span::styled(" ", reader_cursor_style())); }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(if view.highlights_current_line(index) { theme.current_line() } else { theme.text() }),
             Rect::new(area.x, area.y + (index - notice.detail_scroll) as u16, area.width, 1));
     }
-    frame.render_widget(Paragraph::new("h/j/k/l move · v select · y copy · Esc back").style(theme.muted()),
+    frame.render_widget(Paragraph::new(if notice.detail_navigation.visual_anchor.is_some() { "VISUAL · ? Help" } else { "NORMAL · ? Help" }).style(theme.muted()),
         Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1));
 }
 

@@ -35,6 +35,14 @@ pub(super) fn centered_rect(area: Rect, max_width: u16, percent_height: u16) -> 
     }
 }
 
+/// Center a dialog with an exact content-driven height, clipped to its viewport.
+pub(super) fn centered_fixed_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2, width, height)
+}
+
 /// A slice of filtered indices with its current selection kept visible.
 /// Both the help palette and theme selector use this instead of rebuilding a
 /// temporary vector of rows every frame.

@@ -3,41 +3,53 @@
 use super::*;
 use crate::backend::MailboxEdit;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MailboxEditorKind { Above, Below, Rename, Delete }
+
+pub(crate) struct MailboxEditor {
+    pub kind: MailboxEditorKind,
+    pub name: String,
+    pub anchor: String,
+}
+
 impl App {
+    pub(super) fn open_mailbox_editor(&mut self, kind: MailboxEditorKind) {
+        let Some(account) = self.account() else { return; };
+        let Some(folder) = account.selected_mailbox() else { return; };
+        if matches!(kind, MailboxEditorKind::Rename | MailboxEditorKind::Delete)
+            && folder.role != MailboxRole::Other
+        {
+            self.status = StatusLine::error("This mailbox is protected");
+            return;
+        }
+        self.mailbox_edit_input = Some(MailboxEditor { kind, anchor: folder.name.clone(), name: String::new() });
+    }
+
     pub(super) fn handle_mailbox_edit_key(&mut self, key: KeyEvent) {
         let Some(input) = self.mailbox_edit_input.as_mut() else { return; };
         match key.code {
             KeyCode::Esc => self.mailbox_edit_input = None,
-            KeyCode::Backspace => { input.pop(); }
-            KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && input.len() < 1024 && !ch.is_control() => { input.push(ch); }
+            KeyCode::Backspace => { input.name.pop(); }
             KeyCode::Enter => {
-                let command = input.trim().to_owned();
+                let name = input.name.trim().to_owned();
+                let kind = input.kind;
+                let anchor = input.anchor.clone();
+                if name.is_empty() && kind != MailboxEditorKind::Delete { return; }
                 let Some(account) = self.account() else { return; };
-                let Some((verb, value)) = command.split_once(' ') else {
-                    self.status = StatusLine::error("Use create NAME, rename NAME, or delete EXACT_CURRENT_NAME");
+                if !account.selected_mailbox().is_some_and(|mailbox| mailbox.name == anchor) {
+                    self.status = StatusLine::error("Mailbox selection changed");
                     return;
-                };
-                let value = value.trim();
-                if value.is_empty() { return; }
-                let edit = match verb {
-                    "create" => MailboxEdit::Create(value.to_owned()),
-                    "rename" | "delete" => {
-                        let Some(folder) = account.selected_mailbox().filter(|m| m.role == MailboxRole::Other) else {
-                            self.status = StatusLine::error("Select an unprotected mailbox first");
-                            return;
-                        };
-                        if verb == "delete" {
-                            if value != folder.name {
-                                self.status = StatusLine::error("Type the exact selected mailbox name to confirm deletion");
-                                return;
-                            }
-                            MailboxEdit::Delete(folder.name.clone())
-                        } else {
-                            MailboxEdit::Rename { old: folder.name.clone(), new: value.to_owned() }
-                        }
-                    }
-                    _ => { self.status = StatusLine::error("Unknown mailbox command"); return; }
+                }
+                if matches!(kind, MailboxEditorKind::Rename | MailboxEditorKind::Delete)
+                    && !account.selected_mailbox().is_some_and(|folder| folder.role == MailboxRole::Other)
+                {
+                    self.status = StatusLine::error("This mailbox is protected");
+                    return;
+                }
+                let edit = match kind {
+                    MailboxEditorKind::Above | MailboxEditorKind::Below => MailboxEdit::Create(name.clone()),
+                    MailboxEditorKind::Rename => MailboxEdit::Rename { old: anchor.clone(), new: name.clone() },
+                    MailboxEditorKind::Delete => MailboxEdit::Delete(anchor.clone()),
                 };
                 if account.capabilities.is_none() || account.worker.has_unacknowledged_writes()
                     || !account.deferred_mutations.is_empty() || !account.deferred_seen.is_empty()
@@ -50,6 +62,11 @@ impl App {
                 }
                 match account.worker.post(ActionKind::EditMailbox(edit)) {
                     Ok(id) => {
+                        if matches!(kind, MailboxEditorKind::Above | MailboxEditorKind::Below)
+                            && let Some(account) = self.account_mut()
+                        {
+                            account.mailbox_placements.push((name, anchor, kind == MailboxEditorKind::Above));
+                        }
                         self.mailbox_edit_input = None;
                         self.mailbox_edit_request = Some((self.account_index, id));
                         self.status = StatusLine::info("Mailbox change in progress…");
@@ -57,6 +74,9 @@ impl App {
                     Err(_) => self.status = StatusLine::error("Mailbox worker busy"),
                 }
             }
+            KeyCode::Char(ch) if input.kind != MailboxEditorKind::Delete
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && input.name.len() < 1024 && !ch.is_control() => input.name.push(ch),
             _ => {}
         }
     }
@@ -67,6 +87,9 @@ impl App {
         if self.mailbox_edit_request != Some((owner, request)) { return; }
         self.mailbox_edit_request = None;
         if let Some(account) = self.accounts.get_mut(owner) {
+            if result.is_err() && let MailboxEdit::Create(name) = edit {
+                account.mailbox_placements.retain(|(created, _, _)| created != name);
+            }
             if let Some(source) = edit.source() {
                 // A server-side rename may also change child paths. Drop warm
                 // folder snapshots, then let LIST/SELECT validate all IDs.

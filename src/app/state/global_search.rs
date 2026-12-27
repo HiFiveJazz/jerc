@@ -15,13 +15,29 @@ pub(crate) struct GlobalView {
     pub(crate) query: String,
     pub(crate) selected: usize,
     pub(crate) rows: Vec<GlobalHit>,
+    pub(crate) editing: bool,
+    pub(crate) scroll: usize,
+    pub(crate) height: usize,
+    pub(crate) smooth_target: Option<usize>,
+    pending_g: bool,
+    origin_account: usize,
+    origin_mailbox: Option<String>,
 }
 
 impl App {
     pub(super) fn open_global_view(&mut self, inbox_only: bool) {
+        if self.global_view.as_ref().is_some_and(|view| view.inbox_only == inbox_only) {
+            self.close_global_view();
+            return;
+        }
+        if self.global_view.is_some() { self.close_global_view(); }
         self.global_view = Some(GlobalView {
             inbox_only, query: String::new(), selected: 0, rows: Vec::new(),
+            editing: !inbox_only, scroll: 0, height: 1, smooth_target: None, pending_g: false,
+            origin_account: self.account_index,
+            origin_mailbox: self.account().and_then(|account| account.current_mailbox.clone()),
         });
+        self.status = StatusLine::context(if inbox_only { "Unified Inbox · cached" } else { "Global Search · cached" });
         self.refresh_global_view();
     }
 
@@ -57,43 +73,92 @@ impl App {
                         generation: generation.map(CacheIdentity::generation),
                         summary: summary.clone(),
                     });
+                    if rows.len() >= 2000 {
+                        sort_hits(&mut rows);
+                        rows.truncate(1000);
+                    }
                 }
             }
         }
-        rows.sort_unstable_by(|left, right|
-            right.summary.timestamp.cmp(&left.summary.timestamp)
-                .then(left.account.cmp(&right.account))
-                .then(left.mailbox.cmp(&right.mailbox))
-                .then(left.summary.id.0.cmp(&right.summary.id.0)));
+        sort_hits(&mut rows);
         rows.truncate(1000);
         view.rows = rows;
         view.selected = view.selected.min(view.rows.len().saturating_sub(1));
+        view.smooth_target = None;
     }
 
-    pub(crate) fn global_hit_origin(&self, hit: &GlobalHit) -> String {
-        let account = self.accounts.get(hit.account).map_or("?", |a| a.name.as_str());
-        format!("{account} / {}", hit.mailbox)
+    fn close_global_view(&mut self) {
+        let Some(view) = self.global_view.take() else { return; };
+        self.select_account(view.origin_account);
+        if let Some(account) = self.account_mut()
+            && let Some(folder) = view.origin_mailbox.as_ref()
+            && let Some(index) = account.mailboxes.iter().position(|mailbox| &mailbox.name == folder)
+            && account.current_mailbox.as_ref() != Some(folder)
+        {
+            account.save_current_cache();
+            account.persist_current_navigation();
+            account.mailbox_index = index;
+            Self::activate_selected_mailbox(account, false);
+        }
+        self.status = StatusLine::context("ready");
     }
 
     pub(super) fn handle_global_key(&mut self, key: KeyEvent) {
+        let key = if self.global_view.as_ref().is_some_and(|view| !view.editing) {
+            self.keymap.translate("mail", key)
+        } else { key };
+        if key.code == KeyCode::Char('F') {
+            self.open_global_view(false);
+            return;
+        }
+        if key.code == KeyCode::Char('i') && key.modifiers == KeyModifiers::ALT {
+            self.open_global_view(true);
+            return;
+        }
         let Some(view) = self.global_view.as_mut() else { return; };
-        match key.code {
-            KeyCode::Esc => self.global_view = None,
-            KeyCode::Up => view.selected = view.selected.saturating_sub(1),
-            KeyCode::Down => view.selected = (view.selected + 1).min(view.rows.len().saturating_sub(1)),
-            KeyCode::PageUp => view.selected = view.selected.saturating_sub(10),
-            KeyCode::PageDown => view.selected = (view.selected + 10).min(view.rows.len().saturating_sub(1)),
-            KeyCode::Backspace => { view.query.pop(); view.selected = 0; self.refresh_global_view(); }
-            KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => self.refresh_global_view(),
-            KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
-                && !ch.is_control() && view.query.len() < 4096 => {
-                view.query.push(ch); view.selected = 0; self.refresh_global_view();
+        if view.editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => view.editing = false,
+                KeyCode::Backspace => { view.query.pop(); view.selected = 0; self.refresh_global_view(); }
+                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    view.query.clear(); view.selected = 0; self.refresh_global_view();
+                }
+                KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                    && !ch.is_control() && view.query.len() < 4096 => {
+                    view.query.push(ch); view.selected = 0; self.refresh_global_view();
+                }
+                _ => {}
             }
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('j' | 'k') => {
+                    let delta = if key.code == KeyCode::Char('j') { SMOOTH_SCROLL_ROWS } else { -SMOOTH_SCROLL_ROWS };
+                    let base = view.smooth_target.unwrap_or(view.selected);
+                    view.smooth_target = Some(bounded_index(base, view.rows.len(), delta));
+                }
+                KeyCode::Char('r') => self.refresh_global_view(),
+                _ => {}
+            }
+            return;
+        }
+        view.smooth_target = None;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_global_view(),
+            KeyCode::Char('/') => view.editing = true,
+            KeyCode::Up | KeyCode::Char('k') => view.selected = view.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => view.selected = (view.selected + 1).min(view.rows.len().saturating_sub(1)),
+            KeyCode::PageUp => view.selected = view.selected.saturating_sub(view.height.max(1)),
+            KeyCode::PageDown => view.selected = (view.selected + view.height.max(1)).min(view.rows.len().saturating_sub(1)),
+            KeyCode::Char('g') if view.pending_g => { view.selected = 0; view.pending_g = false; }
+            KeyCode::Char('g') => view.pending_g = true,
+            KeyCode::Char('G') => view.selected = view.rows.len().saturating_sub(1),
             KeyCode::Enter => {
                 let Some(hit) = view.rows.get(view.selected).cloned() else { return; };
-                self.global_view = None;
                 self.open_global_hit(hit);
             }
+            KeyCode::Char('?') => self.open_help(),
             _ => {}
         }
     }
@@ -138,6 +203,12 @@ impl App {
             self.status = StatusLine::error("Result no longer available");
         }
     }
+}
+
+fn sort_hits(rows: &mut [GlobalHit]) {
+    rows.sort_unstable_by(|left, right| right.summary.timestamp.cmp(&left.summary.timestamp)
+        .then(left.account.cmp(&right.account)).then(left.mailbox.cmp(&right.mailbox))
+        .then(left.summary.id.0.cmp(&right.summary.id.0)));
 }
 
 #[cfg(test)]

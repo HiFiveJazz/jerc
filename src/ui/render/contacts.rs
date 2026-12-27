@@ -483,14 +483,14 @@ pub(super) fn draw_contacts(frame: &mut Frame<'_>, app: &mut App) {
     );
     if modal.help {
         let matches = ranked_help_matches(CONTACT_HELP_ENTRIES, &modal.help_query);
-        draw_help_palette(
+        draw_help_palette_with_keys(
             frame,
             &theme,
-            " Contacts keybindings ",
+            if app.keymap_capture { " Press new key · Esc cancels " } else { " Contacts keybindings " },
             CONTACT_HELP_ENTRIES,
             &modal.help_query,
             &matches,
-            (modal.help_selected, modal.help_scroll),
+            (modal.help_selected, modal.help_scroll, Some((&app.keymap, "contacts"))),
         );
         return;
     }

@@ -13,6 +13,10 @@ pub(crate) struct ScheduleDialog {
     pub time_field: bool,
     pub presets: Vec<(&'static str, NaiveDateTime)>,
     pub error: Option<String>,
+    pub help: bool,
+    pub help_query: String,
+    pub help_selected: usize,
+    pub help_scroll: usize,
     back: ScheduleStage,
 }
 
@@ -38,7 +42,7 @@ impl ScheduleDialog {
             custom_time: (now + TimeDelta::hours(1)).with_second(0).and_then(|time| time.with_nanosecond(0)).unwrap_or(now), time_field: false,
             presets: vec![("Tomorrow morning", at(tomorrow, 8)), (day_label, day_time),
                 ("Monday morning", at(monday, 8))],
-            error: None, back: ScheduleStage::Presets,
+            error: None, help: false, help_query: String::new(), help_selected: 0, help_scroll: 0, back: ScheduleStage::Presets,
         }
     }
 
@@ -68,7 +72,46 @@ impl ScheduleDialog {
         }
     }
 
+    pub(crate) fn help_entries(&self) -> &'static [crate::app::HelpEntry] {
+        use crate::app::HelpEntry;
+        match self.stage {
+            ScheduleStage::Presets => &[
+                HelpEntry { category: "Navigation", key: "j / k / ↑ / ↓", description: "select delivery time" },
+                HelpEntry { category: "Actions", key: "Enter", description: "select preset or custom date" },
+                HelpEntry { category: "Actions", key: "Esc", description: "return to email review" },
+            ],
+            ScheduleStage::Custom => &[
+                HelpEntry { category: "Navigation", key: "j / k", description: "select date or time field" },
+                HelpEntry { category: "Date & time", key: "h / l", description: "previous/next day or minute" },
+                HelpEntry { category: "Date & time", key: "H / L", description: "previous/next month or hour" },
+                HelpEntry { category: "Date & time", key: "Space", description: "toggle AM/PM or add 12 hours" },
+                HelpEntry { category: "Actions", key: "Enter", description: "review delivery time" },
+                HelpEntry { category: "Actions", key: "Esc", description: "return to presets" },
+            ],
+            ScheduleStage::Confirm => &[
+                HelpEntry { category: "Actions", key: "Enter", description: "confirm scheduled send" },
+                HelpEntry { category: "Actions", key: "Esc", description: "edit delivery time" },
+            ],
+        }
+    }
+
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> ScheduleOutcome {
+        if self.help {
+            if crate::app::help_palette::handle_help_key(
+                key, self.help_entries(), &mut self.help_query, &mut self.help_selected,
+                &mut self.help_scroll, crate::app::help_palette::HelpKeys::MODAL,
+            ) {
+                self.help = false;
+            }
+            return ScheduleOutcome::Stay;
+        }
+        if key.code == KeyCode::Char('?') {
+            self.help = true;
+            self.help_query.clear();
+            self.help_selected = 0;
+            self.help_scroll = 0;
+            return ScheduleOutcome::Stay;
+        }
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return ScheduleOutcome::Stay;
         }

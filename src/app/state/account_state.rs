@@ -83,6 +83,8 @@ impl AccountState {
             }
         }
         self.capabilities = None;
+        self.live_search_due = None;
+        self.live_search_request = None;
         // Keep flag request IDs until their ACK; the durable intent survives disconnect.
         self.inline_thread_requests.clear();
         if self.native_view.is_some() {
@@ -395,7 +397,7 @@ impl AccountState {
         }
         // Cached rows stay navigable while IMAP reconciliation runs. They are
         // provisional, so all server-facing UID actions check verification.
-        if self.native_view.is_some() || self.native_search_editing {
+        if self.native_view.is_some() {
             return self.flat_rows(self.messages.len());
         }
         if let Some(view) = self.effective_local_thread_view() {
@@ -490,6 +492,23 @@ impl AccountState {
             visible.len(),
             self.message_view_height,
         );
+        let height = self.message_view_height.max(1);
+        let guard = MESSAGE_SCROLL_OFF.min(height.saturating_sub(1) / 2);
+        let end = position.saturating_add(guard).min(visible.len().saturating_sub(1));
+        // The regular list can occupy two terminal rows for an attachment.
+        // Count actual rendered rows, not just message indices, at the lower guard.
+        let row_height = |index: usize| {
+            let message = &self.messages[visible[index]];
+            if message.has_attachment(self.bodies.get(&message.id)) { 2 } else { 1 }
+        };
+        let mut start = self.message_view_offset.min(position);
+        let mut occupied = (start..=end).map(&row_height).sum::<usize>();
+        while occupied > height && start < position {
+            occupied = occupied.saturating_sub(row_height(start));
+            start += 1;
+        }
+        self.message_view_offset = start;
+
     }
 
     pub(super) fn imap_uid_validity(&self, name: &str) -> Option<u32> {

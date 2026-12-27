@@ -89,6 +89,7 @@ impl App {
                 let mut warm_folders = snapshot.folders;
                 warm_folders.retain(|name, _| warm_folder_order.contains(name));
                 let mut account = AccountState {
+                    mailbox_placements: Vec::new(),
                     name: config.name.clone(),
                     send_delay: Duration::from_secs(config.send_delay_seconds.unwrap_or(global_send_delay).min(3600)),
                     default_mailbox: config.default_mailbox.clone(),
@@ -147,6 +148,8 @@ impl App {
                     search_query: String::new(),
                     search_editing: false,
                     native_search_editing: false,
+                    live_search_due: None,
+                    live_search_request: None,
                     native_view: None,
                     local_thread_view: None,
                     threading_enabled,
@@ -259,7 +262,7 @@ impl App {
             keymap_capture: false,
             account_index: 0,
             focus: Focus::Messages,
-            status: StatusLine::context(if config.accounts.is_empty() { "welcome to jerc" } else { "starting workers…" }),
+            status: StatusLine::context(if config.accounts.is_empty() { "" } else { "starting workers…" }),
             toasts: toasts::ToastState::default(),
             sync_spinner_frame: 0,
             startup_warnings,

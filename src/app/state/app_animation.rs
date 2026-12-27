@@ -41,6 +41,17 @@ impl App {
 
     #[must_use]
     pub fn animation_active(&self) -> bool {
+        if self.show_startup_warnings && self.notices.detail.is_some() {
+            return !self.notices.help && self.notices.detail_navigation.active();
+        }
+        if let Some(view) = &self.scheduled_view { return view.smooth_target.is_some(); }
+        if let Some(view) = &self.global_view && !self.message_open && !self.help_visible {
+            return view.smooth_target.is_some();
+        }
+        if !self.message_open && self.composer.is_none()
+            && self.account().is_some_and(|account| account.live_search_due.is_some()
+                && account.live_search_request.is_none() && account.page_inflight.is_none())
+        { return true; }
         if let Some(dialog) = &self.patch_dialog {
             return dialog.busy()
                 || self
@@ -99,6 +110,26 @@ impl App {
     /// are positions inside the filtered list; mailbox targets deliberately do
     /// not open intermediate folders, so Ctrl-Shift-j/k stays responsive.
     pub fn advance_animation(&mut self) {
+        if self.show_startup_warnings && self.notices.detail.is_some() {
+            if !self.notices.help {
+                let text = self.notices.detail_rows.join("\n");
+                self.notices.detail_navigation.advance(&text, self.notices.detail_rows.len());
+            }
+            return;
+        }
+        if let Some(view) = &mut self.scheduled_view {
+            let (next, _) = crate::app::navigation::smooth_step(view.selected, &mut view.smooth_target, view.rows.len());
+            view.selected = next;
+            return;
+        }
+        if let Some(view) = &mut self.global_view && !self.message_open && !self.help_visible {
+            let (next, _) = crate::app::navigation::smooth_step(view.selected, &mut view.smooth_target, view.rows.len());
+            view.selected = next;
+            return;
+        }
+        if !self.message_open && self.composer.is_none() {
+            self.pump_live_search();
+        }
         if self.patch_dialog.is_some() {
             self.advance_patch_dialog();
             if let Some(picker) = &mut self.attachment_destination_picker {
