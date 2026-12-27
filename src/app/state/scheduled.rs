@@ -30,7 +30,7 @@ impl App {
                 // Short undo-send delays are also durable, and can safely be
                 // cancelled by the same mechanism while still queued.
                 let time = DateTime::<Utc>::from_timestamp_millis(due.min(i64::MAX as u64) as i64)
-                    .map(|date| date.with_timezone(&Local).format("%Y-%m-%d %H:%M %Z").to_string())
+                    .map(|date| date.with_timezone(&Local).format(if self.military_time { "%Y-%m-%d %H:%M %Z" } else { "%Y-%m-%d %I:%M %p %Z" }).to_string())
                     .unwrap_or_else(|| "invalid time".to_owned());
                 view.rows.push(ScheduledRow {
                     owner, id: record.id.clone(), due,
@@ -47,7 +47,7 @@ impl App {
         if view.confirm {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('n') => view.confirm = false,
-                KeyCode::Char('y') => {
+                KeyCode::Enter | KeyCode::Char('y') => {
                     if let Some(row) = view.rows.get(view.selected).cloned() {
                         self.cancel_scheduled(row);
                     }

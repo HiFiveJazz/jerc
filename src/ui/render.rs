@@ -52,6 +52,7 @@ use self::patches::draw_patch_dialog;
 mod quote;
 mod reader;
 mod send_review;
+mod schedule;
 mod setup;
 mod status;
 mod toasts;
@@ -274,14 +275,19 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             .split(inner);
         frame.render_widget(Paragraph::new(format!("/ {}\n{} loaded matches (max 1000)", view.query, view.rows.len()))
             .style(theme.text()), chunks[0]);
-        let height = usize::from(chunks[1].height);
+        let height = usize::from(chunks[1].height.saturating_sub(1));
         let start = view.selected.saturating_sub(height.saturating_sub(1));
         let rows = view.rows.iter().enumerate().skip(start).take(height).map(|(index, hit)| {
-            let label = app.global_hit_label(hit);
-            ListItem::new(truncate_display_width(&label, usize::from(chunks[1].width)))
-                .style(if index == view.selected { theme.selected() } else { theme.text() })
-        }).collect::<Vec<_>>();
-        frame.render_widget(List::new(rows), chunks[1]);
+            let message = &hit.summary;
+            let sender = if message.from_name.is_empty() { &message.from_address } else { &message.from_name };
+            Row::new(vec![Cell::from(sender.as_str()), Cell::from(message.subject.as_str()),
+                Cell::from(message.date_label.as_ref()), Cell::from(app.global_hit_origin(hit))])
+                .style(browser_row_style(theme, app.visual_selection_style, false, false, index == view.selected, message.unread()))
+        });
+        frame.render_widget(Table::new(rows, [
+            Constraint::Percentage(24), Constraint::Percentage(41),
+            Constraint::Percentage(15), Constraint::Percentage(20),
+        ]).column_spacing(1).header(Row::new(["Sender", "Subject", "Date", "Account / mailbox"]).style(theme.muted())), chunks[1]);
         frame.render_widget(Paragraph::new("Type to filter • ↑/↓ select • Enter open • Ctrl-r refresh • Esc")
             .style(theme.muted()), chunks[2]);
     }
@@ -296,17 +302,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             app.status.text
         )).style(theme.text()).wrap(Wrap { trim: false }), inner);
     }
-    if let Some(input) = &app.schedule_input {
-        let theme = app.theme();
-        let area = centered_rect(frame.area(), 72, 28);
-        let inner = popup_inner(frame, theme, area, " Schedule email ", theme.accent());
-        frame.render_widget(
-            Paragraph::new(format!(
-                "Future date and explicit timezone (RFC3339)\nExample: 2027-01-02T09:00:00-06:00\n\n{input}\n\nEnter: schedule • Esc: cancel\n{}",
-                app.status.text
-            )).style(theme.text()).wrap(Wrap { trim: false }),
-            inner,
-        );
+    if app.schedule_input.is_some() {
+        schedule::draw_schedule(frame, app);
     }
 
 }
@@ -341,7 +338,7 @@ fn draw_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn draw_main(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let Some(_account) = app.account() else {
         frame.render_widget(
-            Paragraph::new("No accounts configured").style(app.theme().text()),
+            Paragraph::new("Welcome to jerc. Add an account with Alt-a.").style(app.theme().text()),
             area,
         );
         return;

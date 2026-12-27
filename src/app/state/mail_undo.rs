@@ -107,9 +107,10 @@ impl AccountState {
     }
 
     pub(super) fn stage_send_undo(&mut self) -> bool {
+        let due = Instant::now() + self.send_delay;
         if !self.pending_undo_refresh.is_empty()
             || !self.push_undo(MailUndo::Send {
-                due: Instant::now() + GRACE,
+                due,
             })
         {
             return false;

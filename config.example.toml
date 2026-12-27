@@ -4,7 +4,13 @@
 # secrets in TOML. Their stdout becomes the password, access token, or refresh
 # token. Keep this file mode 0600 if it contains any account metadata/secrets.
 
-# Key aliases live separately in keymap.toml; see keymap.example.toml.
+# Keybindings are generated in keymap.toml; see keymap.example.toml.
+# Global preferences; account blocks may override send_delay_seconds.
+[global]
+send_delay_seconds = 5
+military_time = false
+
+# Account override example: send_delay_seconds = 10 (inside [[accounts]]).
 #
 # Per-account signature example (inside an [[accounts]] block):
 # signature = "Your Name\nYour organization"

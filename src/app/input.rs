@@ -140,6 +140,21 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         description: "open theme picker",
     },
     HelpEntry {
+        category: "Global search",
+        key: "Ctrl-r",
+        description: "refresh cached global matches",
+    },
+    HelpEntry {
+        category: "Global search",
+        key: "Enter / Esc",
+        description: "open result or close search",
+    },
+    HelpEntry {
+        category: "Global search",
+        key: "Up / Down",
+        description: "select global result",
+    },
+    HelpEntry {
         category: "Mail actions",
         key: "a",
         description: "archive selected message",
@@ -166,8 +181,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Mail actions",
-        key: "d / D",
-        description: "delete with / without prompt",
+        key: "d",
+        description: "delete mail (confirm)",
+    },
+    HelpEntry {
+        category: "Mail actions",
+        key: "D",
+        description: "delete mail immediately",
     },
     HelpEntry {
         category: "Mail actions",
@@ -272,7 +292,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Navigation",
         key: "/",
-        description: "filter current mailbox",
+        description: "search mailbox (server or cache)",
     },
     HelpEntry {
         category: "Navigation",
@@ -287,7 +307,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Navigation",
         key: "F",
-        description: "Server mailbox search",
+        description: "global cached email search",
     },
     HelpEntry {
         category: "Navigation",
@@ -301,6 +321,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Navigation",
+        key: "j / k / h / l",
+        description: "move list or reader cursor",
+    },
+    HelpEntry {
+        category: "Navigation",
         key: "o",
         description: "expand / collapse thread (list)",
     },
@@ -311,8 +336,23 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Navigation",
+        key: "PageUp / PageDown",
+        description: "page through mail",
+    },
+    HelpEntry {
+        category: "Navigation",
         key: "t",
         description: "toggle thread grouping (default on)",
+    },
+    HelpEntry {
+        category: "Scheduled",
+        key: "d",
+        description: "cancel selected scheduled email",
+    },
+    HelpEntry {
+        category: "Scheduled",
+        key: "r",
+        description: "refresh scheduled list",
     },
     HelpEntry {
         category: "View",
@@ -412,6 +452,10 @@ pub const NOTICE_HELP_ENTRIES: &[HelpEntry] = &[
         key: "Esc / q",
         description: "clear marks / back / close",
     },
+    HelpEntry { category: "Reader", key: "h / l", description: "move cursor left / right" },
+    HelpEntry { category: "Reader", key: "0 / $", description: "start / end of display row" },
+    HelpEntry { category: "Reader", key: "v", description: "select notice text" },
+    HelpEntry { category: "Reader", key: "y", description: "copy selection or full notice" },
 ];
 
 pub const CONTACT_HELP_ENTRIES: &[HelpEntry] = &[
@@ -789,13 +833,8 @@ pub const SEND_PREVIEW_HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Review",
-        key: "Alt-t",
+        key: "s",
         description: "schedule outgoing email",
-    },
-    HelpEntry {
-        category: "Review",
-        key: "Alt-s",
-        description: "send despite missing attachment",
     },
     HelpEntry {
         category: "Review",
@@ -877,6 +916,11 @@ pub const SEND_PREVIEW_HELP_ENTRIES: &[HelpEntry] = &[
         key: "?",
         description: "search review shortcuts",
     },
+    HelpEntry { category: "Schedule", key: "j / k", description: "select preset or date/time field" },
+    HelpEntry { category: "Schedule", key: "h / l", description: "adjust day or minute" },
+    HelpEntry { category: "Schedule", key: "H / L", description: "adjust month or hour" },
+    HelpEntry { category: "Schedule", key: "Space", description: "toggle AM/PM or add 12 hours" },
+    HelpEntry { category: "Schedule", key: "Enter / Esc", description: "select/confirm or edit" },
 ];
 
 /// Compose-specific, searchable modal shortcuts. Do not clutter the editor.
@@ -1025,7 +1069,7 @@ pub enum Command {
     ToggleSpam,
     Attachments,
     Search,
-    ServerSearch,
+    GlobalSearch,
     ToggleThreads,
     OpenThread,
     ToggleSidebar,
@@ -1117,7 +1161,7 @@ pub fn command_for_key(key: KeyEvent) -> Command {
         KeyCode::Char('u') => Command::UndoMail,
         KeyCode::Char('s') => Command::ToggleSpam,
         KeyCode::Char('/') => Command::Search,
-        KeyCode::Char('F') => Command::ServerSearch,
+        KeyCode::Char('F') => Command::GlobalSearch,
         KeyCode::Char('b') => Command::ToggleSidebar,
         KeyCode::Char('p') => Command::TogglePreviewSplit,
         KeyCode::Char('P') => Command::ApplyPatch,

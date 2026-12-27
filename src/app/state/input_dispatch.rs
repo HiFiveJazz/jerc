@@ -52,6 +52,9 @@ impl App {
             else if composer.mode == ComposeMode::Normal { "compose_normal" }
             else { "" }
         } else if self.message_open { "reader" } else { "mail" };
+        if self.maybe_edit_keymap(key) {
+            return;
+        }
         let key = self.keymap.translate(context, key);
         if self.crypto_prompt.is_some() {
             self.handle_crypto_key(key);
@@ -461,9 +464,9 @@ impl App {
             }
             Command::Search => {
                 self.count_prefix = None;
-                self.begin_search();
+                self.begin_native_search();
             }
-            Command::ServerSearch => self.begin_native_search(),
+            Command::GlobalSearch => self.open_global_view(false),
             Command::ToggleThreads => self.toggle_native_threads(),
             Command::OpenThread => self.open_native_thread(),
             Command::ToggleSidebar => {

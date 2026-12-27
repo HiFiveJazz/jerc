@@ -117,6 +117,69 @@ fn action_button_regions(area: Rect, labels: (&str, &str)) -> Option<[Rect; 2]> 
     ])
 }
 
+/// Use intrinsic label widths instead of three equally sized buttons.
+/// A narrow review can fit all three default labels in just 34 columns.
+/// When the full labels will not fit, use compact, legible action names.
+pub(super) fn send_review_buttons(area: Rect, schedule_label: &str) -> [(Rect, &str); 3] {
+    let full = ["Send (Enter)", schedule_label.trim(), "Edit (Esc)"];
+    let full_width = full
+        .iter()
+        .map(|label| UnicodeWidthStr::width(*label))
+        .sum::<usize>();
+    let width = usize::from(area.width);
+    let labels = if full_width.saturating_add(2) <= width {
+        full
+    } else if width >= 20 {
+        ["Send", "Schedule", "Edit"]
+    } else if width >= 15 {
+        ["Send", "Sched", "Edit"]
+    } else {
+        ["S", "Sc", "E"]
+    };
+    let label_widths = labels.map(UnicodeWidthStr::width);
+    let content_width = label_widths.iter().sum::<usize>();
+    let gap = (width.saturating_sub(content_width) / 2).min(2);
+    let padding = (width.saturating_sub(content_width + gap * 2) / 6).min(1);
+    let total = content_width + gap * 2 + padding * 6;
+    let mut x = usize::from(area.x) + width.saturating_sub(total) / 2;
+    std::array::from_fn(|i| {
+        let button_width = label_widths[i] + padding * 2;
+        let left = (x as u16).min(area.right());
+        let rect = Rect::new(
+            left,
+            area.y.saturating_add(1),
+            (button_width as u16).min(area.right().saturating_sub(left)),
+            1,
+        );
+        x += button_width + gap;
+        (rect, labels[i])
+    })
+}
+
+pub(super) fn draw_send_review_buttons(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    area: Rect,
+    schedule_label: &str,
+) {
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(area.width))).style(theme.border()),
+        Rect::new(area.x, area.y, area.width, 1),
+    );
+    for (index, (rect, label)) in send_review_buttons(area, schedule_label).into_iter().enumerate() {
+        frame.render_widget(
+            Paragraph::new(label)
+                .alignment(Alignment::Center)
+                .style(if index == 0 {
+                    setup_button_style(theme)
+                } else {
+                    theme.current_line()
+                }),
+            rect,
+        );
+    }
+}
+
 fn popup_button_footer(area: Rect, min_width: u16, min_height: u16) -> Option<Rect> {
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if inner.width < min_width || inner.height < min_height {
@@ -207,11 +270,15 @@ pub(crate) fn confirmation_mouse_key(
             {
                 return None;
             }
-            (
-                popup_button_footer(area, 6, 3)?,
-                (" Send (Enter) ", " Edit (Esc) "),
-                [KeyCode::Enter, KeyCode::Esc],
-            )
+            let footer = popup_button_footer(area, 6, 3)?;
+            let schedule_label = super::send_review::send_review_schedule_label(app);
+            return send_review_buttons(footer, &schedule_label)
+                .iter()
+                .zip([KeyCode::Enter, KeyCode::Char('s'), KeyCode::Esc])
+                .find_map(|((rect, _), key)| {
+                    (x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom())
+                        .then_some(key)
+                });
         } else {
             return None;
         }

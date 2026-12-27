@@ -105,6 +105,41 @@ impl App {
         self.theme_scroll = 0;
     }
 
+    /// Backspace edits a highlighted shortcut only with an empty query.
+    /// Ctrl-e works even when the search field contains text.
+    pub(super) fn maybe_edit_keymap(&mut self, key: KeyEvent) -> bool {
+        let (context, entries, selected, query_empty) = if let Some(composer) = &self.composer {
+            if !composer.help_visible { self.keymap_capture = false; return false; }
+            (if composer.confirm_send { "compose_review" } else { "compose_normal" },
+                composer.compose_help_entries(), composer.help_selected, composer.help_query.is_empty())
+        } else if self.help_visible && !self.attachment_picker_visible && self.flag_picker.is_none() {
+            (if self.message_open { "reader" } else { "mail" },
+                HELP_ENTRIES, self.help_selected, self.help_query.is_empty())
+        } else {
+            self.keymap_capture = false;
+            return false;
+        };
+        if self.keymap_capture {
+            self.keymap_capture = false;
+            if key.code != KeyCode::Esc
+                && let Some(entry) = entries.get(selected)
+            {
+                self.status = match self.keymap.rebind(context, entry, key) {
+                    Ok(()) => StatusLine::info("Keybinding saved"),
+                    Err(error) => StatusLine::error(format!("Keybinding not changed: {error:#}")),
+                };
+            }
+            return true;
+        }
+        if (key.code == KeyCode::Backspace && key.modifiers.is_empty() && query_empty)
+            || (key.code == KeyCode::Char('e') && key.modifiers == KeyModifiers::CONTROL)
+        {
+            self.keymap_capture = true;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn open_help(&mut self) {
         self.help_visible = true;
         self.help_query.clear();
@@ -261,14 +296,16 @@ impl App {
             true
         } else {
             self.status = StatusLine::info(
-                "Server search requires a connected IMAP or JMAP mailbox; use / for cached search",
+                "Server search requires a connected IMAP or JMAP mailbox; using cached search when available",
             );
             false
         }
     }
 
     pub(super) fn begin_native_search(&mut self) {
+        if self.message_open { return; }
         if !self.native_view_available() {
+            self.begin_search();
             return;
         }
         self.visual_anchor = None;

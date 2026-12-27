@@ -6,10 +6,12 @@ pub(super) fn draw_help(frame: &mut Frame<'_>, app: &App) {
     let attachment_help = app.attachment_picker_visible;
     let entries = app.active_help_entries();
     let matches = app.help_matches();
-    draw_help_palette(
+    draw_help_palette_with_keys(
         frame,
         app.theme(),
-        if app.flag_picker.is_some() {
+        if app.keymap_capture {
+            " Press new key · Esc cancels "
+        } else if app.flag_picker.is_some() {
             " Flag color keybindings "
         } else if attachment_help {
             " Attachment keybindings "
@@ -19,7 +21,7 @@ pub(super) fn draw_help(frame: &mut Frame<'_>, app: &App) {
         entries,
         &app.help_query,
         &matches,
-        (app.help_selected, app.help_scroll),
+        (app.help_selected, app.help_scroll, (!attachment_help && app.flag_picker.is_none()).then_some((&app.keymap, if app.message_open { "reader" } else { "mail" }))),
     );
 }
 
@@ -77,7 +79,19 @@ pub(super) fn draw_help_palette(
     matches: &[usize],
     navigation: (usize, usize),
 ) {
-    let (selected, scroll) = navigation;
+    draw_help_palette_with_keys(frame, theme, title, entries, query, matches, (navigation.0, navigation.1, None));
+}
+
+pub(super) fn draw_help_palette_with_keys(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    title: &str,
+    entries: &[HelpEntry],
+    query: &str,
+    matches: &[usize],
+    navigation: (usize, usize, Option<(&crate::app::keymap::Keymap, &str)>),
+) {
+    let (selected, scroll, keymap) = navigation;
     let area = centered_rect(frame.area(), 86, 70);
     let inner = popup_inner(frame, theme, area, title, theme.accent());
     let chunks = Layout::vertical([
@@ -116,13 +130,14 @@ pub(super) fn draw_help_palette(
         let (category_width, key_width, description_width) = help_columns(chunks[1].width);
         let rows = shown.iter().map(|&index| {
             let entry = entries[index];
+            let shortcut = keymap.map_or_else(|| entry.key.to_owned(), |(map, context)| map.display_key(context, &entry));
             Row::new(vec![
                 Cell::from(truncate_display_width(
                     entry.category,
                     usize::from(category_width),
                 )),
                 Cell::from(truncate_display_width(
-                    &crate::app::platform_shortcut(entry.key),
+                    &crate::app::platform_shortcut(&shortcut),
                     usize::from(key_width),
                 )),
                 Cell::from(truncate_display_width(
@@ -152,8 +167,8 @@ pub(super) fn draw_help_palette(
             Span::styled(" navigate   ", theme.muted()),
             Span::styled("type", theme.accent()),
             Span::styled(" filter   ", theme.muted()),
-            Span::styled("Backspace", theme.accent()),
-            Span::styled(" edit   ", theme.muted()),
+            Span::styled(if keymap.is_some() { "Ctrl-e" } else { "Backspace" }, theme.accent()),
+            Span::styled(if keymap.is_some() { " rebind   " } else { " edit   " }, theme.muted()),
             Span::styled("Esc/?", theme.accent()),
             Span::styled(" close", theme.muted()),
         ])),

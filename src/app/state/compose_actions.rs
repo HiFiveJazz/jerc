@@ -687,25 +687,9 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Enter => {
-                    if composer.missing_attachment_reminder() {
-                        self.status = StatusLine::error("Attachment mentioned but none added. Esc to edit; Alt-s to send anyway.");
-                    } else {
-                        self.begin_send_grace();
-                    }
-                }
-                KeyCode::Char('s') if key.modifiers == KeyModifiers::ALT => {
-                    if composer.missing_attachment_reminder() {
-                        self.begin_send_grace();
-                    }
-                }
-                KeyCode::Char('t') if key.modifiers == KeyModifiers::ALT => {
-                    self.schedule_input = Some(String::new());
-                    if composer.missing_attachment_reminder() {
-                        self.status = StatusLine::error("No attachment despite mention. Continue only if intentional.");
-                    } else {
-                        self.status = StatusLine::context("Enter the desired delivery time");
-                    }
+                KeyCode::Enter => self.begin_send_grace(),
+                KeyCode::Char('s') if key.modifiers.is_empty() => {
+                    self.schedule_input = Some(ScheduleDialog::new(Local::now().naive_local()));
                 }
                 KeyCode::Esc => {
                     composer.close_send_preview();
@@ -1575,22 +1559,10 @@ impl App {
 
     pub(super) fn handle_schedule_key(&mut self, key: KeyEvent) {
         let Some(input) = self.schedule_input.as_mut() else { return; };
-        match key.code {
-            KeyCode::Esc => self.schedule_input = None,
-            KeyCode::Backspace => { input.pop(); }
-            KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && input.len() < 64 && !ch.is_control() => { input.push(ch); }
-            KeyCode::Enter => {
-                let due = match DateTime::parse_from_rfc3339(input.trim())
-                    .ok().and_then(|date| u64::try_from(date.timestamp_millis()).ok())
-                    .filter(|due| *due > Utc::now().timestamp_millis().max(0) as u64)
-                {
-                    Some(due) => due,
-                    None => {
-                        self.status = StatusLine::error("Enter a future RFC3339 date (with timezone).");
-                        return;
-                    }
-                };
+        match input.handle_key(key) {
+            schedule_dialog::ScheduleOutcome::Stay => {}
+            schedule_dialog::ScheduleOutcome::Close => self.schedule_input = None,
+            schedule_dialog::ScheduleOutcome::Submit(due) => {
                 self.schedule_input = None;
                 if self.detach_current_composer()
                     && let Err(error) = self.try_submit_detached_send(true, Some(due)) {
@@ -1598,7 +1570,6 @@ impl App {
                         self.status = StatusLine::error(format!("Cannot schedule email: {error:#}"));
                     }
             }
-            _ => {}
         }
     }
 

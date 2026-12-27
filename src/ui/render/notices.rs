@@ -33,7 +33,7 @@ pub(super) fn draw_notices(frame: &mut Frame<'_>, app: &mut App) {
             &theme,
             content,
             rows.iter().find(|row| &row.id == id),
-            app.notices.detail_scroll,
+            &mut app.notices,
         );
     } else {
         draw_notice_list(frame, app, &theme, content, &rows);
@@ -301,7 +301,7 @@ fn draw_notice_reader(
     theme: &Theme,
     area: Rect,
     row: Option<&crate::app::NoticeRow>,
-    scroll: u16,
+    notice: &mut crate::app::NoticeBrowser,
 ) {
     let Some(row) = row else {
         frame.render_widget(
@@ -310,15 +310,37 @@ fn draw_notice_reader(
         );
         return;
     };
-    // Identical full-document scrolling model to the mail reader: headers and
-    // body scroll together, and long wrapped errors do not overlap the header.
-    let paragraph = Paragraph::new(Text::from(notice_reader_lines(row, theme, area.width)))
-        .style(theme.text())
-        .wrap(Wrap { trim: false });
-    let visible_lines = paragraph.line_count(area.width.max(1));
-    let max_scroll =
-        u16::try_from(visible_lines.saturating_sub(usize::from(area.height))).unwrap_or(u16::MAX);
-    frame.render_widget(paragraph.scroll((scroll.min(max_scroll), 0)), area);
+    let mut lines = Vec::new();
+    for line in notice_reader_lines(row, theme, area.width) {
+        wrap_review_line(line, usize::from(area.width.max(1)), &mut lines);
+    }
+    notice.detail_rows = lines.iter().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect::<String>()).collect();
+    notice.detail_height = usize::from(area.height.saturating_sub(1)).max(1);
+    notice.detail_line = notice.detail_line.min(lines.len().saturating_sub(1));
+    let len = notice.detail_rows.get(notice.detail_line).map_or(0, |line| line.chars().count());
+    notice.detail_column = notice.detail_column.min(len.saturating_sub(1));
+    if notice.detail_line < notice.detail_scroll { notice.detail_scroll = notice.detail_line; }
+    if notice.detail_line >= notice.detail_scroll + notice.detail_height {
+        notice.detail_scroll = notice.detail_line + 1 - notice.detail_height;
+    }
+    let visual = notice.detail_anchor.map(|anchor| ReaderSelection::from_anchor(anchor,
+        crate::app::ReaderPosition { line: notice.detail_line, column: notice.detail_column }, false));
+    let view = ReaderView { cursor: notice.detail_line, column: notice.detail_column, visual,
+        active: true, quoted_diff_highlighting: false, theme };
+    for (index, line) in lines.iter().enumerate().skip(notice.detail_scroll).take(notice.detail_height) {
+        let len = notice.detail_rows[index].chars().count();
+        let mut start = 0;
+        let mut spans = Vec::new();
+        for span in &line.spans {
+            spans.extend(reader_fragments(&span.content, line.style.patch(span.style), start, len, index, view, &[]));
+            start += span.content.chars().count();
+        }
+        if len == 0 && index == notice.detail_line { spans.push(Span::styled(" ", reader_cursor_style())); }
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(if view.highlights_current_line(index) { theme.current_line() } else { theme.text() }),
+            Rect::new(area.x, area.y + (index - notice.detail_scroll) as u16, area.width, 1));
+    }
+    frame.render_widget(Paragraph::new("h/j/k/l move · v select · y copy · Esc back").style(theme.muted()),
+        Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1));
 }
 
 fn draw_notice_confirmation(frame: &mut Frame<'_>, app: &App, theme: &Theme) {

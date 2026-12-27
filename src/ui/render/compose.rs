@@ -573,10 +573,10 @@ pub(super) fn draw_compose_help(frame: &mut Frame<'_>, app: &App) {
         return;
     };
     let matches = composer.compose_help_matches();
-    draw_help_palette(
+    draw_help_palette_with_keys(
         frame,
         app.theme(),
-        if composer.confirm_send {
+        if app.keymap_capture { " Press new key · Esc cancels " } else if composer.confirm_send {
             " Review keybindings "
         } else {
             " Compose keybindings "
@@ -584,7 +584,7 @@ pub(super) fn draw_compose_help(frame: &mut Frame<'_>, app: &App) {
         composer.compose_help_entries(),
         &composer.help_query,
         &matches,
-        (composer.help_selected, composer.help_scroll),
+        (composer.help_selected, composer.help_scroll, Some((&app.keymap, if composer.confirm_send { "compose_review" } else { "compose_normal" }))),
     );
 }
 

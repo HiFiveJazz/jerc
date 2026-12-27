@@ -24,7 +24,12 @@ pub(crate) struct NoticeBrowser {
     pub help_selected: usize,
     pub help_scroll: usize,
     pub detail: Option<String>,
-    pub detail_scroll: u16,
+    pub detail_scroll: usize,
+    pub detail_line: usize,
+    pub detail_column: usize,
+    pub detail_rows: Vec<String>,
+    pub detail_anchor: Option<ReaderPosition>,
+    pub detail_height: usize,
     /// Stable IDs of selected notices awaiting dismiss confirmation.
     pub confirming: Vec<String>,
 }
@@ -306,7 +311,7 @@ impl App {
         // are frozen and checked again before saving, just like mail actions.
         if !self.notices.confirming.is_empty() {
             match key.code {
-                KeyCode::Char('y' | 'Y') if key.modifiers.is_empty() => {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
                     let ids = std::mem::take(&mut self.notices.confirming);
                     if self.dismiss_notices(&ids) {
                         self.finish_notice_dismissal();
@@ -333,23 +338,42 @@ impl App {
         }
         if self.notices.detail.is_some() {
             match key.code {
+                KeyCode::Esc if self.notices.detail_anchor.is_some() => self.notices.detail_anchor = None,
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     self.notices.detail = None;
                     self.notices.detail_scroll = 0;
+                    self.notices.detail_anchor = None;
                 }
-                KeyCode::Char('j') | KeyCode::Down => {
-                    self.notices.detail_scroll = self.notices.detail_scroll.saturating_add(1)
+                KeyCode::Char('j') | KeyCode::Down => self.notices.detail_line = self.notices.detail_line.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => self.notices.detail_line = self.notices.detail_line.saturating_sub(1),
+                KeyCode::Char('h') | KeyCode::Left => self.notices.detail_column = self.notices.detail_column.saturating_sub(1),
+                KeyCode::Char('l') | KeyCode::Right => self.notices.detail_column = self.notices.detail_column.saturating_add(1),
+                KeyCode::Char('0') | KeyCode::Home => self.notices.detail_column = 0,
+                KeyCode::Char('$') | KeyCode::End => self.notices.detail_column = usize::MAX,
+                KeyCode::PageDown => self.notices.detail_line = self.notices.detail_line.saturating_add(self.notices.detail_height.max(1)),
+                KeyCode::PageUp => self.notices.detail_line = self.notices.detail_line.saturating_sub(self.notices.detail_height.max(1)),
+                KeyCode::Char('g') => self.notices.detail_line = 0,
+                KeyCode::Char('G') => self.notices.detail_line = self.notices.detail_rows.len().saturating_sub(1),
+                KeyCode::Char('v') => {
+                    self.notices.detail_anchor = if self.notices.detail_anchor.is_some() { None } else {
+                        Some(ReaderPosition { line: self.notices.detail_line, column: self.notices.detail_column })
+                    };
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    self.notices.detail_scroll = self.notices.detail_scroll.saturating_sub(1)
+                KeyCode::Char('y') => {
+                    let text = if let Some(anchor) = self.notices.detail_anchor.take() {
+                        reader_selection_text(&self.notices.detail_rows.join("\n"),
+                            ReaderSelection::from_anchor(anchor, ReaderPosition {
+                                line: self.notices.detail_line, column: self.notices.detail_column
+                            }, false))
+                    } else {
+                        self.filtered_notices().into_iter().find(|row| Some(&row.id) == self.notices.detail.as_ref())
+                            .map_or_else(String::new, |row| if row.details.is_empty() { row.summary } else { row.details })
+                    };
+                    if !text.is_empty()
+                        && let Some(status) = record_yank(&mut self.yank_register, YankRegister { text, linewise: false }) {
+                        self.status = status;
+                    }
                 }
-                KeyCode::PageDown => {
-                    self.notices.detail_scroll = self.notices.detail_scroll.saturating_add(15)
-                }
-                KeyCode::PageUp => {
-                    self.notices.detail_scroll = self.notices.detail_scroll.saturating_sub(15)
-                }
-                KeyCode::Char('g') => self.notices.detail_scroll = 0,
                 KeyCode::Char('?') if key.modifiers.is_empty() => {
                     self.notices.help = true;
                     self.notices.help_query.clear();
@@ -372,6 +396,9 @@ impl App {
                 }
                 _ => {}
             }
+            self.notices.detail_line = self.notices.detail_line.min(self.notices.detail_rows.len().saturating_sub(1));
+            let count = self.notices.detail_rows.get(self.notices.detail_line).map_or(0, |line| line.chars().count());
+            self.notices.detail_column = self.notices.detail_column.min(count.saturating_sub(1));
             return;
         }
         if self.notices.searching {
@@ -466,6 +493,10 @@ impl App {
             KeyCode::Enter if length > 0 => {
                 self.notices.detail = Some(rows[self.notices.selected].id.clone());
                 self.notices.detail_scroll = 0;
+                self.notices.detail_line = 0;
+                self.notices.detail_column = 0;
+                self.notices.detail_rows.clear();
+                self.notices.detail_anchor = None;
             }
             KeyCode::Char('d' | 'D') if length > 0 => {
                 let all = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();

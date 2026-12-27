@@ -17,6 +17,8 @@ pub struct Config {
     )]
     pub disable_login_hints: bool,
     #[serde(default)]
+    pub global: GlobalConfig,
+    #[serde(default)]
     pub accounts: Vec<AccountConfig>,
     #[serde(default)]
     pub ui: UiConfig,
@@ -28,6 +30,20 @@ pub struct Config {
     /// overriding the value with an unrelated state file.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
+}
+
+/// Defaults shared by all accounts, unless overridden by an account.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GlobalConfig {
+    pub send_delay_seconds: u64,
+    pub military_time: bool,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self { send_delay_seconds: 5, military_time: false }
+    }
 }
 
 fn deserialize_login_hints_disabled<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
@@ -83,6 +99,8 @@ impl Default for ContactsConfig {
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
     pub name: String,
+    #[serde(default)]
+    pub send_delay_seconds: Option<u64>,
     #[serde(default)]
     pub source: String,
     /// Plain email address for shorthand IMAP/SMTP configuration. Never needs
@@ -472,6 +490,7 @@ impl Config {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
                 disable_login_hints: false,
+            global: GlobalConfig::default(),
                 accounts: Vec::new(),
                 ui: UiConfig::default(),
                 contacts: ContactsConfig::default(),
@@ -495,6 +514,8 @@ impl Config {
             )]
             disable_login_hints: bool,
             #[serde(default)]
+            global: GlobalConfig,
+            #[serde(default)]
             ui: UiConfig,
             #[serde(default)]
             contacts: ContactsConfig,
@@ -505,6 +526,7 @@ impl Config {
         let path = path.map_or_else(default_config_path, Path::to_path_buf);
         let mut config = Self {
             disable_login_hints: false,
+            global: GlobalConfig::default(),
             accounts: Vec::new(),
             ui: UiConfig::default(),
             contacts: ContactsConfig::default(),
@@ -516,6 +538,7 @@ impl Config {
                 let preferences: Preferences = toml::from_str(&contents)
                     .with_context(|| format!("parsing config {}", path.display()))?;
                 config.disable_login_hints = preferences.disable_login_hints;
+                config.global = preferences.global;
                 config.ui = preferences.ui;
                 config.contacts = preferences.contacts;
                 config.patches = preferences.patches;
@@ -545,6 +568,7 @@ impl Config {
     pub fn single_maildir(name: String, path: PathBuf) -> Self {
         Self {
             disable_login_hints: false,
+            global: GlobalConfig::default(),
             accounts: vec![AccountConfig {
                 name,
                 source: format!("maildir://{}", path.display()),
@@ -553,6 +577,7 @@ impl Config {
                 smtp_username: None,
                 imap_host: None,
                 smtp_host: None,
+                send_delay_seconds: None,
                 imap_port: None,
                 smtp_port: None,
                 default_mailbox: default_mailbox(),
@@ -943,3 +968,19 @@ fn default_theme() -> String {
 
 #[cfg(test)]
 mod tests;
+
+
+#[cfg(test)]
+mod global_preference_tests {
+    use super::*;
+    #[test]
+    fn global_send_delay_defaults_and_account_override() {
+        let empty: Config = toml::from_str("").unwrap();
+        assert_eq!(empty.global.send_delay_seconds, 5);
+        assert!(!empty.global.military_time);
+        let config: Config = toml::from_str("[global]\nsend_delay_seconds = 12\nmilitary_time = true\n[[accounts]]\nname = 'work'\nsend_delay_seconds = 0\n[[accounts]]\nname = 'home'").unwrap();
+        assert!(config.global.military_time);
+        assert_eq!(config.accounts[0].send_delay_seconds, Some(0));
+        assert_eq!(config.accounts[1].send_delay_seconds.unwrap_or(config.global.send_delay_seconds), 12);
+    }
+}

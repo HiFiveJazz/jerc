@@ -65,7 +65,11 @@ impl App {
         {
             self.mailbox_resizing = false;
             self.preview_resizing = false;
-            self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            if code == KeyCode::Char('s') && self.composer.as_ref().is_some_and(|c| c.confirm_send) {
+                self.handle_composer_key(KeyEvent::new(code, KeyModifiers::NONE));
+            } else {
+                self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
             return;
         }
         if self.handle_help_mouse(mouse, viewport) {
@@ -706,6 +710,7 @@ impl App {
         } else {
             return false;
         };
+        if self.keymap_capture { return true; }
         if !mouse.modifiers.is_empty()
             || !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
         {
@@ -792,7 +797,17 @@ impl App {
                 return true;
             }
         }
-        let Some(keys) = help_click_keys(entry.key) else {
+        // These rows describe shortcuts inside another modal; clicking them
+        // must not execute a same-letter command in the current browser.
+        if matches!(entry.category, "Global search" | "Scheduled" | "Schedule") {
+            return true;
+        }
+        let binding = if context == 0 && !self.attachment_picker_visible {
+            self.keymap.display_key(if self.message_open { "reader" } else { "mail" }, &entry)
+        } else if context == 4 {
+            self.keymap.display_key(if self.composer.as_ref().is_some_and(|c| c.confirm_send) { "compose_review" } else { "compose_normal" }, &entry)
+        } else { entry.key.to_owned() };
+        let Some(keys) = help_click_keys(&binding) else {
             return true;
         };
         // Close through the existing handler, which also clears modal state

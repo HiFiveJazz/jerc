@@ -671,6 +671,7 @@ fn outgoing_review_wraps_all_headers_and_draws_relative_rows_and_buttons() {
     use ratatui::{Terminal, backend::TestBackend};
     let config: crate::config::Config = toml::from_str("[ui]\n").unwrap();
     let mut app = App::new(&config, vec![]);
+    app.setup = None;
     let mut composer = crate::app::Composer::new();
     composer.confirm_send = true;
     composer.to = "first@example.org, second@example.org, TO_TAIL".into();
@@ -711,6 +712,28 @@ fn outgoing_review_wraps_all_headers_and_draws_relative_rows_and_buttons() {
     assert!(rendered.contains("Review Outgoing Email"), "{rendered}");
     assert!(rendered.contains("Send (Enter)"), "{rendered}");
     assert!(rendered.contains("Edit (Esc)"), "{rendered}");
+    assert!(rendered.contains("[s]chedule"), "{rendered}");
+    // Every visible action must also have the correct mouse hit target.
+    for (label, key) in [
+        ("Send (Enter)", crossterm::event::KeyCode::Enter),
+        ("[s]chedule", crossterm::event::KeyCode::Char('s')),
+        ("Edit (Esc)", crossterm::event::KeyCode::Esc),
+    ] {
+        let (x, y) = rendered
+            .lines()
+            .enumerate()
+            .find_map(|(y, row)| {
+                row.find(label)
+                    .map(|byte| (UnicodeWidthStr::width(&row[..byte]) as u16, y as u16))
+            })
+            .expect("visible review button");
+        assert_eq!(
+            crate::ui::confirmation_mouse_key(&app, Rect::new(0, 0, 40, 22), x, y),
+            Some(key),
+            "{label}",
+        );
+    }
+
     assert!(rendered.contains("From"), "{rendered}");
     assert!(!rendered.contains("  1 From"), "{rendered}");
     assert!(!rendered.contains("? Help"), "{rendered}");
@@ -728,4 +751,22 @@ fn outgoing_review_wraps_all_headers_and_draws_relative_rows_and_buttons() {
     assert!(usize::from(body_y) > header_height);
     let cell = &terminal.backend().buffer()[(3, body_y)];
     assert_eq!(cell.bg, app.theme().popup_bg);
+}
+
+#[test]
+fn review_footer_fits_labels_and_keeps_hit_targets_separate() {
+    for scheduler in ["[s]chedule", "Schedule (Ctrl-Shift-s)"] {
+        for width in 6..=100 {
+            let area = Rect::new(2, 3, width, 2);
+            let buttons = send_review_buttons(area, scheduler);
+            for (index, (rect, label)) in buttons.iter().enumerate() {
+                assert!(rect.x >= area.x && rect.right() <= area.right());
+                assert!(usize::from(rect.width) >= UnicodeWidthStr::width(*label));
+                assert_eq!(rect.y, area.y + 1);
+                if index > 0 {
+                    assert!(buttons[index - 1].0.right() < rect.x);
+                }
+            }
+        }
+    }
 }

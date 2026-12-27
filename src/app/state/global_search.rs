@@ -70,10 +70,9 @@ impl App {
         view.selected = view.selected.min(view.rows.len().saturating_sub(1));
     }
 
-    pub(crate) fn global_hit_label(&self, hit: &GlobalHit) -> String {
+    pub(crate) fn global_hit_origin(&self, hit: &GlobalHit) -> String {
         let account = self.accounts.get(hit.account).map_or("?", |a| a.name.as_str());
-        format!("{} / {}  |  {}  |  {}", account, hit.mailbox,
-            hit.summary.from_address, hit.summary.subject)
+        format!("{account} / {}", hit.mailbox)
     }
 
     pub(super) fn handle_global_key(&mut self, key: KeyEvent) {

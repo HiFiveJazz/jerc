@@ -5,7 +5,7 @@ use crate::app::SendPreviewMode;
 
 /// Wrap a styled logical line without discarding spaces or losing its MIME
 /// renderer's colors. Use the same word/Unicode boundaries as the editor.
-fn wrap_review_line(line: Line<'static>, width: usize, output: &mut Vec<Line<'static>>) {
+pub(super) fn wrap_review_line(line: Line<'static>, width: usize, output: &mut Vec<Line<'static>>) {
     let plain = line
         .spans
         .iter()
@@ -93,7 +93,7 @@ fn build_send_review_headers(
     );
     if composer.missing_attachment_reminder() {
         wrap_review_line(
-            Line::styled("Attachment mentioned but none added (Alt-s to send anyway)", theme.error()),
+            Line::styled("Attachment mentioned but none added", theme.error()),
             width, &mut rows,
         );
     }
@@ -263,7 +263,26 @@ pub(crate) fn send_review_mouse_position(
     })
 }
 
+/// Keep rendering and mouse hit detection in sync with the configured key.
+pub(super) fn send_review_schedule_label(app: &App) -> String {
+    crate::app::SEND_PREVIEW_HELP_ENTRIES
+        .iter()
+        .find(|entry| entry.description == "schedule outgoing email")
+        .map_or_else(
+            || "[s]chedule".to_owned(),
+            |entry| {
+                let key = app.keymap.display_key("compose_review", entry);
+                if key == "s" {
+                    "[s]chedule".to_owned()
+                } else {
+                    format!("Schedule ({key})")
+                }
+            },
+        )
+}
+
 pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
+    let schedule_label = send_review_schedule_label(app);
     let theme = app.theme().clone();
     let quoted_diff_highlighting = app.quoted_diff_highlighting;
     let from = app
@@ -437,14 +456,8 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
         };
         frame.render_widget(Paragraph::new(Line::from(spans)).style(style), row);
     }
-    draw_action_buttons(
-        frame,
-        &theme,
-        Rect::new(inner.x, inner.bottom() - 2, inner.width, 2),
-        setup_button_style(&theme),
-        theme.current_line(),
-        (" Send (Enter) ", " Edit (Esc) "),
-    );
+    draw_send_review_buttons(frame, &theme,
+        Rect::new(inner.x, inner.bottom() - 2, inner.width, 2), &schedule_label);
 }
 
 #[cfg(test)]

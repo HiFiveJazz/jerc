@@ -55,6 +55,8 @@ mod account_state;
 mod mailbox_edit;
 mod global_search;
 mod scheduled;
+mod schedule_dialog;
+pub(crate) use schedule_dialog::{ScheduleDialog, ScheduleStage};
 use scheduled::ScheduledView;
 use global_search::GlobalView;
 mod app_animation;
@@ -951,6 +953,7 @@ impl LocalSearchIndex {
 }
 
 pub struct AccountState {
+    pub(super) send_delay: Duration,
     pub name: String,
     pub default_mailbox: String,
     pub exclude_mailboxes: Vec<String>,
@@ -1277,12 +1280,14 @@ pub struct NewMailNotice {
 
 pub struct App {
     pub accounts: Vec<AccountState>,
-    pub(crate) schedule_input: Option<String>,
+    pub(crate) schedule_input: Option<ScheduleDialog>,
+    pub(crate) military_time: bool,
     pub(crate) global_view: Option<GlobalView>,
     pub(crate) scheduled_view: Option<ScheduledView>,
     pub(crate) mailbox_edit_input: Option<String>,
     mailbox_edit_request: Option<(usize, u64)>,
-    keymap: crate::app::keymap::Keymap,
+    pub(crate) keymap: crate::app::keymap::Keymap,
+    pub(crate) keymap_capture: bool,
     pub(crate) patch_dialog: Option<Box<PatchDialog>>,
     pub(crate) flag_picker: Option<flag_colors::FlagPicker>,
     pub(crate) flag_labels: [String; 7],

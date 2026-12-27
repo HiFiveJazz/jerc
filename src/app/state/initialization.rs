@@ -22,6 +22,7 @@ impl App {
                 .spawn(cleanup_stale_attachment_files);
         });
         let app_search_mode = config.ui.search_mode;
+        let global_send_delay = config.global.send_delay_seconds;
         let threading_enabled = config.ui.threading;
         let accounts: Vec<AccountState> = config
             .accounts
@@ -89,6 +90,7 @@ impl App {
                 warm_folders.retain(|name, _| warm_folder_order.contains(name));
                 let mut account = AccountState {
                     name: config.name.clone(),
+                    send_delay: Duration::from_secs(config.send_delay_seconds.unwrap_or(global_send_delay).min(3600)),
                     default_mailbox: config.default_mailbox.clone(),
                     exclude_mailboxes: config.exclude_mailboxes.clone(),
                     from: crate::outgoing::sender_from_account(config),
@@ -248,14 +250,16 @@ impl App {
         let mut app = Self {
             accounts,
             schedule_input: None,
+            military_time: config.global.military_time,
             global_view: None,
             scheduled_view: None,
             mailbox_edit_input: None,
             mailbox_edit_request: None,
             keymap,
+            keymap_capture: false,
             account_index: 0,
             focus: Focus::Messages,
-            status: StatusLine::context("starting workers…"),
+            status: StatusLine::context(if config.accounts.is_empty() { "welcome to jerc" } else { "starting workers…" }),
             toasts: toasts::ToastState::default(),
             sync_spinner_frame: 0,
             startup_warnings,

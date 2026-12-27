@@ -1023,8 +1023,14 @@ impl App {
                 account.sync_progress_at = None;
                 let thread_fallback =
                     account.native_view.is_some() && account.local_thread_view.is_some();
+                let search_fallback = match &account.native_view {
+                    Some(crate::backend::MailboxView::Search(query)) => Some(query.clone()),
+                    _ => None,
+                };
                 if error.kind.is_connection_failure() {
                     account.mark_disconnected();
+                } else if search_fallback.is_some() && error.kind != crate::backend::ErrorKind::StaleState {
+                    account.restore_thread_fallback();
                 } else if thread_fallback {
                     account.restore_thread_fallback();
                     if error.kind == crate::backend::ErrorKind::StaleState {
@@ -1033,6 +1039,14 @@ impl App {
                     }
                 }
                 Self::pump_mailbox_status(account);
+                if let Some(query) = search_fallback
+                    && error.kind != crate::backend::ErrorKind::StaleState
+                {
+                    account.search_query = query;
+                    account.normalize_search_selection();
+                    self.status = StatusLine::info(format!("Server search unavailable; showing cached matches only: {error}"));
+                    return;
+                }
                 if thread_fallback {
                     self.status = StatusLine::info(
                         "Native threading unavailable; showing cached conversations (loaded messages only)",

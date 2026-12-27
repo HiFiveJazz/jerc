@@ -1105,7 +1105,11 @@ impl SetupWizard {
                 values[IMAP_LOGIN].trim()
             };
             let mut source =
-                url::Url::parse(&format!("jmaps://{}:{imap_port}", values[IMAP_HOST].trim()))?;
+                url::Url::parse(&if imap_port == 443 {
+                    format!("jmaps://{}", values[IMAP_HOST].trim())
+                } else {
+                    format!("jmaps://{}:{imap_port}", values[IMAP_HOST].trim())
+                })?;
             source
                 .set_username(login)
                 .map_err(|()| anyhow!("invalid JMAP username"))?;
@@ -1139,15 +1143,21 @@ impl SetupWizard {
         );
         if !self.is_jmap() {
             text.push_str(&format!(
-                "imap_host = {}\nimap_port = {imap_port}\n",
+                "imap_host = {}\n",
                 quoted(values[IMAP_HOST].trim())
             ));
         }
+        if !self.is_jmap() && imap_port != if values[IMAP_SECURITY] == "SSL/TLS" { 993 } else { 143 } {
+            text.push_str(&format!("imap_port = {imap_port}\n"));
+        }
         if !native_only {
             text.push_str(&format!(
-                "smtp_host = {}\nsmtp_port = {smtp_port}\n",
+                "smtp_host = {}\n",
                 quoted(values[SMTP_HOST].trim())
             ));
+        }
+        if !native_only && smtp_port != if values[SMTP_SECURITY] == "SSL/TLS" { 465 } else { 587 } {
+            text.push_str(&format!("smtp_port = {smtp_port}\n"));
         }
         for (key, index) in [("imap_username", IMAP_LOGIN), ("smtp_username", SMTP_LOGIN)] {
             if (self.is_jmap() && index == IMAP_LOGIN) || (native_only && index == SMTP_LOGIN) {
@@ -1369,6 +1379,9 @@ impl SetupWizard {
             }
         }
         let mut merged = old;
+        if merged.trim().is_empty() {
+            merged = "[global]\nsend_delay_seconds = 5\nmilitary_time = false\n".to_owned();
+        }
         if !merged.is_empty() && !merged.ends_with('\n') {
             merged.push('\n');
         }
