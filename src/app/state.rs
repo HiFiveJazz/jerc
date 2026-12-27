@@ -52,6 +52,11 @@ use crate::worker::{ActionKind, RuntimeEvent, WorkerEvent, WorkerEventKind, Work
 // Account and application methods are grouped by responsibility. State fields
 // and the serialized representation remain defined in this parent module.
 mod account_state;
+mod mailbox_edit;
+mod global_search;
+mod scheduled;
+use scheduled::ScheduledView;
+use global_search::GlobalView;
 mod app_animation;
 mod app_controls;
 mod app_core;
@@ -83,11 +88,11 @@ mod background_actions;
 mod compose_actions;
 mod composer;
 mod contacts;
+mod crypto_actions;
 mod file_picker;
 mod flag_colors;
 mod initialization;
 mod input_dispatch;
-mod crypto_actions;
 mod mail_actions;
 mod mail_undo;
 mod manual_review;
@@ -342,7 +347,6 @@ pub enum ComposeField {
     Cc,
     Bcc,
     Subject,
-    Attachments,
     Headers,
     Body,
 }
@@ -353,7 +357,7 @@ impl ComposeField {
             Self::To => Self::Cc,
             Self::Cc => Self::Bcc,
             Self::Bcc => Self::Subject,
-            Self::Subject | Self::Attachments | Self::Headers => Self::Body,
+            Self::Subject | Self::Headers => Self::Body,
             Self::Body => Self::To,
         }
     }
@@ -364,7 +368,7 @@ impl ComposeField {
             Self::Cc => Self::To,
             Self::Bcc => Self::Cc,
             Self::Subject => Self::Bcc,
-            Self::Attachments | Self::Headers | Self::Body => Self::Subject,
+            Self::Headers | Self::Body => Self::Subject,
         }
     }
 }
@@ -658,7 +662,6 @@ fn validate_picker_attachment(path: &Path) -> anyhow::Result<()> {
 struct RemovedAttachment {
     index: usize,
     path: PathBuf,
-    legacy: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -676,15 +679,12 @@ struct ReplyHtmlQuote {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Composer {
     pub to: String,
     pub cc: String,
     pub bcc: String,
-    /// Legacy semicolon-separated paths, kept for compatibility with old drafts.
-    #[serde(default)]
-    pub attachments: String,
     /// File-picker selections (supports spaces and semicolons in filenames).
-    #[serde(default)]
     pub attachment_paths: Vec<PathBuf>,
     pub headers: String,
     #[serde(skip)]
@@ -707,11 +707,9 @@ pub struct Composer {
     pub subject: String,
     pub body: String,
     /// Hard-wrap newly written reply prose, leaving quoted source lines untouched.
-    #[serde(default)]
     pub reply_wrap: bool,
     /// Replies, forwards and drafts originating from encrypted mail may never
     /// be sent or uploaded unencrypted, even after restarting or changing config.
-    #[serde(default)]
     pub require_openpgp: bool,
     pub field: ComposeField,
     pub mode: ComposeMode,
@@ -727,7 +725,6 @@ pub struct Composer {
     reply_html_quote: Option<ReplyHtmlQuote>,
     /// True until the original MIME/recipients are prepared. Prevents silently
     /// sending a partial reply/forward while the source is still loading.
-    #[serde(default)]
     pub original_loading: bool,
     /// A local recovery draft retains enough information to retry its source.
     #[serde(default)]
@@ -737,7 +734,6 @@ pub struct Composer {
     pub draft_raw: Option<Vec<u8>>,
     /// Names of attachments already embedded in a server draft. Read-only in
     /// the attachment manager; retained when editing the text or re-saving.
-    #[serde(default)]
     pub draft_attachment_names: Vec<String>,
     /// Only retire an earlier server draft AFTER SMTP accepts or a replacement
     /// draft is successfully appended. Keep in local recovery JSON as well.
@@ -959,6 +955,8 @@ pub struct AccountState {
     pub default_mailbox: String,
     pub exclude_mailboxes: Vec<String>,
     pub from: String,
+    signature: Option<String>,
+    mailbox_signatures: std::collections::BTreeMap<String, String>,
     pub outgoing_configured: bool,
     pub copy_to: Option<String>,
     pub openpgp: Option<crate::openpgp::OpenPgpConfig>,
@@ -1279,6 +1277,12 @@ pub struct NewMailNotice {
 
 pub struct App {
     pub accounts: Vec<AccountState>,
+    pub(crate) schedule_input: Option<String>,
+    pub(crate) global_view: Option<GlobalView>,
+    pub(crate) scheduled_view: Option<ScheduledView>,
+    pub(crate) mailbox_edit_input: Option<String>,
+    mailbox_edit_request: Option<(usize, u64)>,
+    keymap: crate::app::keymap::Keymap,
     pub(crate) patch_dialog: Option<Box<PatchDialog>>,
     pub(crate) flag_picker: Option<flag_colors::FlagPicker>,
     pub(crate) flag_labels: [String; 7],

@@ -12,18 +12,6 @@ impl BodyStore {
             .join(format!("{}.json", cache_message_key(mailbox, identity, id)))
     }
 
-    pub(super) fn legacy_body_path(
-        &self,
-        mailbox: &str,
-        identity: &CacheIdentity,
-        id: &MessageId,
-    ) -> Option<PathBuf> {
-        Some(self.dir.join(format!(
-            "{}.json",
-            legacy_jmap_message_key(mailbox, identity, id)?
-        )))
-    }
-
     /// Cheap existence probe for prefetch filtering. The reader validates the
     /// complete record on actual use, falling back to IMAP if it is corrupt.
     pub(crate) fn has_candidate(
@@ -41,10 +29,6 @@ impl BodyStore {
             })
         };
         eligible(&self.body_path(mailbox, validity, id))
-            || self
-                .legacy_body_path(mailbox, validity, id)
-                .as_deref()
-                .is_some_and(eligible)
     }
 
     pub(crate) fn read(
@@ -58,17 +42,12 @@ impl BodyStore {
         }
         let normalized = account_body_identity(validity);
         let expected_mailbox = account_body_mailbox(mailbox, validity);
-        if let Some(body) = self.read_record(
+        self.read_record(
             &self.body_path(mailbox, validity, id),
             expected_mailbox,
             &normalized,
             id,
-        ) {
-            return Some(body);
-        }
-        // Legacy JMAP records remain valid only for their original mailbox.
-        self.legacy_body_path(mailbox, validity, id)
-            .and_then(|path| self.read_record(&path, mailbox, &validity.generation(), id))
+        )
     }
 
     pub(super) fn read_record(

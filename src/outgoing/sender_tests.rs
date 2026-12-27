@@ -17,11 +17,12 @@ fn account(from: Option<&str>, outgoing: &str, source: &str) -> AccountConfig {
         source_cred_cmd: None,
         openpgp: None,
         from: from.map(str::to_owned),
+        signature: None,
+        mailbox_signatures: Default::default(),
         outgoing: Some(outgoing.into()),
         outgoing_cred_cmd: None,
         copy_to: None,
         oauth: None,
-        max_messages: 100,
         page_size: 100,
     }
 }
@@ -76,7 +77,6 @@ fn missing_from_uses_decoded_smtp_login_for_drafts_and_send() {
         custom_headers: Vec::new(),
         in_reply_to: None,
         references: Vec::new(),
-        forwarded_raw: None,
         openpgp: None,
     };
     let wire = super::build_draft(&draft, "").unwrap();

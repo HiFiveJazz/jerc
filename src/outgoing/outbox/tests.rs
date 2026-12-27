@@ -23,7 +23,6 @@ fn queued_outgoing_payload_survives_restart_and_is_private() {
         custom_headers: vec![],
         in_reply_to: None,
         references: vec![],
-        forwarded_raw: None,
         openpgp: None,
     };
     let queued = QueuedSend::new(email, None, None, None).unwrap();
@@ -32,6 +31,9 @@ fn queued_outgoing_payload_survives_restart_and_is_private() {
     assert_eq!(saved[0].message.bcc, "hidden@example.org");
     assert_eq!(saved[0].message.attachments[0].data, b"hello");
     assert_eq!(saved[0].state, SendState::Queued);
+    let mut incomplete = serde_json::to_value(&saved[0]).unwrap();
+    incomplete.as_object_mut().unwrap().remove("state");
+    assert!(serde_json::from_value::<QueuedSend>(incomplete).is_err());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

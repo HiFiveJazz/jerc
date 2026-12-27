@@ -16,6 +16,8 @@ integration with password managers?
 global configuration for all mailboxes
 configurable time to send mail (the delay to undo before sending!)
 
+clean up/simplify configuration for mail
+
 Properly register jerc to use it's own google app and microsoft domain keys with logo!
 
 Protocol:

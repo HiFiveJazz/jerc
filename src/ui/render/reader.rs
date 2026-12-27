@@ -286,11 +286,18 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 let (label, style) = match &body.signature {
                     Signature::Verified(_) => ("OpenPGP · verified sender", theme.muted()),
                     Signature::Known(_) => ("OpenPGP · known key, not verified", theme.muted()),
-                    Signature::Valid(_) => ("OpenPGP · valid signature, identity unverified", theme.muted()),
-                    Signature::Conflict(_) => ("OpenPGP · WARNING: sender key mismatch", theme.error()),
+                    Signature::Valid(_) => (
+                        "OpenPGP · valid signature, identity unverified",
+                        theme.muted(),
+                    ),
+                    Signature::Conflict(_) => {
+                        ("OpenPGP · WARNING: sender key mismatch", theme.error())
+                    }
                     Signature::Unsigned => ("OpenPGP · encrypted, unsigned", theme.muted()),
                     Signature::Pending => ("OpenPGP · signature not checked", theme.muted()),
-                    Signature::UnknownKey => ("OpenPGP · signature could not be verified", theme.muted()),
+                    Signature::UnknownKey => {
+                        ("OpenPGP · signature could not be verified", theme.muted())
+                    }
                     Signature::Invalid => ("OpenPGP · WARNING: invalid signature", theme.error()),
                     Signature::Unavailable => ("OpenPGP · signature unavailable", theme.muted()),
                 };
@@ -324,8 +331,10 @@ pub(super) fn draw_message(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 ]));
             }
         } else if message.has_attachment_hint {
-            let names = crate::mail::visible_attachment_hints(&message.attachment_names_hint)
-                .into_iter()
+            let names = message
+                .attachment_names_hint
+                .iter()
+                .map(String::as_str)
                 .take(2)
                 .collect::<Vec<_>>()
                 .join("  ·  ");

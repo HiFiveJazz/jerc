@@ -71,10 +71,9 @@ impl ContactBook {
     }
 
     pub fn default_path() -> PathBuf {
-        dirs::data_local_dir()
-            .or_else(dirs::config_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("jerc")
+        crate::paths::data_dir()
+            .or_else(crate::paths::config_dir)
+            .unwrap_or_else(|| PathBuf::from(".").join("jerc"))
             .join("contacts.json")
     }
 

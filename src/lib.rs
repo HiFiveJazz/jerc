@@ -13,6 +13,7 @@ pub mod openpgp;
 pub mod outgoing;
 pub mod patch_preview;
 mod perf;
+mod paths;
 mod process_safety;
 pub mod runtime;
 pub mod theme;

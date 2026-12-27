@@ -104,9 +104,8 @@ pub fn launch_or_join() -> Result<Option<Session>> {
 /// it. The lock spans all configured accounts because outbox and undo files
 /// can be shared even across different configuration files.
 fn acquire_lease() -> Result<SessionLease> {
-    let root = dirs::data_local_dir()
-        .context("cannot locate Jerc local data directory")?
-        .join("jerc");
+    let root = crate::paths::data_dir()
+        .context("cannot locate Jerc local data directory")?;
     acquire_lease_at(&root, SESSION_WAIT)
 }
 
@@ -173,7 +172,7 @@ fn recent_reopen_request(root: &std::path::Path) -> bool {
 }
 
 pub(crate) fn reopen_requested() -> bool {
-    dirs::data_local_dir().is_some_and(|root| recent_reopen_request(&root.join("jerc")))
+    crate::paths::data_dir().is_some_and(|root| recent_reopen_request(&root))
 }
 
 impl Session {
@@ -205,8 +204,7 @@ fn write_marker(path: &std::path::Path) -> io::Result<()> {
 
 fn interrupted_notice_path() -> Option<std::path::PathBuf> {
     Some(
-        dirs::data_local_dir()?
-            .join("jerc")
+        crate::paths::data_dir()?
             .join("background-interrupted"),
     )
 }

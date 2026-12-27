@@ -40,6 +40,9 @@ pub struct OpenPgpConfig {
     pub recipients: BTreeMap<String, String>,
     #[serde(default = "default_sign")]
     pub sign: bool,
+    /// Hide recipient key IDs (some OpenKeychain clients cannot decrypt these).
+    #[serde(default = "default_sign")]
+    pub hide_recipient_ids: bool,
 }
 
 fn default_sign() -> bool {
@@ -215,11 +218,12 @@ fn encrypt_with(
     let keys = config.recipient_keys(envelope)?;
     let (outer, inner) = split_entity(raw)?;
     // Trust the explicit, externally verified fingerprint mapping only.
-    // Hide recipient key IDs (including Bcc) from other recipients.
+    // Default to hiding recipient key IDs; explicit compatibility mode
+    // is allowed only when the wire builder has ruled out Bcc.
     command.args([
         "--trust-model",
         "always",
-        "--throw-keyids",
+        if config.hide_recipient_ids { "--throw-keyids" } else { "--no-throw-keyids" },
         "--armor",
         "--encrypt",
     ]);
@@ -309,7 +313,8 @@ pub enum Signature {
 }
 
 fn signature_from_status(status: &str) -> Signature {
-    let mut signatures = status.lines()
+    let mut signatures = status
+        .lines()
         .filter_map(|line| line.strip_prefix("[GNUPG:] VALIDSIG "))
         .filter_map(|line| {
             let fields: Vec<_> = line.split_ascii_whitespace().collect();
@@ -350,7 +355,10 @@ fn decrypt_detailed(raw: &[u8], command: &mut Command) -> Result<Option<(Vec<u8>
 }
 
 /// Collect Gossip only after the authenticated-integrity check succeeds.
-pub(crate) fn decrypt_observed(raw: &[u8], identity: Option<&str>) -> Result<Option<(Vec<u8>, Signature)>> {
+pub(crate) fn decrypt_observed(
+    raw: &[u8],
+    identity: Option<&str>,
+) -> Result<Option<(Vec<u8>, Signature)>> {
     if let Some(identity) = identity {
         // Learning failure must never make ordinary mail unreadable.
         let _ = autocrypt::observe(identity, raw);
@@ -365,7 +373,8 @@ pub(crate) fn decrypt_observed(raw: &[u8], identity: Option<&str>) -> Result<Opt
 
 fn classify_signature(signature: &mut Signature, identity: &str, raw: &[u8]) {
     if let Signature::Valid(key) = signature
-        && let Some(peer) = autocrypt::extensions::sender_peer(identity, raw) {
+        && let Some(peer) = autocrypt::extensions::sender_peer(identity, raw)
+    {
         *signature = if peer.conflict || peer.fingerprint != *key {
             Signature::Conflict(key.clone())
         } else if peer.verified {
@@ -378,29 +387,50 @@ fn classify_signature(signature: &mut Signature, identity: &str, raw: &[u8]) {
 
 pub(crate) fn is_signed(message: &mail_parser::Message<'_>) -> bool {
     message.root_part().is_content_type("multipart", "signed")
-        && message.root_part().content_type().and_then(|ct| ct.attribute("protocol"))
+        && message
+            .root_part()
+            .content_type()
+            .and_then(|ct| ct.attribute("protocol"))
             .is_some_and(|p| p.eq_ignore_ascii_case("application/pgp-signature"))
 }
 
 /// Verify the exact first MIME child (RFC 3156). Render only that same
 /// entity, not the unsigned outer routing fields or added MIME parts.
-pub(crate) fn verify_signed(raw: &[u8], identity: Option<&str>) -> Result<Option<(Vec<u8>, Signature)>> {
-    let parsed = mail_parser::MessageParser::new().parse(raw).context("invalid MIME message")?;
-    if !is_signed(&parsed) { return Ok(None); }
+pub(crate) fn verify_signed(
+    raw: &[u8],
+    identity: Option<&str>,
+) -> Result<Option<(Vec<u8>, Signature)>> {
+    let parsed = mail_parser::MessageParser::new()
+        .parse(raw)
+        .context("invalid MIME message")?;
+    if !is_signed(&parsed) {
+        return Ok(None);
+    }
     let root = parsed.root_part();
     let mut children = root.children();
     ensure!(children.len() == 2, "invalid OpenPGP signed message");
     let content = children.next().context("missing signed entity")?;
     let detached = children.next().context("missing signature")?;
-    ensure!(detached.is_content_type("application", "pgp-signature"), "unexpected signature type");
+    ensure!(
+        detached.is_content_type("application", "pgp-signature"),
+        "unexpected signature type"
+    );
     let (sig, problems) = detached.decoded_checked();
-    ensure!(problems.is_empty() && !sig.is_empty() && sig.len() <= 64 * 1024, "invalid signature encoding");
+    ensure!(
+        problems.is_empty() && !sig.is_empty() && sig.len() <= 64 * 1024,
+        "invalid signature encoding"
+    );
     let bytes = content.raw();
-    ensure!(bytes.len() <= MAX_MESSAGE, "signed message exceeds size limit");
+    ensure!(
+        bytes.len() <= MAX_MESSAGE,
+        "signed message exceeds size limit"
+    );
     // RFC 3156 signatures cover the MIME entity in canonical CRLF form.
     let mut canonical = Vec::with_capacity(bytes.len());
     for (i, &byte) in bytes.iter().enumerate() {
-        if byte == b'\n' && (i == 0 || bytes[i - 1] != b'\r') { canonical.push(b'\r'); }
+        if byte == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+            canonical.push(b'\r');
+        }
         canonical.push(byte);
     }
     use std::io::Write;
@@ -409,7 +439,13 @@ pub(crate) fn verify_signed(raw: &[u8], identity: Option<&str>) -> Result<Option
     file.flush()?;
     let mut cmd = gpg();
     cmd.arg("--verify").arg(file.path()).arg("-");
-    let mut status = match crate::process_safety::run(&mut cmd, Some(&canonical), 4096, 128 * 1024, Duration::from_secs(30)) {
+    let mut status = match crate::process_safety::run(
+        &mut cmd,
+        Some(&canonical),
+        4096,
+        128 * 1024,
+        Duration::from_secs(30),
+    ) {
         Ok(output) => {
             let status = std::str::from_utf8(&output.stderr).unwrap_or("");
             if output.status.success() {
@@ -419,11 +455,15 @@ pub(crate) fn verify_signed(raw: &[u8], identity: Option<&str>) -> Result<Option
                 }
             } else if status.lines().any(|s| s.starts_with("[GNUPG:] NO_PUBKEY ")) {
                 Signature::UnknownKey
-            } else { Signature::Invalid }
+            } else {
+                Signature::Invalid
+            }
         }
         Err(_) => Signature::UnknownKey,
     };
-    if let Some(identity) = identity { classify_signature(&mut status, identity, raw); }
+    if let Some(identity) = identity {
+        classify_signature(&mut status, identity, raw);
+    }
     Ok(Some((bytes.to_vec(), status)))
 }
 

@@ -7,8 +7,7 @@ pub(super) fn outgoing_from_composer(
     composer: &Composer,
     from: &str,
 ) -> anyhow::Result<OutgoingMessage> {
-    let mut attachments =
-        load_compose_attachments(&composer.attachments, &composer.attachment_paths)?;
+    let mut attachments = load_compose_attachments(&composer.attachment_paths)?;
     let custom_headers = parse_compose_headers(&composer.headers)?;
     let mut html_body = None;
     if let Some(raw) = composer.draft_raw.as_deref() {
@@ -44,7 +43,6 @@ pub(super) fn outgoing_from_composer(
         custom_headers,
         in_reply_to: composer.in_reply_to.clone(),
         references: composer.references.clone(),
-        forwarded_raw: None,
         openpgp: None,
     })
 }
@@ -62,23 +60,12 @@ pub(super) fn parse_compose_headers(raw: &str) -> anyhow::Result<Vec<(String, St
 }
 
 pub(super) fn load_compose_attachments(
-    legacy: &str,
     selected: &[PathBuf],
 ) -> anyhow::Result<Vec<OutgoingAttachment>> {
-    let mut output = Vec::new();
-    // Older postponed drafts used a semicolon-delimited string. New selections
-    // are distinct paths, so filenames containing semicolons work correctly.
-    for part in legacy
-        .split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        output.push(load_compose_file(Path::new(part))?);
-    }
-    for path in selected {
-        output.push(load_compose_file(path)?);
-    }
-    Ok(output)
+    selected
+        .iter()
+        .map(|path| load_compose_file(path))
+        .collect()
 }
 
 pub(super) fn load_compose_file(path: &Path) -> anyhow::Result<OutgoingAttachment> {

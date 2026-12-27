@@ -837,7 +837,7 @@ fn deferred_seen_journal_roundtrip_and_coalescing() {
     assert!(pending.drain_into(&mut snapshot));
     assert_eq!(snapshot.deferred_seen.len(), 1);
     assert!(!snapshot.deferred_seen[0].seen);
-    write_snapshot(&path, &snapshot).unwrap();
+    write_current_snapshot(&path, &snapshot).unwrap();
     assert_eq!(
         read_snapshot(&path).unwrap().deferred_seen,
         snapshot.deferred_seen
@@ -899,7 +899,7 @@ fn snapshot_roundtrip_and_private_permissions() {
         deferred_seen: Vec::new(),
         deferred_mutations: Vec::new(),
     };
-    write_snapshot(&path, &data).unwrap();
+    write_current_snapshot(&path, &data).unwrap();
     let loaded = read_snapshot(&path).unwrap();
     assert_eq!(loaded.mailboxes[0].name, "INBOX");
     #[cfg(unix)]
@@ -936,35 +936,22 @@ fn cloned_cache_indexes_share_headers_but_not_flags() {
 }
 
 #[test]
-fn older_cache_without_uidnext_still_loads() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("index.json");
-    let mut snapshot = Snapshot::default();
-    snapshot.folders.insert("INBOX".into(), folder(55, 2));
-    write_snapshot(&path, &snapshot).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let mut value = value;
-    value["snapshot"]["folders"]["INBOX"]
-        .as_object_mut()
-        .unwrap()
-        .remove("uid_next");
-    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-    let loaded = read_snapshot(&path).unwrap();
-    assert_eq!(
-        loaded.folders["INBOX"].identity,
-        Some(CacheIdentity::Imap(55))
-    );
-    assert_eq!(loaded.folders["INBOX"].uid_next, None);
-}
-
-#[test]
 fn corrupted_or_old_cache_is_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("index.json");
     std::fs::write(&path, b"{not json").unwrap();
     assert!(read_snapshot(&path).is_none());
-    std::fs::write(&path, br#"{"version":0,"snapshot":{}}"#).unwrap();
-    assert!(read_snapshot(&path).is_none());
+    for version in [0, 1, 2] {
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": version, "mailboxes": [], "folders": {}, "deferred_seen": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(read_snapshot(&path).is_none());
+    }
 }
 
 fn jmap_identity(account: &str, mailbox: &str, state: &str) -> CacheIdentity {
@@ -988,7 +975,7 @@ fn jmap_summaries_and_state_survive_restart() {
         &mut snapshot,
         Change::Folder("INBOX".into(), cached.clone())
     ));
-    write_snapshot(&path, &snapshot).unwrap();
+    write_current_snapshot(&path, &snapshot).unwrap();
     assert_eq!(read_snapshot(&path).unwrap().folders["INBOX"], cached);
     assert_eq!(cached.identity.unwrap().uid_validity(), None);
 }
@@ -1053,10 +1040,10 @@ fn sha256_cache_keys_remain_compatible_across_crypto_providers() {
 }
 
 #[test]
-fn legacy_numeric_cache_keys_and_snapshot_fields_remain_readable() {
+fn cache_identity_roundtrips_in_current_format() {
     let cached = folder(42, 1);
     let value = serde_json::to_value(&cached).unwrap();
-    assert_eq!(value["uid_validity"], 42);
+    assert_eq!(value["uid_validity"], serde_json::json!({"imap": 42}));
     let restored: CachedMailbox = serde_json::from_value(value).unwrap();
     assert_eq!(restored, cached);
     let id = &cached.messages[0].id;
@@ -1169,7 +1156,7 @@ fn supplemental_rows_roundtrip_without_changing_page_cursor() {
     cached.has_more = true;
     cached.thread_messages = vec![summary(42, 1), summary(42, 7), summary(42, 7)];
     assert!(apply(&mut snapshot, Change::Folder("INBOX".into(), cached)));
-    write_snapshot(&path, &snapshot).unwrap();
+    write_current_snapshot(&path, &snapshot).unwrap();
     let restored = read_snapshot(&path).unwrap();
     let cached = &restored.folders["INBOX"];
     assert_eq!(cached.next_page_offset, 2);
@@ -1322,7 +1309,7 @@ fn cached_flags_subject_and_body_survive_a_restart() {
         .bodies
         .insert(first_id.clone(), body(first_id, "cached offline text"));
     apply(&mut snapshot, Change::Folder("INBOX".into(), inbox));
-    write_snapshot(&path, &snapshot).unwrap();
+    write_current_snapshot(&path, &snapshot).unwrap();
 
     let loaded = read_snapshot(&path).unwrap();
     let inbox = loaded.folders.get("INBOX").unwrap();
@@ -1342,7 +1329,7 @@ fn mismatched_uidvalidity_is_rejected_on_disk_load() {
     inbox.messages[0].id = MessageId("imap-uid:99:1".into());
     snapshot.folders.insert("INBOX".into(), inbox);
     snapshot.folders.insert("Archive".into(), folder(100, 1));
-    write_snapshot(&path, &snapshot).unwrap();
+    write_current_snapshot(&path, &snapshot).unwrap();
 
     let loaded = read_snapshot(&path).unwrap();
     assert!(!loaded.folders.contains_key("INBOX"));
@@ -1358,7 +1345,7 @@ fn mismatched_uidvalidity_in_cached_body_is_rejected() {
     let bad_id = MessageId("imap-uid:99:1".into());
     inbox.bodies.insert(bad_id.clone(), body(bad_id, "stale"));
     snapshot.folders.insert("INBOX".into(), inbox);
-    write_snapshot(&path, &snapshot).unwrap();
+    write_current_snapshot(&path, &snapshot).unwrap();
 
     assert!(!read_snapshot(&path).unwrap().folders.contains_key("INBOX"));
 }
@@ -1474,7 +1461,7 @@ fn folder_removal_survives_cache_roundtrip() {
         Change::Folder("Archive".into(), folder(8, 1)),
     );
     apply(&mut snapshot, Change::RemoveFolder("Archive".into()));
-    write_snapshot(&path, &snapshot).unwrap();
+    write_current_snapshot(&path, &snapshot).unwrap();
 
     let loaded = read_snapshot(&path).unwrap();
     assert!(loaded.folders.contains_key("INBOX"));
@@ -1560,16 +1547,23 @@ fn jmap_query_checkpoint_survives_serde_and_is_invalidated_with_generation() {
             query_state: None
         }
     );
-    let prior: CacheIdentity = serde_json::from_value(serde_json::json!({
-            "account_id":"a", "mailbox_id":"inbox", "email_state":"old" }))
-    .unwrap();
-    assert!(matches!(
-        prior,
-        CacheIdentity::Jmap {
-            query_state: None,
-            ..
+    let without_query_checkpoint: CacheIdentity = serde_json::from_value(serde_json::json!({
+        "jmap": {
+            "account_id": "a",
+            "mailbox_id": "inbox",
+            "email_state": "email-state"
         }
-    ));
+    }))
+    .unwrap();
+    assert_eq!(
+        without_query_checkpoint,
+        CacheIdentity::Jmap {
+            account_id: "a".into(),
+            mailbox_id: "inbox".into(),
+            email_state: Some("email-state".into()),
+            query_state: None,
+        }
+    );
 }
 
 #[test]
@@ -1628,39 +1622,6 @@ fn jmap_body_and_raw_cache_are_account_scoped_across_mailboxes() {
         Some(b"From: test\r\n\r\nbody".to_vec())
     );
     assert!(raw.read("Inbox", &other, &id).is_none());
-}
-
-#[test]
-fn legacy_jmap_body_remains_readable_after_shared_cache_upgrade() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = BodyStore {
-        dir: dir.path().join("bodies"),
-    };
-    let id = MessageId("old".into());
-    let identity = CacheIdentity::Jmap {
-        account_id: "a".into(),
-        mailbox_id: "inbox".into(),
-        email_state: None,
-        query_state: None,
-    };
-    std::fs::create_dir_all(&store.dir).unwrap();
-    let key = legacy_jmap_message_key("Inbox", &identity, &id).unwrap();
-    let record = serde_json::json!({ "version": VERSION, "mailbox": "Inbox",
-            "validity": identity, "body": body(id.clone(), "from old cache") });
-    std::fs::write(
-        store.dir.join(format!("{key}.json")),
-        serde_json::to_vec(&record).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        store
-            .read("Inbox", &identity, &id)
-            .unwrap()
-            .plain_text
-            .as_deref(),
-        Some("from old cache")
-    );
-    assert!(store.read("Sent", &identity, &id).is_none());
 }
 
 #[test]
@@ -1724,7 +1685,7 @@ fn committed_shards(path: &Path) -> HashMap<String, PathBuf> {
 }
 
 #[test]
-fn split_index_migrates_legacy_cache_and_retains_offline_state() {
+fn current_index_retains_offline_state() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("index.json");
     let mut old = Snapshot::default();
@@ -1745,7 +1706,7 @@ fn split_index_migrates_legacy_cache_and_retains_offline_state() {
         id,
         seen: true,
     });
-    write_snapshot(&path, &old).unwrap();
+    write_current_snapshot(&path, &old).unwrap();
     let journal = path.with_extension("mutations.json");
     let store = MutationStore {
         path: journal.clone(),
@@ -1760,7 +1721,7 @@ fn split_index_migrates_legacy_cache_and_retains_offline_state() {
     };
     store.save(std::slice::from_ref(&mutation)).unwrap();
     let journal_bytes = fs::read(&journal).unwrap();
-    // Migration happens even if the user opens and immediately closes jerc.
+    // Reopening without changes must preserve offline state.
     drop(test_cache_writer(path.clone()));
     let loaded = read_snapshot(&path).unwrap();
     assert_eq!(loaded.folders, old.folders);
@@ -1888,27 +1849,6 @@ fn navigation_and_rotating_inline_bodies_never_rewrite_mailbox_shards() {
         read_snapshot(&path).unwrap().folders["INBOX"].message_index,
         0
     );
-}
-
-#[test]
-fn failed_split_migration_leaves_the_legacy_snapshot_readable() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("index.json");
-    let mut snapshot = Snapshot::default();
-    snapshot.folders.insert("INBOX".into(), folder(31, 3));
-    write_snapshot(&path, &snapshot).unwrap();
-    let original = fs::read(&path).unwrap();
-    let shard_dir = index_store::shard_dir(&path);
-    fs::write(&shard_dir, b"blocked").unwrap();
-    let (stored, mut dirty) = index_store::load(&path).unwrap();
-    assert!(dirty.flush(&path, &stored).is_err());
-    assert!(dirty.is_dirty());
-    assert_eq!(fs::read(&path).unwrap(), original);
-    assert_eq!(read_snapshot(&path).unwrap().folders, snapshot.folders);
-    fs::remove_file(shard_dir).unwrap();
-    dirty.flush(&path, &stored).unwrap();
-    assert!(!dirty.is_dirty());
-    assert_eq!(read_snapshot(&path).unwrap().folders, snapshot.folders);
 }
 
 #[test]
@@ -2093,7 +2033,7 @@ fn page_append_reuses_large_base_and_persists_only_new_headers_and_changed_bodie
 }
 
 #[test]
-fn page_append_loads_v2_lazily_and_preserves_navigation() {
+fn page_append_reopens_current_index_and_preserves_navigation() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("index.json");
     let writer = test_cache_writer(path.clone());
@@ -2103,13 +2043,9 @@ fn page_append_loads_v2_lazily_and_preserves_navigation() {
     writer.send(Change::Folder("INBOX".into(), initial));
     drop(writer);
     let base = committed_shards(&path);
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    manifest["version"] = 2.into();
-    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let legacy_bytes = fs::read(&path).unwrap();
+    let original = fs::read(&path).unwrap();
     drop(test_cache_writer(path.clone()));
-    assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+    assert_eq!(fs::read(&path).unwrap(), original);
     let (mut stored, mut dirty) = index_store::load(&path).unwrap();
     assert_eq!(stored.folders["INBOX"].message_index, 7);
     let mut next = stored.folders["INBOX"].clone();

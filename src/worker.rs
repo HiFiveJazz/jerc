@@ -37,6 +37,7 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 pub enum ActionKind {
     Connect,
     ListMailboxes,
+    EditMailbox(crate::backend::MailboxEdit),
     MailboxStatus(String),
     InboxStatus {
         name: String,
@@ -73,9 +74,19 @@ pub enum ActionKind {
         cached_ids: Vec<MessageId>,
         limit: usize,
     },
-    LearnAutocrypt { identity: String, headers: Vec<String> },
-    AutocryptVerify { identity: String, contact: String, fingerprint: String },
-    AutocryptWkd { identity: String, contacts: Vec<String> },
+    LearnAutocrypt {
+        identity: String,
+        headers: Vec<String>,
+    },
+    AutocryptVerify {
+        identity: String,
+        contact: String,
+        fingerprint: String,
+    },
+    AutocryptWkd {
+        identity: String,
+        contacts: Vec<String>,
+    },
     FetchBody {
         mailbox: String,
         autocrypt: Option<String>,
@@ -287,6 +298,7 @@ pub enum WorkerEventKind {
         capabilities: Capabilities,
     },
     Mailboxes(Vec<Mailbox>),
+    MailboxEdited { edit: crate::backend::MailboxEdit, result: Result<(), String> },
     MailboxStatus {
         name: String,
         total: usize,
@@ -587,7 +599,8 @@ struct ForegroundRecovery {
 fn is_foreground_write(kind: &ActionKind) -> bool {
     matches!(
         kind,
-        ActionKind::SetFlagColor { .. }
+        ActionKind::EditMailbox(_)
+            | ActionKind::SetFlagColor { .. }
             | ActionKind::SetSeen { .. }
             | ActionKind::Delete { .. }
             | ActionKind::DeleteMany { .. }

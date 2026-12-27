@@ -416,7 +416,8 @@ impl App {
                 }
                 if changed
                     && account.current_mailbox.as_deref() != Some(name.as_str())
-                    && (account.mailbox_cache.contains_key(&name) || account.autocrypt_identity(&name).is_some())
+                    && (account.mailbox_cache.contains_key(&name)
+                        || account.autocrypt_identity(&name).is_some())
                 {
                     account.rewarm_mailbox(&name);
                 }

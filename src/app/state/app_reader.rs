@@ -3,9 +3,8 @@ use super::*;
 
 impl App {
     pub(super) fn export_selected_raw(&mut self) {
-        let path = dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("jerc")
+        let path = crate::paths::cache_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("jerc"))
             .join("debug-message.eml");
         let Some(account) = self.account_mut() else {
             return;

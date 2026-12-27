@@ -35,11 +35,11 @@ fn changing_metadata_uses_copy_on_write() {
 }
 
 #[test]
-fn legacy_flat_json_roundtrips_without_new_nested_headers_key() {
+fn nested_headers_roundtrip_with_independent_flags() {
     let message = summary();
     let json = serde_json::to_value(&message).unwrap();
-    assert!(json.get("headers").is_none());
-    assert_eq!(json["subject"], "A very long immutable subject");
+    assert!(json.get("headers").is_some());
+    assert_eq!(json["headers"]["subject"], "A very long immutable subject");
     assert!(json.get("flags").is_some());
     let restored: MessageSummary = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(restored.id, message.id);

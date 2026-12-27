@@ -87,27 +87,28 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Filter>> {
     Ok(filters)
 }
 
-/// Raw IMAP quoted strings are restricted to ASCII. Escape both special
-/// characters; reject controls/non-ASCII rather than inject a command or
-/// incorrectly encode a search literal. Local search still supports Unicode.
-fn quoted(value: &str) -> Result<String> {
-    ensure!(
-        value.is_ascii() && !value.chars().any(char::is_control),
-        "native IMAP search currently requires ASCII; use local search for Unicode"
-    );
+/// UTF-8 search values use byte-counted IMAP literals, not quoted strings.
+/// The caller must negotiate LITERAL+ or LITERAL- before sending these.
+fn quoted(value: &str, literals: bool) -> Result<String> {
+    ensure!(!value.chars().any(char::is_control), "invalid IMAP search string");
+    if !value.is_ascii() {
+        ensure!(literals && value.len() <= 4096,
+            "server does not advertise non-synchronizing UTF-8 search literals");
+        return Ok(format!("{{{}+}}\r\n{value}", value.len()));
+    }
     Ok(format!(
         "\"{}\"",
         value.replace('\\', "\\\\").replace('"', "\\\"")
     ))
 }
 
-pub(super) fn imap_criteria(text: &str, gmail: bool) -> Result<String> {
+pub(super) fn imap_criteria(text: &str, gmail: bool, literals: bool) -> Result<String> {
     let mut criteria = Vec::new();
     for filter in parse(text)? {
         criteria.push(match filter {
-            Filter::Text(value) => format!("TEXT {}", quoted(&value)?),
+            Filter::Text(value) => format!("TEXT {}", quoted(&value, literals)?),
             Filter::Field(key, value) => {
-                format!("{} {}", key.to_ascii_uppercase(), quoted(&value)?)
+                format!("{} {}", key.to_ascii_uppercase(), quoted(&value, literals)?)
             }
             Filter::Read(true) => "SEEN".into(),
             Filter::Read(false) => "UNSEEN".into(),
@@ -121,7 +122,7 @@ pub(super) fn imap_criteria(text: &str, gmail: bool) -> Result<String> {
             Filter::Attachment => anyhow::bail!(
                 "this IMAP server has no native attachment search; use local filename search"
             ),
-            Filter::GmailRaw(value) if gmail => format!("X-GM-RAW {}", quoted(&value)?),
+            Filter::GmailRaw(value) if gmail => format!("X-GM-RAW {}", quoted(&value, literals)?),
             Filter::GmailRaw(_) => anyhow::bail!("gmail: requires X-GM-EXT-1"),
         });
     }

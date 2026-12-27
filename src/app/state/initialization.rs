@@ -92,6 +92,8 @@ impl App {
                     default_mailbox: config.default_mailbox.clone(),
                     exclude_mailboxes: config.exclude_mailboxes.clone(),
                     from: crate::outgoing::sender_from_account(config),
+                    signature: config.signature.clone(),
+                    mailbox_signatures: config.mailbox_signatures.clone(),
                     outgoing_configured: config.outgoing.is_some(),
                     copy_to: config.copy_to.clone(),
                     openpgp: config.openpgp.clone(),
@@ -121,9 +123,7 @@ impl App {
                     preview_max_scroll: 0,
                     prefer_html: true,
                     reader_html_width: None,
-                    // Interactive pagination has its own small page size, so an old
-                    // `max_messages = 500` config no longer makes All Mail block on
-                    // five hundred headers before first paint.
+                    // Use the configured bounded header page size.
                     page_size: config.page_size.max(1),
                     next_page_offset: 0,
                     has_more: false,
@@ -237,11 +237,22 @@ impl App {
         contacts.include_account_identities(&config.accounts);
         // Durable queue warnings are derived from live state by App::visible_warnings.
         // Keeping a startup-only snapshot left stale banners after reconnect.
-        let startup_warnings = contacts_warning.into_iter().collect::<Vec<_>>();
+        let mut startup_warnings = contacts_warning.into_iter().collect::<Vec<_>>();
+        let keymap = config.config_path.as_deref().map(crate::app::keymap::Keymap::load)
+            .transpose().unwrap_or_else(|error| {
+                startup_warnings.push(format!("Keymap unavailable; using defaults: {error:#}"));
+                None
+            }).unwrap_or_default();
         let (notice_ack_store, acknowledged_warning_keys, notice_first_seen) =
             NoticeAcknowledgments::open(config.config_path.as_deref());
         let mut app = Self {
             accounts,
+            schedule_input: None,
+            global_view: None,
+            scheduled_view: None,
+            mailbox_edit_input: None,
+            mailbox_edit_request: None,
+            keymap,
             account_index: 0,
             focus: Focus::Messages,
             status: StatusLine::context("starting workers…"),

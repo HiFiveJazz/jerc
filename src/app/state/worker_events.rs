@@ -126,6 +126,10 @@ impl App {
     }
 
     pub fn handle_worker_event(&mut self, event: WorkerEvent) {
+        if let WorkerEventKind::MailboxEdited { edit, result } = &event.kind {
+            self.finish_mailbox_edit(event.account, event.request_id, edit, result);
+            return;
+        }
         if self.handle_patch_export_event(&event) {
             return;
         }
@@ -137,7 +141,7 @@ impl App {
             return;
         }
         let group = match &event.kind {
-            WorkerEventKind::AutocryptResult(_) => unreachable!(),
+            WorkerEventKind::AutocryptResult(_) | WorkerEventKind::MailboxEdited { .. } => unreachable!(),
 
             WorkerEventKind::Connected { .. }
             | WorkerEventKind::Mailboxes(..)

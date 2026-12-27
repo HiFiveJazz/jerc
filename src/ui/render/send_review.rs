@@ -91,6 +91,12 @@ fn build_send_review_headers(
         width,
         &mut rows,
     );
+    if composer.missing_attachment_reminder() {
+        wrap_review_line(
+            Line::styled("Attachment mentioned but none added (Alt-s to send anyway)", theme.error()),
+            width, &mut rows,
+        );
+    }
     rows
 }
 
@@ -264,7 +270,9 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
         .account()
         .map(|account| account.from.clone())
         .unwrap_or_default();
-    let policy = app.account().and_then(|account| account.openpgp.as_ref())
+    let policy = app
+        .account()
+        .and_then(|account| account.openpgp.as_ref())
         .map(|config| config.mode);
     let Some(composer) = app
         .composer
@@ -279,7 +287,9 @@ pub(super) fn draw_send_confirmation(frame: &mut Frame<'_>, app: &mut App) {
         } else {
             " Review Outgoing Email — Unencrypted "
         }
-    } else if composer.require_openpgp || policy.is_some_and(|mode| mode != crate::openpgp::EncryptionMode::Automatic) {
+    } else if composer.require_openpgp
+        || policy.is_some_and(|mode| mode != crate::openpgp::EncryptionMode::Automatic)
+    {
         " Review Outgoing Email — OpenPGP required "
     } else if policy.is_some() {
         " Review Outgoing Email — Autocrypt "

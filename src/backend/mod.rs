@@ -154,7 +154,7 @@ pub fn from_account(account: &AccountConfig) -> Result<Box<dyn MailBackend>> {
         return Ok(Box::new(ImapBackend::new(
             ImapSource::parse(&account.source)?.with_account_oauth(account)?,
             account.source_cred_cmd.clone(),
-            account.max_messages,
+            account.page_size.max(1),
         )));
     }
 
@@ -181,11 +181,12 @@ pub fn from_source(source: &str) -> Result<Box<dyn MailBackend>> {
         source_cred_cmd: None,
         openpgp: None,
         from: None,
+        signature: None,
+        mailbox_signatures: Default::default(),
         outgoing: None,
         outgoing_cred_cmd: None,
         copy_to: None,
         oauth: None,
-        max_messages: 200,
         page_size: 100,
     };
     from_account(&account)
@@ -291,7 +292,29 @@ pub struct RemoteAttachment {
     pub size: usize,
 }
 
+/// Explicit folder changes, never implicit message moves.
+#[derive(Debug, Clone)]
+pub enum MailboxEdit {
+    Create(String),
+    Rename { old: String, new: String },
+    Delete(String),
+}
+
+impl MailboxEdit {
+    pub(crate) fn source(&self) -> Option<&str> {
+        match self {
+            Self::Create(_) => None,
+            Self::Rename { old, .. } => Some(old),
+            Self::Delete(name) => Some(name),
+        }
+    }
+}
+
 pub trait MailBackend: Send {
+    fn edit_mailbox(&mut self, _edit: &MailboxEdit) -> Result<()> {
+        Err(anyhow!("mailbox editing is not supported by this backend"))
+    }
+
     /// Release session-only state when a selected-folder watcher retires.
     fn release_idle_resources(&mut self) {}
 

@@ -194,21 +194,33 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         let inner = popup_inner(frame, theme, area, "OpenPGP fingerprints", theme.border());
         let mut lines = vec![
             Line::raw(format!("Contact: {}", prompt.contact)),
-            Line::raw(format!("Your fingerprint: {}", prompt.own.as_deref().unwrap_or("not generated yet"))),
+            Line::raw(format!(
+                "Your fingerprint: {}",
+                prompt.own.as_deref().unwrap_or("not generated yet")
+            )),
         ];
         if let Some(peer) = &prompt.peer {
             lines.push(Line::raw(format!("{}: {}", peer.source, peer.fingerprint)));
             if let Some(replacement) = &peer.replacement {
                 lines.push(Line::raw(format!("WARNING: changed key: {replacement}")));
             }
-            lines.push(Line::raw("Confirm fingerprint through a separate trusted channel."));
+            lines.push(Line::raw(
+                "Confirm fingerprint through a separate trusted channel.",
+            ));
             lines.push(Line::raw(format!("Enter fingerprint: {}", prompt.input)));
             lines.push(Line::raw("Enter verify · Esc close"));
         } else {
-            lines.push(Line::raw("No key learned. Ctrl-w: query recipient domain via WKD."));
+            lines.push(Line::raw(
+                "No key learned. Ctrl-w: query recipient domain via WKD.",
+            ));
             lines.push(Line::raw("Esc close"));
         }
-        frame.render_widget(Paragraph::new(lines).style(theme.popup()).wrap(Wrap { trim: false }), inner);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(theme.popup())
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
     }
     if let Some((area, can_copy)) = app.text_mouse_menu_view(frame.area()) {
         let theme = app.theme();
@@ -235,6 +247,68 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         app.reader_mouse_links = crate::ui::ReaderMouseLinks::default();
     }
     toasts::draw_toasts(frame, app);
+    if let Some(view) = &app.scheduled_view {
+        let theme = app.theme();
+        let area = centered_rect(frame.area(), 100, 70);
+        let inner = popup_inner(frame, theme, area, " Scheduled email ", theme.accent());
+        let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(inner);
+        let height = usize::from(chunks[0].height);
+        let start = view.selected.saturating_sub(height.saturating_sub(1));
+        let rows = view.rows.iter().enumerate().skip(start).take(height).map(|(index, row)| {
+            ListItem::new(truncate_display_width(&row.label, usize::from(chunks[0].width)))
+                .style(if index == view.selected { theme.selected() } else { theme.text() })
+        }).collect::<Vec<_>>();
+        frame.render_widget(List::new(rows), chunks[0]);
+        let footer = if view.confirm { "Discard this scheduled email? y: confirm • n: keep" }
+            else { "↑/↓ select • d cancel and discard • r refresh • Esc close" };
+        frame.render_widget(Paragraph::new(format!("{footer}\n{}", app.status.text))
+            .style(theme.muted()), chunks[1]);
+    }
+    if let Some(view) = &app.global_view {
+        let theme = app.theme();
+        let area = centered_rect(frame.area(), 112, 85);
+        let inner = popup_inner(frame, theme, area,
+            if view.inbox_only { " Unified Inbox (cached) " } else { " Global search (cached) " },
+            theme.accent());
+        let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        frame.render_widget(Paragraph::new(format!("/ {}\n{} loaded matches (max 1000)", view.query, view.rows.len()))
+            .style(theme.text()), chunks[0]);
+        let height = usize::from(chunks[1].height);
+        let start = view.selected.saturating_sub(height.saturating_sub(1));
+        let rows = view.rows.iter().enumerate().skip(start).take(height).map(|(index, hit)| {
+            let label = app.global_hit_label(hit);
+            ListItem::new(truncate_display_width(&label, usize::from(chunks[1].width)))
+                .style(if index == view.selected { theme.selected() } else { theme.text() })
+        }).collect::<Vec<_>>();
+        frame.render_widget(List::new(rows), chunks[1]);
+        frame.render_widget(Paragraph::new("Type to filter • ↑/↓ select • Enter open • Ctrl-r refresh • Esc")
+            .style(theme.muted()), chunks[2]);
+    }
+    if let Some(input) = &app.mailbox_edit_input {
+        let theme = app.theme();
+        let selected = app.account().and_then(|a| a.selected_mailbox())
+            .map_or("none", |folder| folder.name.as_str());
+        let area = centered_rect(frame.area(), 76, 42);
+        let inner = popup_inner(frame, theme, area, " Edit mailboxes ", theme.accent());
+        frame.render_widget(Paragraph::new(format!(
+            "Selected mailbox: {selected}\n\ncreate NAME   •   rename NEW_NAME\ndelete EXACT_CURRENT_NAME (empty folders only)\n\n{input}\n\nEnter: submit • Esc: cancel\n{}",
+            app.status.text
+        )).style(theme.text()).wrap(Wrap { trim: false }), inner);
+    }
+    if let Some(input) = &app.schedule_input {
+        let theme = app.theme();
+        let area = centered_rect(frame.area(), 72, 28);
+        let inner = popup_inner(frame, theme, area, " Schedule email ", theme.accent());
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Future date and explicit timezone (RFC3339)\nExample: 2027-01-02T09:00:00-06:00\n\n{input}\n\nEnter: schedule • Esc: cancel\n{}",
+                app.status.text
+            )).style(theme.text()).wrap(Wrap { trim: false }),
+            inner,
+        );
+    }
+
 }
 
 fn draw_tabs(frame: &mut Frame<'_>, app: &App, area: Rect) {

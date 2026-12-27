@@ -30,7 +30,6 @@ pub(crate) struct QueuedSend {
     pub sent_mailbox: Option<String>,
     pub copy_to: Option<Vec<String>>,
     pub draft_source: Option<(String, MessageId)>,
-    #[serde(default)]
     pub state: SendState,
     /// A send confirmed just before quit still honors its original undo deadline.
     #[serde(default)]

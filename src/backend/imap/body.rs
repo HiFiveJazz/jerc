@@ -346,9 +346,8 @@ impl ImapBackend {
         id: &MessageId,
         size_hint: Option<u64>,
     ) -> Result<MessageBody> {
-        if Self::decode_uid(id)?.0.is_some()
-            && size_hint.is_some_and(|size| size > 0 && size <= MAX_BODY_MESSAGE_BYTES as u64)
-        {
+        Self::decode_uid(id)?;
+        if size_hint.is_some_and(|size| size > 0 && size <= MAX_BODY_MESSAGE_BYTES as u64) {
             let raw = self.fetch_raw_limited(mailbox, id, MAX_BODY_MESSAGE_BYTES)?;
             return parse_body_compact(id.clone(), &raw).context("parsing IMAP message body");
         }

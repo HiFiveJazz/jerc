@@ -46,9 +46,18 @@ pub(super) fn run_status_worker(
         let queue_wait = action.queued_at.elapsed();
         let started = Instant::now();
         match action.kind {
-            kind @ (ActionKind::LearnAutocrypt { .. } | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. }) => {
+            kind @ (ActionKind::LearnAutocrypt { .. }
+            | ActionKind::AutocryptVerify { .. }
+            | ActionKind::AutocryptWkd { .. }) => {
                 if let Some(kind) = crypto_action(&kind)
-                    && runtime_tx.send(RuntimeEvent::Worker(WorkerEvent { account, request_id: action.id, kind })).is_err() {
+                    && runtime_tx
+                        .send(RuntimeEvent::Worker(WorkerEvent {
+                            account,
+                            request_id: action.id,
+                            kind,
+                        }))
+                        .is_err()
+                {
                     break;
                 }
             }
@@ -67,7 +76,13 @@ pub(super) fn run_status_worker(
                         backend.connect()?;
                         connected = true;
                     }
-                    fetch_selected_body(&mut *backend, &mailbox, &id, size_hint, autocrypt.as_deref())
+                    fetch_selected_body(
+                        &mut *backend,
+                        &mailbox,
+                        &id,
+                        size_hint,
+                        autocrypt.as_deref(),
+                    )
                 })();
                 if result.is_err() {
                     connected = false;

@@ -376,7 +376,7 @@ struct TokenResponse {
 pub struct ImapBackend {
     source: ImapSource,
     credential_command: Option<String>,
-    max_messages: usize,
+    page_size: usize,
     session: Option<ImapClientStd>,
     selected_mailbox: Option<String>,
     selected_exists: Option<u32>,
@@ -408,7 +408,7 @@ impl std::fmt::Debug for ImapBackend {
                 "credential_command",
                 &self.credential_command.as_ref().map(|_| "<configured>"),
             )
-            .field("max_messages", &self.max_messages)
+            .field("page_size", &self.page_size)
             .field("connected", &self.session.is_some())
             .field("selected_mailbox", &self.selected_mailbox)
             .field("selected_exists", &self.selected_exists)
@@ -418,15 +418,11 @@ impl std::fmt::Debug for ImapBackend {
 
 impl ImapBackend {
     #[must_use]
-    pub fn new(
-        source: ImapSource,
-        credential_command: Option<String>,
-        max_messages: usize,
-    ) -> Self {
+    pub fn new(source: ImapSource, credential_command: Option<String>, page_size: usize) -> Self {
         Self {
             source,
             credential_command,
-            max_messages,
+            page_size,
             session: None,
             selected_mailbox: None,
             selected_exists: None,
@@ -486,19 +482,17 @@ impl ImapBackend {
         }
     }
 
-    fn decode_uid(id: &MessageId) -> Result<(Option<u32>, u32)> {
+    fn decode_uid(id: &MessageId) -> Result<(u32, u32)> {
         let raw =
             id.0.strip_prefix("imap-uid:")
                 .ok_or_else(|| anyhow!("message ID is not an IMAP UID"))?;
-        if let Some((validity, uid)) = raw.split_once(':') {
-            let validity = validity.parse::<u32>().context("parsing UIDVALIDITY")?;
-            let uid = uid.parse::<u32>().context("parsing IMAP UID")?;
-            Ok((Some(validity), uid))
-        } else {
-            // Legacy IDs are supported for already-loaded messages, but never
-            // written to the new disk cache without UIDVALIDITY.
-            Ok((None, raw.parse::<u32>().context("parsing IMAP UID")?))
-        }
+        let (validity, uid) = raw
+            .split_once(':')
+            .context("IMAP message ID is missing UIDVALIDITY")?;
+        let validity = validity.parse::<u32>().context("parsing UIDVALIDITY")?;
+        let uid = uid.parse::<u32>().context("parsing IMAP UID")?;
+        anyhow::ensure!(validity != 0 && uid != 0, "invalid IMAP UID or UIDVALIDITY");
+        Ok((validity, uid))
     }
 
     fn uid_from_id(id: &MessageId) -> Result<u32> {
@@ -508,9 +502,7 @@ impl ImapBackend {
     /// Reject stale cached IDs after SELECT if the server reset this mailbox.
     fn check_uid_generation(&self, id: &MessageId) -> Result<()> {
         let (expected, _) = Self::decode_uid(id)?;
-        if let Some(expected) = expected
-            && self.selected_uid_validity != Some(expected)
-        {
+        if self.selected_uid_validity != Some(expected) {
             bail!("mailbox UIDVALIDITY changed; refresh this folder before acting on cached mail");
         }
         Ok(())
@@ -561,7 +553,7 @@ impl ImapBackend {
         let Some(validity) = hint.identity.uid_validity() else {
             return Ok(None);
         };
-        let window = if limit == 0 { self.max_messages } else { limit };
+        let window = if limit == 0 { self.page_size } else { limit };
         let width = if window == 0 {
             exists
         } else {
@@ -736,7 +728,7 @@ impl ImapBackend {
             });
         }
 
-        let configured = if limit == 0 { self.max_messages } else { limit };
+        let configured = if limit == 0 { self.page_size } else { limit };
         let window = if configured == 0 {
             exists
         } else {
@@ -816,8 +808,7 @@ impl ImapBackend {
     }
 }
 
-/// Map only UIDs from the expected mailbox generation. Legacy IDs cannot
-/// participate in incremental synchronization, even if their UID matches.
+/// Map only UIDs from the expected mailbox generation.
 fn cached_uid_map(
     validity: u32,
     summaries: &[crate::model::MessageSummary],
@@ -826,7 +817,7 @@ fn cached_uid_map(
         .iter()
         .filter_map(|message| {
             let (generation, uid) = ImapBackend::decode_uid(&message.id).ok()?;
-            (generation == Some(validity)).then_some((uid, message))
+            (generation == validity).then_some((uid, message))
         })
         .collect()
 }
@@ -852,7 +843,7 @@ fn merge_uid_page(
             .map(|item| (**item).clone())
             .or_else(|| newly_fetched.remove(&uid))?;
         let (generation, summary_uid) = ImapBackend::decode_uid(&summary.id).ok()?;
-        if generation != Some(validity) || summary_uid != uid {
+        if generation != validity || summary_uid != uid {
             return None;
         }
         summary.flags = flags;
@@ -884,10 +875,8 @@ fn summary_from_fetch(
         }
     }
     let (uid, headers) = (uid?, headers?);
-    let id = match uid_validity {
-        Some(validity) => MessageId(format!("imap-uid:{validity}:{uid}")),
-        None => MessageId(format!("imap-uid:{uid}")),
-    };
+    let validity = uid_validity.filter(|validity| *validity != 0)?;
+    let id = MessageId(format!("imap-uid:{validity}:{uid}"));
     let mut summary = parse_summary(id, &headers, size, flags).ok()?;
     // BODYSTRUCTURE provides no decoded bytes. Prefer named .ics over an
     // additional unnamed calendar alternative in the summary, and let the
@@ -1029,7 +1018,7 @@ impl ImapBackend {
         let seed = match view {
             MailboxView::Thread(id) => {
                 let (generation, uid) = Self::decode_uid(&MessageId(id.clone()))?;
-                if generation != Some(validity) || uid == 0 {
+                if generation != validity || uid == 0 {
                     return Err(crate::backend::BackendError::new(
                         crate::backend::ErrorKind::StaleState,
                         "stale IMAP conversation message UID",
@@ -1053,8 +1042,20 @@ impl ImapBackend {
             let mut rows = Vec::new();
             let mut memberships = HashMap::new();
             if let MailboxView::Search(text) = view {
-                let criteria = super::search::imap_criteria(text, gmail)?;
-                let response = self.thread_raw(&format!("UID SEARCH {criteria}"))?;
+                let unicode = !text.is_ascii();
+                let literals = if unicode {
+                    let response = self.thread_raw("CAPABILITY")?;
+                    imap_threads::checked_response(&response)?.iter().any(|line| {
+                        let mut words = line.split_ascii_whitespace();
+                        words.next() == Some("*")
+                            && words.next().is_some_and(|word| word.eq_ignore_ascii_case("CAPABILITY"))
+                            && words.any(|word| word.eq_ignore_ascii_case("LITERAL+")
+                                || word.eq_ignore_ascii_case("LITERAL-"))
+                    })
+                } else { false };
+                let criteria = super::search::imap_criteria(text, gmail, literals)?;
+                let charset = if unicode { "CHARSET UTF-8 " } else { "" };
+                let response = self.thread_raw(&format!("UID SEARCH {charset}{criteria}"))?;
                 rows.extend(
                     imap_threads::search_uids(&imap_threads::checked_response(&response)?)?
                         .into_iter()
@@ -1321,7 +1322,7 @@ impl MailBackend for ImapBackend {
         ids.iter()
             .filter_map(|id| {
                 let (validity, uid) = Self::decode_uid(id).ok()?;
-                if validity != Some(snapshot.validity) {
+                if validity != snapshot.validity {
                     return None;
                 }
                 Some((id.clone(), snapshot.memberships.get(&uid)?.clone()))
@@ -1548,6 +1549,39 @@ impl MailBackend for ImapBackend {
         if !cancel.load(Ordering::Relaxed) {
             bail!("IMAP IDLE stream disconnected");
         }
+        Ok(())
+    }
+
+    fn edit_mailbox(&mut self, edit: &super::MailboxEdit) -> Result<()> {
+        use super::MailboxEdit;
+        fn quote(name: &str) -> Result<String> {
+            anyhow::ensure!(!name.trim().is_empty() && name.len() <= 1024
+                && name.is_ascii() && !name.chars().any(char::is_control),
+                "IMAP mailbox editing requires a nonempty ASCII/modified UTF-7 name");
+            Ok(format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
+        }
+        let folders = self.list_mailboxes()?;
+        if let Some(source) = edit.source() {
+            anyhow::ensure!(folders.iter().any(|folder|
+                folder.name == source && folder.role == MailboxRole::Other),
+                "mailbox unavailable or protected");
+        }
+        let command = match edit {
+            MailboxEdit::Create(name) => format!("CREATE {}", quote(name)?),
+            MailboxEdit::Rename { old, new } => format!("RENAME {} {}", quote(old)?, quote(new)?),
+            MailboxEdit::Delete(name) => {
+                anyhow::ensure!(self.mailbox_status(name)?.0 == 0,
+                    "only empty mailboxes can be deleted");
+                format!("DELETE {}", quote(name)?)
+            }
+        };
+        let result = self.thread_raw(&command);
+        // Never retain selected-folder state after a possible rename/delete,
+        // even when the result is ambiguous.
+        self.selected_mailbox = None;
+        self.selected_uid_validity = None;
+        self.thread_snapshot = None;
+        imap_threads::checked_response(&result?)?;
         Ok(())
     }
 

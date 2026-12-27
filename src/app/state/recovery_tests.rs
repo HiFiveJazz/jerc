@@ -431,7 +431,6 @@ fn oauth_pre_smtp_failure_can_requeue_outbox_but_ambiguous_smtp_failure_cannot()
         custom_headers: Vec::new(),
         in_reply_to: None,
         references: Vec::new(),
-        forwarded_raw: None,
         openpgp: None,
     };
     let mut safe = QueuedSend::new(email.clone(), None, None, None).unwrap();

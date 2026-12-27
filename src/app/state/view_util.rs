@@ -55,9 +55,8 @@ pub(super) fn write_browser_preview(filename: &str, html: &str) -> anyhow::Resul
         matches!(filename, "message.html" | "compose-preview.html"),
         "invalid preview filename"
     );
-    let directory = dirs::cache_dir()
+    let directory = crate::paths::cache_dir()
         .ok_or_else(|| anyhow::anyhow!("no private cache directory"))?
-        .join("jerc")
         .join("browser");
     std::fs::create_dir_all(&directory)?;
     #[cfg(unix)]

@@ -12,9 +12,8 @@ impl fmt::Display for MessageId {
 }
 
 /// The server identity of a cached mailbox and its optional sync checkpoint.
-/// IMAP's numeric representation remains compatible with version-one caches.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(untagged)]
+#[serde(rename_all = "snake_case")]
 pub enum CacheIdentity {
     Imap(u32),
     Jmap {
@@ -313,7 +312,6 @@ pub struct MessageHeaders {
 /// flags are independently mutable, so SEEN/FLAGGED changes need no copy.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct MessageSummary {
-    #[serde(flatten)]
     pub headers: Arc<MessageHeaders>,
     pub flags: MessageFlags,
 }
@@ -822,10 +820,21 @@ pub struct OutgoingAttachment {
     pub data: Vec<u8>,
 }
 
+// Require an explicit null or encryption policy in persisted outgoing mail.
+fn deserialize_send_policy<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::openpgp::OpenPgpConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutgoingMessage {
     /// Snapshot the encryption policy for undo/offline/background sends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "deserialize_send_policy")]
     pub openpgp: Option<crate::openpgp::OpenPgpConfig>,
     pub from: String,
     pub to: String,
@@ -838,10 +847,6 @@ pub struct OutgoingMessage {
     pub custom_headers: Vec<(String, String)>,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
-    /// Optional explicit RFC 5322 attachment-forwarding mode at the wire API
-    /// level. Normal composer forwarding now reconstructs inline HTML/plain
-    /// alternatives and file attachments, and sends this field as None.
-    pub forwarded_raw: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

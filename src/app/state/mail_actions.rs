@@ -878,19 +878,7 @@ impl App {
                 if let Some(composer) = self.composer.as_mut() {
                     // Use the existing detach operation so its undo stack
                     // continues to work for multi-selection as well.
-                    let names = composer
-                        .attachment_paths
-                        .iter()
-                        .cloned()
-                        .chain(
-                            composer
-                                .attachments
-                                .split(';')
-                                .map(str::trim)
-                                .filter(|part| !part.is_empty())
-                                .map(PathBuf::from),
-                        )
-                        .collect::<Vec<_>>();
+                    let names = composer.attachment_paths.clone();
                     let original_selected = composer.attachment_manager_selected;
                     for index in (0..names.len()).rev() {
                         if paths.contains(&names[index]) {

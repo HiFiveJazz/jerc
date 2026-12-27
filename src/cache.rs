@@ -261,10 +261,10 @@ pub(crate) struct CachedMailbox {
     pub message_view_offset: usize,
     pub next_page_offset: usize,
     pub has_more: bool,
-    /// Server-scoped identity; old numeric UIDVALIDITY snapshots still load.
-    #[serde(default, rename = "uid_validity", alias = "identity")]
+    /// Server-scoped identity.
+    #[serde(default, rename = "uid_validity")]
     pub identity: Option<CacheIdentity>,
-    /// UIDNEXT from SELECT. Optional for caches written by older releases.
+    /// UIDNEXT from SELECT, when available.
     #[serde(default)]
     pub uid_next: Option<u32>,
 }
@@ -281,15 +281,6 @@ pub(crate) struct Snapshot {
     /// Lives in an independent crash-durable file, not the display snapshot.
     #[serde(skip)]
     pub deferred_mutations: Vec<DeferredMutation>,
-}
-
-// Serialize the live snapshot by reference: cloning a potentially large mailbox
-// cache on every background write would add unnecessary allocations and latency.
-#[cfg(test)]
-#[derive(Serialize)]
-struct CacheFileRef<'a> {
-    version: u8,
-    snapshot: &'a Snapshot,
 }
 
 /// Copy only the bodies the on-disk cache can actually keep. The active
@@ -546,7 +537,7 @@ pub(crate) fn open(account: &AccountConfig) -> (Snapshot, Option<Writer>) {
     {
         return (Snapshot::default(), None);
     }
-    let Some(dir) = dirs::cache_dir().map(|path| path.join("jerc").join("mail-index")) else {
+    let Some(dir) = crate::paths::cache_dir().map(|path| path.join("mail-index")) else {
         return (Snapshot::default(), None);
     };
     open_in(account, &dir)
@@ -665,27 +656,6 @@ fn cache_message_key(mailbox: &str, identity: &CacheIdentity, id: &MessageId) ->
         .collect()
 }
 
-// Prior JMAP builds included the mailbox in the cache key. Keep read-only
-// compatibility so opening a message after an upgrade needs no redownload.
-fn legacy_jmap_message_key(
-    mailbox: &str,
-    identity: &CacheIdentity,
-    id: &MessageId,
-) -> Option<String> {
-    use aws_lc_rs::digest::{SHA256, digest};
-    if !matches!(identity, CacheIdentity::Jmap { .. }) {
-        return None;
-    }
-    let key = serde_json::to_string(&(mailbox, identity.generation(), id)).ok()?;
-    let hash = digest(&SHA256, key.as_bytes());
-    Some(
-        hash.as_ref()[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
-}
-
 fn account_body_identity(identity: &CacheIdentity) -> CacheIdentity {
     match identity {
         CacheIdentity::Jmap { account_id, .. } => CacheIdentity::Jmap {
@@ -796,33 +766,14 @@ pub(crate) fn read_snapshot(path: &Path) -> Option<Snapshot> {
     index_store::load(path).map(|(snapshot, _)| snapshot)
 }
 
-// Version-one fixtures exercise migration and backward compatibility.
+// Test data exercises the current writer, including its shard validation.
 #[cfg(test)]
-fn write_snapshot(path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Err(std::io::Error::other("no cache parent directory"));
-    };
-    fs::create_dir_all(parent)?;
-    secure_private_dir(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    write_json_buffered(
-        &mut tmp,
-        &CacheFileRef {
-            version: VERSION,
-            snapshot,
-        },
-    )?;
-    if tmp.as_file().metadata()?.len() > MAX_CACHE_BYTES {
-        return Err(std::io::Error::other("mail cache size limit exceeded"));
-    }
-    tmp.persist(path).map_err(|error| error.error)?;
-    Ok(())
+fn write_current_snapshot(path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
+    let mut checkpoint = index_store::IndexCheckpoint::default();
+    checkpoint.metadata_dirty = true;
+    checkpoint.navigation_dirty = true;
+    checkpoint.folders_dirty = snapshot.folders.keys().cloned().collect();
+    checkpoint.flush(path, snapshot)
 }
 
 #[cfg(test)]

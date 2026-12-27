@@ -6,13 +6,13 @@ use serde::Deserialize;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// A root-level empty login disables all OAuth login hints, including
     /// provisional accounts in the setup wizard.
     #[serde(
         default,
         rename = "login",
-        alias = "login_hint",
         deserialize_with = "deserialize_login_hints_disabled"
     )]
     pub disable_login_hints: bool,
@@ -80,9 +80,10 @@ impl Default for ContactsConfig {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccountConfig {
     pub name: String,
-    #[serde(default, alias = "incoming")]
+    #[serde(default)]
     pub source: String,
     /// Plain email address for shorthand IMAP/SMTP configuration. Never needs
     /// URL escaping. Existing source/outgoing URIs continue to work unchanged.
@@ -111,7 +112,7 @@ pub struct AccountConfig {
     /// Folder names to hide from this account's mailbox sidebar. Supports
     /// exact names and case-insensitive `*`/`?` glob matches, e.g. `[Gmail]/Spam`.
     /// Hidden folders are not deleted or unsubscribed on the server.
-    #[serde(default, alias = "folders-exclude")]
+    #[serde(default)]
     pub exclude_mailboxes: Vec<String>,
     /// Optional command that prints the account password/refresh token/access
     /// token on stdout. This supports external credential commands and avoids
@@ -124,6 +125,11 @@ pub struct AccountConfig {
     /// `Jazz Bhatia <jazz@example.com>`. If omitted, the SMTP username is used.
     #[serde(default)]
     pub from: Option<String>,
+    /// Plain-text signature; an exact mailbox override wins, including empty values.
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default)]
+    pub mailbox_signatures: std::collections::BTreeMap<String, String>,
     /// Optional outgoing transport: `jmap` for native JMAP submission, or a
     /// secure SMTP URI (STARTTLS/implicit TLS) with optional authentication suffix.
     /// JMAP accounts with an SMTP URI prefer native submission if advertised.
@@ -137,23 +143,18 @@ pub struct AccountConfig {
     /// APPEND; a comma-separated folder list forces copies to those folders.
     /// When absent, preserve legacy automatic behavior (Gmail server copy,
     /// otherwise use the first advertised Sent folder).
-    #[serde(default, alias = "copy-to")]
+    #[serde(default)]
     pub copy_to: Option<String>,
     /// Browser-based native OAuth2 sign-in. No refresh token in this file.
     #[serde(default)]
     pub oauth: Option<OAuthConfig>,
-    /// Legacy/backend fallback header limit. Headless checks still use this
-    /// value; the interactive TUI uses `page_size` and paginates older mail.
-    #[serde(default = "default_max_messages")]
-    pub max_messages: usize,
-    /// Number of message headers fetched per interactive page. This is kept
-    /// separate from max_messages so old configs that used a large initial
-    /// window become fast automatically with paginated mailbox loading.
+    /// Number of message headers fetched per page.
     #[serde(default = "default_page_size")]
     pub page_size: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OAuthConfig {
     pub provider: String,
     /// Public client ID. Application publishers can instead embed one at build
@@ -238,7 +239,6 @@ impl std::fmt::Debug for AccountConfig {
             .field("copy_to", &self.copy_to)
             .field("oauth", &self.oauth.as_ref().map(|oauth| &oauth.provider))
             .field("exclude_mailboxes", &self.exclude_mailboxes)
-            .field("max_messages", &self.max_messages)
             .field("page_size", &self.page_size)
             .finish()
     }
@@ -307,15 +307,8 @@ pub enum UiBorderStyle {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiConfig {
-    /// Legacy setting. Kept so existing config files continue to
-    /// parse; the browser now uses a proportional mailbox column instead.
-    #[serde(default = "default_sidebar_width")]
-    pub sidebar_width: u16,
-    /// Legacy split-preview width setting. The current UI uses a responsive
-    /// preview split, but keeps this field only so older configs still parse.
-    #[serde(default = "default_message_width_percent")]
-    pub message_width_percent: u16,
     /// Width of the mailbox column while browsing. The message list consumes
     /// the remaining horizontal space.
     #[serde(default = "default_mailbox_width_percent")]
@@ -348,8 +341,7 @@ pub struct UiConfig {
     #[serde(default = "default_inbox_poll_seconds")]
     pub inbox_poll_seconds: u64,
     /// Enable audio for new-mail notifications (custom file, sound theme,
-    /// or terminal bell fallback). The legacy new_mail_bell config key is
-    /// ignored: it controlled only an additional, independent terminal bell.
+    /// or terminal bell fallback).
     #[serde(default = "default_true")]
     pub new_mail_sound_enabled: bool,
     /// Desktop notification on a new Inbox count (after baseline is known).
@@ -387,8 +379,6 @@ fn default_flag_labels() -> [String; 7] {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            sidebar_width: default_sidebar_width(),
-            message_width_percent: default_message_width_percent(),
             mailbox_width_percent: default_mailbox_width_percent(),
             preview_width_percent: default_preview_width_percent(),
             theme: default_theme(),
@@ -501,7 +491,6 @@ impl Config {
             #[serde(
                 default,
                 rename = "login",
-                alias = "login_hint",
                 deserialize_with = "deserialize_login_hints_disabled"
             )]
             disable_login_hints: bool,
@@ -571,11 +560,12 @@ impl Config {
                 source_cred_cmd: None,
                 openpgp: None,
                 from: None,
+                signature: None,
+                mailbox_signatures: Default::default(),
                 outgoing: None,
                 outgoing_cred_cmd: None,
                 copy_to: None,
                 oauth: None,
-                max_messages: default_max_messages(),
                 page_size: default_page_size(),
             }],
             ui: UiConfig::default(),
@@ -914,18 +904,13 @@ fn save_ui_setting(path: &Path, key: &str, value: &str) -> Result<()> {
 
 #[must_use]
 pub fn default_config_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("jerc")
+    crate::paths::config_dir()
+        .unwrap_or_else(|| PathBuf::from(".").join("jerc"))
         .join("config.toml")
 }
 
 fn default_mailbox() -> String {
     "INBOX".to_owned()
-}
-
-const fn default_max_messages() -> usize {
-    200
 }
 
 const fn default_inbox_poll_seconds() -> u64 {
@@ -934,14 +919,6 @@ const fn default_inbox_poll_seconds() -> u64 {
 
 const fn default_page_size() -> usize {
     100
-}
-
-const fn default_sidebar_width() -> u16 {
-    24
-}
-
-const fn default_message_width_percent() -> u16 {
-    48
 }
 
 const fn default_mailbox_width_percent() -> u16 {

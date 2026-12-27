@@ -297,7 +297,6 @@ fn fivejazz_password_wizard() -> SetupWizard {
     wizard.fields[EMAIL] = "hi@fivejazz.com".into();
     wizard.fields[PROVIDER] = "Other IMAP/SMTP".into();
     wizard.fields[AUTH_METHOD] = "Normal password".into();
-    wizard.fields[USERNAME] = "hi@fivejazz.com".into();
     wizard.fields[PASSWORD] = "independent mailbox secret!".into();
     wizard.fields[IMAP_HOST] = "mail.fivejazz.com".into();
     wizard.fields[IMAP_PORT] = "993".into();
@@ -382,9 +381,10 @@ fn ssl_tls_on_nonstandard_secure_ports_supported() {
 }
 
 #[test]
-fn shared_username_populates_both_identities() {
+fn both_visible_usernames_can_use_the_same_login() {
     let mut wizard = fivejazz_password_wizard();
-    wizard.fields[USERNAME] = "unique-user".into();
+    wizard.fields[IMAP_LOGIN] = "unique-user".into();
+    wizard.fields[SMTP_LOGIN] = "unique-user".into();
     let account = wizard.preview_account().unwrap();
     assert_eq!(account.imap_username.as_deref(), Some("unique-user"));
     assert_eq!(account.smtp_username.as_deref(), Some("unique-user"));
@@ -403,14 +403,13 @@ fn different_imap_and_smtp_usernames_are_preserved() {
 }
 
 #[test]
-fn wizard_always_shows_both_usernames_but_never_the_legacy_shared_input() {
+fn wizard_always_shows_both_usernames() {
     for advanced in [false, true] {
         let mut wizard = fivejazz_password_wizard();
         wizard.advanced = advanced;
         let rows = wizard.visible_fields();
         assert!(rows.contains(&IMAP_LOGIN));
         assert!(rows.contains(&SMTP_LOGIN));
-        assert!(!rows.contains(&USERNAME));
         assert!(
             rows.iter().position(|i| *i == IMAP_SECURITY).unwrap()
                 < rows.iter().position(|i| *i == IMAP_LOGIN).unwrap()
@@ -575,7 +574,7 @@ fn manual_discovery_failure_has_a_usable_password_path() {
     wizard.discovery_failed("no autoconfig");
     assert_eq!(wizard.fields[PROVIDER], "Other IMAP/SMTP");
     assert_eq!(wizard.fields[AUTH_METHOD], "Normal password");
-    assert_eq!(wizard.fields[USERNAME], "hi@fivejazz.com");
+    assert_eq!(wizard.fields[IMAP_LOGIN], "hi@fivejazz.com");
     assert!(!wizard.uses_oauth());
 }
 
@@ -603,13 +602,12 @@ fn thunderbird_password_xml_populates_common_fields_and_tls() {
     .unwrap();
     let mut wizard = SetupWizard::new(false);
     wizard.apply_discovery(config);
-    assert_eq!(wizard.fields[USERNAME], "hi@fivejazz.com");
+    assert_eq!(wizard.fields[IMAP_LOGIN], "hi@fivejazz.com");
     assert_eq!(wizard.fields[AUTH_METHOD], "Normal password");
     assert_eq!(wizard.fields[SMTP_SECURITY], "STARTTLS");
     assert!(!wizard.uses_oauth());
     assert!(wizard.visible_fields().contains(&IMAP_LOGIN));
     assert!(wizard.visible_fields().contains(&SMTP_LOGIN));
-    assert!(!wizard.visible_fields().contains(&USERNAME));
     assert_eq!(wizard.fields[IMAP_LOGIN], "hi@fivejazz.com");
     assert_eq!(wizard.fields[SMTP_LOGIN], "hi@fivejazz.com");
     assert!(

@@ -4,6 +4,14 @@ use super::*;
 use anyhow::Context;
 
 impl AccountState {
+    pub(super) fn compose_signature(&self) -> Option<&str> {
+        self.current_mailbox.as_ref()
+            .and_then(|name| self.mailbox_signatures.get(name))
+            .map(String::as_str)
+            .or(self.signature.as_deref())
+            .filter(|signature| !signature.trim().is_empty())
+    }
+
     fn queue_outgoing(
         &mut self,
         message: crate::outgoing::outbox::QueuedSend,
@@ -33,8 +41,8 @@ impl AccountState {
         let ready = self
             .outbox
             .iter()
-            .find(|message| message.state == crate::outgoing::outbox::SendState::Queued)
-            .filter(|message| message.remaining_delay().is_zero())
+            .find(|message| message.state == crate::outgoing::outbox::SendState::Queued
+                && message.remaining_delay().is_zero())
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
@@ -229,7 +237,10 @@ impl App {
     /// a draft does not send, queue, or persist it.
     pub fn open_cli_compose(&mut self, draft: crate::runtime::StartupCompose) {
         let mut composer = Composer::new();
-        composer.require_openpgp = self.account().and_then(|a| a.openpgp.as_ref()).is_some_and(|p| p.requires_encryption());
+        composer.require_openpgp = self
+            .account()
+            .and_then(|a| a.openpgp.as_ref())
+            .is_some_and(|p| p.requires_encryption());
         composer.to = draft.to;
         composer.cc = draft.cc;
         composer.bcc = draft.bcc;
@@ -246,6 +257,10 @@ impl App {
         } else {
             composer.to.chars().count()
         };
+        if composer.body.is_empty()
+            && let Some(signature) = self.account().and_then(AccountState::compose_signature) {
+                composer.body = format!("\n\n-- \n{signature}");
+            }
         self.composer = Some(composer);
         self.pending_draft = None;
         self.pending_compose = None;
@@ -266,7 +281,13 @@ impl App {
             return;
         }
         let mut composer = Composer::new();
-        composer.require_openpgp = account.openpgp.as_ref().is_some_and(|p| p.requires_encryption());
+        composer.require_openpgp = account
+            .openpgp
+            .as_ref()
+            .is_some_and(|p| p.requires_encryption());
+        if let Some(signature) = account.compose_signature() {
+            composer.body = format!("\n\n-- \n{signature}");
+        }
         self.composer = Some(composer);
         self.pending_compose = None;
         self.pending_draft = None;
@@ -360,7 +381,11 @@ impl App {
                 editor
             }
         };
-        composer.require_openpgp |= encrypted_original || account.openpgp.as_ref().is_some_and(|p| p.requires_encryption());
+        composer.require_openpgp |= encrypted_original
+            || account
+                .openpgp
+                .as_ref()
+                .is_some_and(|p| p.requires_encryption());
         composer.original_loading = true;
         let initial_body = composer.body.clone();
         source.initial_body = initial_body.clone();
@@ -663,7 +688,24 @@ impl App {
                     }
                 }
                 KeyCode::Enter => {
-                    self.begin_send_grace();
+                    if composer.missing_attachment_reminder() {
+                        self.status = StatusLine::error("Attachment mentioned but none added. Esc to edit; Alt-s to send anyway.");
+                    } else {
+                        self.begin_send_grace();
+                    }
+                }
+                KeyCode::Char('s') if key.modifiers == KeyModifiers::ALT => {
+                    if composer.missing_attachment_reminder() {
+                        self.begin_send_grace();
+                    }
+                }
+                KeyCode::Char('t') if key.modifiers == KeyModifiers::ALT => {
+                    self.schedule_input = Some(String::new());
+                    if composer.missing_attachment_reminder() {
+                        self.status = StatusLine::error("No attachment despite mention. Continue only if intentional.");
+                    } else {
+                        self.status = StatusLine::context("Enter the desired delivery time");
+                    }
                 }
                 KeyCode::Esc => {
                     composer.close_send_preview();
@@ -746,19 +788,7 @@ impl App {
                     }
                 }
                 KeyCode::Char('x' | 'd') | KeyCode::Delete | KeyCode::Backspace => {
-                    let files = composer
-                        .attachment_paths
-                        .iter()
-                        .cloned()
-                        .chain(
-                            composer
-                                .attachments
-                                .split(';')
-                                .map(str::trim)
-                                .filter(|part| !part.is_empty())
-                                .map(PathBuf::from),
-                        )
-                        .collect::<Vec<_>>();
+                    let files = composer.attachment_paths.to_vec();
                     let selected = composer.attachment_manager_selected;
                     let anchor = composer.attachment_manager_visual_anchor;
                     let paths = files
@@ -827,14 +857,7 @@ impl App {
                         .take(last - first + 1)
                         .filter(|entry| !entry.is_directory)
                         .map(|entry| entry.path.clone())
-                        .filter(|path| {
-                            composer.attachment_paths.contains(path)
-                                || composer
-                                    .attachments
-                                    .split(';')
-                                    .map(str::trim)
-                                    .any(|part| Path::new(part) == path.as_path())
-                        })
+                        .filter(|path| composer.attachment_paths.contains(path))
                         .collect::<Vec<_>>();
                     if !paths.is_empty() {
                         self.detach_confirmation = Some(DetachConfirmation {
@@ -1102,14 +1125,20 @@ impl App {
                 KeyCode::Enter => {
                     let result = composer.prepare_send_preview().and_then(|()| {
                         if let Some(account) = account
-                            && let Some(mut config) = account.openpgp.clone().filter(|p| p.autocrypt_enabled())
+                            && let Some(mut config) =
+                                account.openpgp.clone().filter(|p| p.autocrypt_enabled())
                         {
                             if composer.require_openpgp {
                                 config.require_encryption();
                             }
-                            composer.send_preview.autocrypt = Some(crate::outgoing::autocrypt_plan(
-                                &config, &account.from, &composer.to, &composer.cc, &composer.bcc,
-                            )?);
+                            composer.send_preview.autocrypt =
+                                Some(crate::outgoing::autocrypt_plan(
+                                    &config,
+                                    &account.from,
+                                    &composer.to,
+                                    &composer.cc,
+                                    &composer.bcc,
+                                )?);
                         }
                         Ok(())
                     });
@@ -1320,9 +1349,9 @@ impl App {
     }
 
     pub(super) fn postponed_drafts_root() -> anyhow::Result<std::path::PathBuf> {
-        let root = dirs::data_local_dir()
+        let root = crate::paths::data_dir()
             .ok_or_else(|| anyhow::anyhow!("cannot find local application data directory"))?;
-        Ok(root.join("jerc").join("postponed"))
+        Ok(root.join("postponed"))
     }
 
     pub(super) fn postpone_composer(&mut self) {
@@ -1335,7 +1364,12 @@ impl App {
         // Always write a local recovery copy first. If IMAP is offline or the
         // Drafts APPEND fails, Ctrl+N can still recover the unsent message.
         let protected;
-        let recovery = if account.openpgp.as_ref().is_some_and(|p| p.requires_encryption()) && !composer.require_openpgp {
+        let recovery = if account
+            .openpgp
+            .as_ref()
+            .is_some_and(|p| p.requires_encryption())
+            && !composer.require_openpgp
+        {
             protected = {
                 let mut copy = composer.clone();
                 copy.require_openpgp = true;
@@ -1539,6 +1573,35 @@ impl App {
         true
     }
 
+    pub(super) fn handle_schedule_key(&mut self, key: KeyEvent) {
+        let Some(input) = self.schedule_input.as_mut() else { return; };
+        match key.code {
+            KeyCode::Esc => self.schedule_input = None,
+            KeyCode::Backspace => { input.pop(); }
+            KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && input.len() < 64 && !ch.is_control() => { input.push(ch); }
+            KeyCode::Enter => {
+                let due = match DateTime::parse_from_rfc3339(input.trim())
+                    .ok().and_then(|date| u64::try_from(date.timestamp_millis()).ok())
+                    .filter(|due| *due > Utc::now().timestamp_millis().max(0) as u64)
+                {
+                    Some(due) => due,
+                    None => {
+                        self.status = StatusLine::error("Enter a future RFC3339 date (with timezone).");
+                        return;
+                    }
+                };
+                self.schedule_input = None;
+                if self.detach_current_composer()
+                    && let Err(error) = self.try_submit_detached_send(true, Some(due)) {
+                        self.restore_detached_send(false);
+                        self.status = StatusLine::error(format!("Cannot schedule email: {error:#}"));
+                    }
+            }
+            _ => {}
+        }
+    }
+
     fn begin_send_grace(&mut self) {
         if self.detach_current_composer()
             && !self
@@ -1622,11 +1685,16 @@ impl App {
         let mut message = outgoing_from_composer(composer, &account.from)?;
         message.openpgp = account.openpgp.clone();
         if let Some(plan) = &held.autocrypt {
-            let config = message.openpgp.as_mut().filter(|p| p.autocrypt_enabled())
+            let config = message
+                .openpgp
+                .as_mut()
+                .filter(|p| p.autocrypt_enabled())
                 .context("Autocrypt was disabled; review the email again")?;
             config.snapshot = Some(plan.clone());
         }
-        if composer.require_openpgp && let Some(config) = &mut message.openpgp {
+        if composer.require_openpgp
+            && let Some(config) = &mut message.openpgp
+        {
             config.require_encryption();
         }
         anyhow::ensure!(
@@ -1660,13 +1728,15 @@ impl App {
         if self.pending_send.is_some() {
             return;
         }
-        if let Err(error) = self.try_submit_detached_send(force_queue) {
+        if let Err(error) = self.try_submit_detached_send(force_queue, None) {
             self.status =
                 StatusLine::error(format!("{error:#}; press Ctrl+n to restore your email"));
         }
     }
 
-    fn try_submit_detached_send(&mut self, force_queue: bool) -> anyhow::Result<()> {
+    fn try_submit_detached_send(
+        &mut self, force_queue: bool, scheduled_ms: Option<u64>,
+    ) -> anyhow::Result<()> {
         let Some(held) = self.detached_send.as_ref() else {
             return Ok(());
         };
@@ -1680,11 +1750,16 @@ impl App {
             outgoing_from_composer(composer, &account.from).context("cannot prepare email")?;
         message.openpgp = account.openpgp.clone();
         if let Some(plan) = &held.autocrypt {
-            let config = message.openpgp.as_mut().filter(|p| p.autocrypt_enabled())
+            let config = message
+                .openpgp
+                .as_mut()
+                .filter(|p| p.autocrypt_enabled())
                 .context("Autocrypt was disabled; review the email again")?;
             config.snapshot = Some(plan.clone());
         }
-        if composer.require_openpgp && let Some(config) = &mut message.openpgp {
+        if composer.require_openpgp
+            && let Some(config) = &mut message.openpgp
+        {
             config.require_encryption();
         }
         anyhow::ensure!(
@@ -1700,23 +1775,28 @@ impl App {
         // Validate all headers, MIME and SMTP envelope before submission.
         crate::outgoing::validate_wire(&mut message, &account.from)
             .context("cannot prepare outgoing email")?;
-        if force_queue || account.capabilities.is_none() {
+        if scheduled_ms.is_some() || force_queue || account.capabilities.is_none() {
             let draft_source = composer
                 .draft_source
                 .as_ref()
                 .map(|source| (source.mailbox.clone(), source.id.clone()));
-            let queued = crate::outgoing::outbox::QueuedSend::new(
+            let mut queued = crate::outgoing::outbox::QueuedSend::new(
                 message,
                 sent_mailbox,
                 copy_to,
                 draft_source,
             )
             .context("cannot queue offline email")?;
+            queued.not_before_ms = scheduled_ms;
             self.accounts[owner]
                 .queue_outgoing(queued)
                 .context("cannot queue offline email")?;
             self.detached_send = None;
-            self.status = StatusLine::notify("Email queued; will send when back online");
+            self.status = StatusLine::notify(if scheduled_ms.is_some() {
+                "Email scheduled; jerc must be running when due"
+            } else {
+                "Email queued; will send when back online"
+            });
             return Ok(());
         }
         let recovery = if self.background_quit_allowed {

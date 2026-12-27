@@ -57,16 +57,13 @@ fn all_builtin_visual_selections_preserve_foreground_and_modifiers() {
 }
 
 #[test]
-fn custom_visual_selection_is_optional_and_overridable() {
-    let old = parse_theme(r##"{"background":"#202020","primary":"#606060"}"##, "old").unwrap();
-    assert_eq!(
-        old.visual_selection_bg,
-        ratatui::style::Color::Rgb(48, 48, 48)
-    );
-    let light = parse_theme(r##"{"background":"#f0f0f0","primary":"#707070"}"##, "light").unwrap();
-    assert_eq!(
-        light.visual_selection_bg,
-        ratatui::style::Color::Rgb(208, 208, 208)
+fn custom_visual_selection_is_required_and_overridable() {
+    assert!(
+        parse_theme(
+            r##"{"background":"#202020","primary":"#606060"}"##,
+            "custom"
+        )
+        .is_err()
     );
     let custom = parse_theme(r##"{"visual_selection_bg":"#123456"}"##, "custom").unwrap();
     assert_eq!(
@@ -92,7 +89,7 @@ fn theme_lookup_is_case_insensitive_and_safe() {
 #[test]
 fn flat_semantic_theme_json_is_supported() {
     let theme = parse_theme(
-        r##"{"id":"mine","name":"Mine","primary":"#ff6600","success":"#00ff88","error":"#ff3333","warning":"#ffcc00","text_strong":"#ffffff","background":"#1a1a2e"}"##,
+        r##"{"id":"mine","name":"Mine","primary":"#ff6600","success":"#00ff88","error":"#ff3333","warning":"#ffcc00","text_strong":"#ffffff","background":"#1a1a2e","visual_selection_bg":"#354653"}"##,
         "fallback",
     )
     .unwrap();

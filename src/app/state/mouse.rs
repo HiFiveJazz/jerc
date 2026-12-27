@@ -39,7 +39,10 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) {
-        if self.crypto_prompt.is_some() { return; }
+        if self.crypto_prompt.is_some() || self.schedule_input.is_some()
+            || self.mailbox_edit_input.is_some() || self.mailbox_edit_request.is_some() || self.global_view.is_some() || self.scheduled_view.is_some() {
+            return;
+        }
         if self.handle_toast_mouse(mouse) {
             return;
         }

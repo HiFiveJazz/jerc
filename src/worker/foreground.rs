@@ -113,6 +113,7 @@ pub(super) fn run_worker(
         let operation = match &action.kind {
             ActionKind::Connect => "worker_connect",
             ActionKind::ListMailboxes => "worker_list_mailboxes",
+            ActionKind::EditMailbox(_) => "worker_edit_mailbox",
             ActionKind::MailboxStatus(_) | ActionKind::InboxStatus { .. } => {
                 "worker_mailbox_status"
             }
@@ -125,7 +126,9 @@ pub(super) fn run_worker(
                 "worker_open_mailbox"
             }
             ActionKind::DiscoverThread { .. } => "worker_discover_thread",
-            ActionKind::LearnAutocrypt { .. } | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. } => "worker_autocrypt",
+            ActionKind::LearnAutocrypt { .. }
+            | ActionKind::AutocryptVerify { .. }
+            | ActionKind::AutocryptWkd { .. } => "worker_autocrypt",
             ActionKind::FetchBody { .. } => "worker_fetch_body",
             ActionKind::PrefetchBodies { .. } => "worker_prefetch_bodies",
             ActionKind::WarmMailbox { .. } => "worker_warm_mailbox",
@@ -157,8 +160,12 @@ pub(super) fn run_worker(
             );
         }
         let event = match action.kind {
-            kind @ (ActionKind::LearnAutocrypt { .. } | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. }) => {
-                let Some(event) = crypto_action(&kind) else { continue };
+            kind @ (ActionKind::LearnAutocrypt { .. }
+            | ActionKind::AutocryptVerify { .. }
+            | ActionKind::AutocryptWkd { .. }) => {
+                let Some(event) = crypto_action(&kind) else {
+                    continue;
+                };
                 Ok(event)
             }
 
@@ -166,6 +173,10 @@ pub(super) fn run_worker(
                 capabilities: backend.capabilities(),
             }),
             ActionKind::ListMailboxes => backend.list_mailboxes().map(WorkerEventKind::Mailboxes),
+            ActionKind::EditMailbox(edit) => {
+                let result = backend.edit_mailbox(&edit).map_err(|error| format!("{error:#}"));
+                Ok(WorkerEventKind::MailboxEdited { edit, result })
+            }
             ActionKind::NewMailPreview { mailbox, count, id } => {
                 Ok(new_mail_preview(backend, &mailbox, count, id))
             }

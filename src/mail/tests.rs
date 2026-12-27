@@ -141,27 +141,6 @@ fn streaming_reader_rejects_input_larger_than_budget() {
 }
 
 #[test]
-fn old_cached_calendar_hints_are_collapsed_for_list_and_reader() {
-    let hints = vec!["attachment-1".into(), "invite.ics".into()];
-    assert_eq!(super::visible_attachment_hints(&hints), vec!["invite.ics"]);
-    assert_eq!(hints.len(), 2, "do not mutate cached source data");
-    assert_eq!(
-        super::visible_attachment_hints(&["attachment-1".into()]),
-        vec!["attachment-1"]
-    );
-    assert_eq!(
-        super::visible_attachment_hints(&[
-            "attachment-1".into(),
-            "invite.ics".into(),
-            "report.pdf".into(),
-        ])
-        .len(),
-        3,
-        "never guess about larger multipart messages"
-    );
-}
-
-#[test]
 fn duplicate_calendar_part_shows_only_named_ics_attachment() {
     // Matches the structure of Google Calendar invitations: a calendar
     // alternate alongside the exact same bytes named invite.ics.

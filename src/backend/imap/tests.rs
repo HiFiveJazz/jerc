@@ -187,6 +187,9 @@ fn cached_uid_generation_is_checked_before_mutations() {
     assert_eq!(ImapBackend::uid_from_id(&valid).unwrap(), 1234);
     assert!(backend.check_uid_generation(&valid).is_ok());
     assert!(backend.check_uid_generation(&stale).is_err());
+    for invalid in ["imap-uid:1234", "imap-uid:0:1234", "imap-uid:42:0"] {
+        assert!(ImapBackend::decode_uid(&MessageId(invalid.into())).is_err());
+    }
     backend.selected_uid_validity = None;
     assert!(backend.check_uid_generation(&valid).is_err());
 }

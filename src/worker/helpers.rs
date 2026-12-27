@@ -86,7 +86,11 @@ pub(super) fn fetch_selected_body(
     read_observed_body(id, &raw, autocrypt)
 }
 
-fn read_observed_body(id: &MessageId, raw: &[u8], autocrypt: Option<&str>) -> anyhow::Result<MessageBody> {
+fn read_observed_body(
+    id: &MessageId,
+    raw: &[u8],
+    autocrypt: Option<&str>,
+) -> anyhow::Result<MessageBody> {
     if let Some((inner, signature)) = crate::openpgp::decrypt_observed(raw, autocrypt)? {
         let mut body = crate::mail::parse_body_compact(id.clone(), &inner)?;
         anyhow::ensure!(!body.openpgp, "nested OpenPGP encryption is unsupported");
@@ -343,11 +347,10 @@ pub(super) fn write_export_stream(
     Ok(())
 }
 
-
 /// Local peer updates run outside the input/render loop. WKD is opt-in per
 /// lookup and never runs as part of a normal mailbox refresh.
 pub(super) fn crypto_action(kind: &ActionKind) -> Option<WorkerEventKind> {
-    use crate::openpgp::autocrypt::{observe, extensions};
+    use crate::openpgp::autocrypt::{extensions, observe};
     let result = match kind {
         ActionKind::LearnAutocrypt { identity, headers } => {
             for raw in headers.iter().take(32) {
@@ -355,17 +358,24 @@ pub(super) fn crypto_action(kind: &ActionKind) -> Option<WorkerEventKind> {
             }
             return None;
         }
-        ActionKind::AutocryptVerify { identity, contact, fingerprint } =>
-            extensions::verify_peer(identity, contact, fingerprint)
-                .map(|()| format!("Verified OpenPGP fingerprint for {contact}")),
+        ActionKind::AutocryptVerify {
+            identity,
+            contact,
+            fingerprint,
+        } => extensions::verify_peer(identity, contact, fingerprint)
+            .map(|()| format!("Verified OpenPGP fingerprint for {contact}")),
         ActionKind::AutocryptWkd { identity, contacts } => (|| {
             let mut found = 0;
             for contact in contacts.iter().take(8) {
-                if extensions::discover_wkd(identity, contact)? { found += 1; }
+                if extensions::discover_wkd(identity, contact)? {
+                    found += 1;
+                }
             }
             Ok(format!("WKD: {found} new key(s) found"))
         })(),
         _ => unreachable!(),
     };
-    Some(WorkerEventKind::AutocryptResult(result.map_err(|e| format!("{e:#}"))))
+    Some(WorkerEventKind::AutocryptResult(
+        result.map_err(|e| format!("{e:#}")),
+    ))
 }

@@ -49,12 +49,6 @@ impl RawStore {
             return None;
         }
         let path = self.raw_path(mailbox, validity, id);
-        let path = if fs::symlink_metadata(&path).is_ok() {
-            path
-        } else {
-            let legacy = legacy_jmap_message_key(mailbox, validity, id)?;
-            self.dir.join(format!("{legacy}.eml"))
-        };
         let metadata = fs::symlink_metadata(&path).ok()?;
         if !metadata.file_type().is_file() || metadata.len() > MAX_RAW_CACHE_FILE_BYTES {
             return None;

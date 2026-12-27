@@ -29,7 +29,8 @@ impl App {
                         && (account
                             .outbox
                             .iter()
-                            .any(|entry| entry.state == SendState::Queued)
+                            .any(|entry| entry.state == SendState::Queued
+                                && entry.remaining_delay() <= Duration::from_secs(15))
                             || account
                                 .deferred_mutations
                                 .iter()
@@ -77,9 +78,9 @@ impl App {
                 account
                     .outbox
                     .iter()
-                    .find(|entry| entry.state == SendState::Queued)
+                    .filter(|entry| entry.state == SendState::Queued && entry.not_before_ms.is_some())
+                    .min_by_key(|entry| entry.not_before_ms)
             })
-            .filter(|entry| entry.not_before_ms.is_some())
             // A full queue or clock change must not create a UI busy loop.
             .map(|entry| {
                 now + entry

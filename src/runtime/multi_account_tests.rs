@@ -74,12 +74,12 @@ fn invalid_shorthand_does_not_block_other_accounts() {
             [[accounts]]
             name = "Broken"
             email = "person@custom.example"
-            incoming = "imap"
+            source = "imap"
             outgoing = "smtp"
             [[accounts]]
             name = "Working"
             email = "worker@gmail.com"
-            incoming = "imap"
+            source = "imap"
             outgoing = "smtp"
         "#,
     )

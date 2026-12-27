@@ -66,6 +66,11 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Accounts",
+        key: "Alt-m",
+        description: "create, rename or delete mailbox",
+    },
+    HelpEntry {
+        category: "Accounts",
         key: "Alt-n / Alt-p",
         description: "next / previous email account",
     },
@@ -84,8 +89,31 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         key: "Alt-c",
         description: "open the native contacts manager",
     },
-    HelpEntry { category: "General", key: "Alt-v", description: "OpenPGP fingerprints" },
-    HelpEntry { category: "General", key: "Alt-w", description: "discover key using WKD" },
+    HelpEntry {
+        category: "General",
+        key: "Alt-f",
+        description: "search cached mail across accounts",
+    },
+    HelpEntry {
+        category: "General",
+        key: "Alt-i",
+        description: "unified cached Inbox",
+    },
+    HelpEntry {
+        category: "General",
+        key: "Alt-v",
+        description: "OpenPGP fingerprints",
+    },
+    HelpEntry {
+        category: "General",
+        key: "Alt-w",
+        description: "discover key using WKD",
+    },
+    HelpEntry {
+        category: "General",
+        key: "Alt-y",
+        description: "view or cancel scheduled email",
+    },
     HelpEntry {
         category: "General",
         key: "B",
@@ -761,6 +789,16 @@ pub const SEND_PREVIEW_HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Review",
+        key: "Alt-t",
+        description: "schedule outgoing email",
+    },
+    HelpEntry {
+        category: "Review",
+        key: "Alt-s",
+        description: "send despite missing attachment",
+    },
+    HelpEntry {
+        category: "Review",
         key: "Esc",
         description: "exit Visual / return to editing",
     },
@@ -858,8 +896,16 @@ pub const COMPOSE_HELP_ENTRIES: &[HelpEntry] = &[
         key: "Alt-c",
         description: "open contacts for recipients",
     },
-    HelpEntry { category: "Compose", key: "Alt-v", description: "verify recipient fingerprint" },
-    HelpEntry { category: "Compose", key: "Alt-w", description: "discover recipient keys (WKD)" },
+    HelpEntry {
+        category: "Compose",
+        key: "Alt-v",
+        description: "verify recipient fingerprint",
+    },
+    HelpEntry {
+        category: "Compose",
+        key: "Alt-w",
+        description: "discover recipient keys (WKD)",
+    },
     HelpEntry {
         category: "Compose",
         key: "Ctrl-j / Ctrl-k",

@@ -33,10 +33,14 @@ fn parse_recipient_list(value: &str, label: &str) -> Result<Mailboxes> {
 pub(crate) fn recipient_addresses(to: &str, cc: &str, bcc: &str) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for (label, value) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
-        if value.trim().is_empty() { continue }
+        if value.trim().is_empty() {
+            continue;
+        }
         for mailbox in parse_recipient_list(value, label)? {
             let address = mailbox.email.to_string();
-            if !result.contains(&address) { result.push(address); }
+            if !result.contains(&address) {
+                result.push(address);
+            }
         }
     }
     Ok(result)
@@ -411,7 +415,7 @@ pub fn send_warnings(message: &OutgoingMessage) -> Vec<&'static str> {
         result.push("Subject is empty");
     }
     let mentions_attachment = message.body.to_ascii_lowercase().contains("attach");
-    if mentions_attachment && message.attachments.is_empty() && message.forwarded_raw.is_none() {
+    if mentions_attachment && message.attachments.is_empty() {
         result.push("Body mentions an attachment, but none is attached");
     }
     result
@@ -508,10 +512,7 @@ pub fn build_outgoing(message: &OutgoingMessage, default_from: &str) -> Result<M
         builder = builder.raw_header(HeaderValue::new(name, value.clone()));
     }
 
-    if message.attachments.is_empty()
-        && message.html_body.is_none()
-        && message.forwarded_raw.is_none()
-    {
+    if message.attachments.is_empty() && message.html_body.is_none() {
         // A single MIME text part declares UTF-8 and MIME-Version: 1.0.
         // A bare .body() only sets Content-Transfer-Encoding and leaves the
         // charset unspecified (US-ASCII by default). No HTML is generated.
@@ -539,18 +540,17 @@ pub fn build_outgoing(message: &OutgoingMessage, default_from: &str) -> Result<M
             Attachment::new(file.filename.clone()).body(file.data.clone(), content_type),
         );
     }
-    if let Some(raw) = message.forwarded_raw.as_ref() {
-        if raw.is_empty() {
-            bail!("cannot forward an empty original message");
-        }
-        let content_type = ContentType::parse("message/rfc822")?;
-        body = body.singlepart(
-            Attachment::new("forwarded.eml".to_owned()).body(raw.clone(), content_type),
-        );
-    }
     builder
         .multipart(body)
         .context("building multipart outgoing message")
+}
+
+// Visible OpenPGP recipient IDs can reveal blind recipients to the other
+// recipients. Until isolated Bcc copies are implemented, fail closed.
+fn validate_bcc_privacy(config: &crate::openpgp::OpenPgpConfig, bcc: &str) -> Result<()> {
+    anyhow::ensure!(config.hide_recipient_ids || bcc.trim().is_empty(),
+        "OpenPGP recipient ID visibility with Bcc is unsupported; enable hide_recipient_ids");
+    Ok(())
 }
 
 /// Small envelope-only preview; no attachment reads, crypto or network I/O.
@@ -561,11 +561,16 @@ pub(crate) fn autocrypt_plan(
     cc: &str,
     bcc: &str,
 ) -> Result<crate::openpgp::autocrypt::Plan> {
+    validate_bcc_privacy(config, bcc)?;
     let sender: Mailbox = from.parse().context("invalid From mailbox")?;
     let mut recipients = Vec::new();
     for (label, value) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
         if !value.trim().is_empty() {
-            recipients.extend(parse_recipient_list(value, label)?.into_iter().map(|m| m.email));
+            recipients.extend(
+                parse_recipient_list(value, label)?
+                    .into_iter()
+                    .map(|m| m.email),
+            );
         }
     }
     let envelope = lettre::address::Envelope::new(Some(sender.email), recipients)?;
@@ -577,6 +582,7 @@ pub(crate) fn autocrypt_plan(
 pub(crate) fn validate_wire(message: &mut OutgoingMessage, default_from: &str) -> Result<()> {
     let email = build_outgoing(message, default_from)?;
     if let Some(config) = &mut message.openpgp {
+        validate_bcc_privacy(config, &message.bcc)?;
         if config.autocrypt_enabled() {
             let current = crate::openpgp::autocrypt::plan(config, email.envelope())?;
             config.snapshot = Some(crate::openpgp::autocrypt::checked_plan(config, current)?);
@@ -595,6 +601,7 @@ pub(crate) fn prepare_wire(
     let email = build_outgoing(message, default_from)?;
     let mut raw = email.formatted();
     if let Some(config) = &message.openpgp {
+        validate_bcc_privacy(config, &message.bcc)?;
         raw = if config.autocrypt_enabled() {
             crate::openpgp::autocrypt::prepare(&raw, email.envelope(), config)?
         } else {

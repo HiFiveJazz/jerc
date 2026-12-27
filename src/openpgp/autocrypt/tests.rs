@@ -12,6 +12,7 @@ fn config() -> OpenPgpConfig {
         prefer_encrypt: true,
         recipients: BTreeMap::new(),
         sign: true,
+        hide_recipient_ids: true,
         snapshot: None,
     }
 }
@@ -27,7 +28,15 @@ fn peer(key: char) -> Peer {
 }
 
 fn decide(config: &OpenPgpConfig, state: &State, recipients: &[&str]) -> Result<Plan> {
-    plan_for(config, state, ALICE, &recipients.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    plan_for(
+        config,
+        state,
+        ALICE,
+        &recipients
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[test]
@@ -37,7 +46,11 @@ fn first_contact_is_plaintext_then_mutual_exchange_encrypts() {
     state.peers.insert(BOB.into(), peer('B'));
     let plan = decide(&config(), &state, &[BOB]).unwrap();
     assert_eq!(plan.keys.unwrap()[BOB], "B".repeat(40));
-    assert!(!decide(&config(), &state, &[BOB, CAROL]).unwrap().encrypted());
+    assert!(
+        !decide(&config(), &state, &[BOB, CAROL])
+            .unwrap()
+            .encrypted()
+    );
     let mut config = config();
     config.prefer_encrypt = false;
     assert!(!decide(&config, &state, &[BOB]).unwrap().encrypted());
@@ -60,7 +73,10 @@ fn unknown_bcc_never_downgrades_verified_or_previously_encrypted_mail() {
     let mut config = config();
     config.recipients.insert(BOB.into(), "C".repeat(40));
     assert!(decide(&config, &state, &[BOB, CAROL]).is_err());
-    assert_eq!(decide(&config, &state, &[BOB]).unwrap().keys.unwrap()[BOB], "C".repeat(40));
+    assert_eq!(
+        decide(&config, &state, &[BOB]).unwrap().keys.unwrap()[BOB],
+        "C".repeat(40)
+    );
 }
 
 #[test]
@@ -74,7 +90,10 @@ fn stale_and_conflicting_keys_are_not_silently_recommended_or_replaced() {
     assert!(decide(&config(), &state, &[BOB]).is_err());
     let mut config = config();
     config.recipients.insert(BOB.into(), "D".repeat(40));
-    assert_eq!(decide(&config, &state, &[BOB]).unwrap().keys.unwrap()[BOB], "D".repeat(40));
+    assert_eq!(
+        decide(&config, &state, &[BOB]).unwrap().keys.unwrap()[BOB],
+        "D".repeat(40)
+    );
 }
 
 #[test]
@@ -93,7 +112,10 @@ fn queued_wire_requires_the_reviewed_decision_and_fingerprints() {
 }
 
 fn dummy_public() -> Vec<u8> {
-    [6, 13, 2, 14, 2].into_iter().flat_map(|tag| [0xc0 | tag, 1, 42]).collect()
+    [6, 13, 2, 14, 2]
+        .into_iter()
+        .flat_map(|tag| [0xc0 | tag, 1, 42])
+        .collect()
 }
 
 #[test]
@@ -145,13 +167,15 @@ fn private_peer_state_round_trip_is_atomic() {
 }
 
 #[test]
-fn legacy_config_retains_strict_mode() {
-    let legacy: OpenPgpConfig = serde_json::from_str(&format!(
-        r#"{{"self_key":"{}","recipients":{{}},"sign":true}}"#, "A".repeat(40)
-    )).unwrap();
-    assert_eq!(legacy.mode, EncryptionMode::Manual);
-    assert!(legacy.requires_encryption());
-    assert!(!legacy.autocrypt_enabled());
+fn default_openpgp_mode_is_strict() {
+    let config: OpenPgpConfig = serde_json::from_str(&format!(
+        r#"{{"self_key":"{}","recipients":{{}},"sign":true}}"#,
+        "A".repeat(40)
+    ))
+    .unwrap();
+    assert_eq!(config.mode, EncryptionMode::Manual);
+    assert!(config.requires_encryption());
+    assert!(!config.autocrypt_enabled());
 }
 
 // Three isolated subprocesses, two independent GnuPG keyrings. Avoid global
@@ -166,7 +190,9 @@ fn real_autocrypt_exchange() {
             .from(from.parse().unwrap())
             .to(to.parse().unwrap())
             .subject("Autocrypt integration test")
-            .singlepart(lettre::message::SinglePart::plain("private test body".to_owned()))
+            .singlepart(lettre::message::SinglePart::plain(
+                "private test body".to_owned(),
+            ))
             .unwrap();
         (mail.formatted(), mail.envelope().clone())
     }
@@ -192,7 +218,9 @@ fn real_autocrypt_exchange() {
             "alice-reply" => {
                 let wire = fs::read(root.join("bob.eml")).unwrap();
                 observe(ALICE, &wire).unwrap();
-                let (inner, signature) = super::super::decrypt_observed(&wire, Some(ALICE)).unwrap().unwrap();
+                let (inner, signature) = super::super::decrypt_observed(&wire, Some(ALICE))
+                    .unwrap()
+                    .unwrap();
                 assert!(matches!(signature, super::super::Signature::Known(_)));
                 assert!(String::from_utf8_lossy(&inner).contains("private test body"));
                 let (_, envelope) = message(ALICE, BOB);
@@ -206,15 +234,21 @@ fn real_autocrypt_exchange() {
             "alice-group" => {
                 observe(ALICE, &fs::read(root.join("carol.eml")).unwrap()).unwrap();
                 let email = lettre::Message::builder()
-                    .from(ALICE.parse().unwrap()).to(BOB.parse().unwrap()).cc(CAROL.parse().unwrap())
-                    .subject("Group Gossip").singlepart(lettre::message::SinglePart::plain("group test".to_owned())).unwrap();
+                    .from(ALICE.parse().unwrap())
+                    .to(BOB.parse().unwrap())
+                    .cc(CAROL.parse().unwrap())
+                    .subject("Group Gossip")
+                    .singlepart(lettre::message::SinglePart::plain("group test".to_owned()))
+                    .unwrap();
                 let wire = prepare(&email.formatted(), email.envelope(), &config).unwrap();
                 assert!(!String::from_utf8_lossy(&wire).contains("Autocrypt-Gossip:"));
                 fs::write(root.join("group.eml"), wire).unwrap();
             }
             "bob-group" => {
                 let wire = fs::read(root.join("group.eml")).unwrap();
-                let (inner, _) = super::super::decrypt_observed(&wire, Some(BOB)).unwrap().unwrap();
+                let (inner, _) = super::super::decrypt_observed(&wire, Some(BOB))
+                    .unwrap()
+                    .unwrap();
                 assert!(String::from_utf8_lossy(&inner).contains("Autocrypt-Gossip:"));
                 let peer = extensions::peer_view(BOB, CAROL).unwrap().unwrap();
                 assert_eq!(peer.source, "Gossip");
@@ -228,21 +262,50 @@ fn real_autocrypt_exchange() {
             }
             "alice-export" => {
                 let (message, code) = setup::create(ALICE, &config).unwrap();
-                let raw = crate::outgoing::build_outgoing(&message, ALICE).unwrap().formatted();
+                let raw = crate::outgoing::build_outgoing(&message, ALICE)
+                    .unwrap()
+                    .formatted();
                 fs::write(root.join("setup.eml"), raw).unwrap();
                 fs::write(root.join("setup-code"), code).unwrap();
-                fs::write(root.join("alice-fingerprint"), read_state(&state_path(ALICE).unwrap()).unwrap().own.unwrap()).unwrap();
+                fs::write(
+                    root.join("alice-fingerprint"),
+                    read_state(&state_path(ALICE).unwrap())
+                        .unwrap()
+                        .own
+                        .unwrap(),
+                )
+                .unwrap();
             }
             "alice-import" => {
                 let raw = fs::read(root.join("setup.eml")).unwrap();
                 let code = fs::read_to_string(root.join("setup-code")).unwrap();
-                assert!(setup::import(ALICE, &config, &raw, "0000-0000-0000-0000-0000-0000-0000-0000-0000").is_err());
-                assert!(read_state(&state_path(ALICE).unwrap()).unwrap().own.is_none());
+                assert!(
+                    setup::import(
+                        ALICE,
+                        &config,
+                        &raw,
+                        "0000-0000-0000-0000-0000-0000-0000-0000-0000"
+                    )
+                    .is_err()
+                );
+                assert!(
+                    read_state(&state_path(ALICE).unwrap())
+                        .unwrap()
+                        .own
+                        .is_none()
+                );
                 assert!(setup::import(ALICE, &config, &raw, &code).unwrap());
-                assert_eq!(read_state(&state_path(ALICE).unwrap()).unwrap().own.unwrap(),
-                    fs::read_to_string(root.join("alice-fingerprint")).unwrap());
+                assert_eq!(
+                    read_state(&state_path(ALICE).unwrap())
+                        .unwrap()
+                        .own
+                        .unwrap(),
+                    fs::read_to_string(root.join("alice-fingerprint")).unwrap()
+                );
                 let wire = fs::read(root.join("bob.eml")).unwrap();
-                let (inner, _) = super::super::decrypt_observed(&wire, Some(ALICE)).unwrap().unwrap();
+                let (inner, _) = super::super::decrypt_observed(&wire, Some(ALICE))
+                    .unwrap()
+                    .unwrap();
                 assert!(String::from_utf8_lossy(&inner).contains("private test body"));
             }
             _ => panic!("unknown test stage"),
@@ -251,27 +314,49 @@ fn real_autocrypt_exchange() {
     }
     let root = tempfile::tempdir().unwrap();
     for name in ["alice", "bob", "carol", "new-device"] {
-        fs::DirBuilder::new().mode(0o700).create(root.path().join(name)).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.path().join(name))
+            .unwrap();
     }
-    for (stage, who) in [("alice-first", "alice"), ("bob-reply", "bob"), ("alice-reply", "alice"), ("carol-first", "carol"), ("alice-group", "alice"), ("bob-group", "bob"), ("alice-export", "alice"), ("alice-import", "new-device")] {
+    for (stage, who) in [
+        ("alice-first", "alice"),
+        ("bob-reply", "bob"),
+        ("alice-reply", "alice"),
+        ("carol-first", "carol"),
+        ("alice-group", "alice"),
+        ("bob-group", "bob"),
+        ("alice-export", "alice"),
+        ("alice-import", "new-device"),
+    ] {
         let home = root.path().join(who);
         let result = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "openpgp::autocrypt::tests::real_autocrypt_exchange", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "openpgp::autocrypt::tests::real_autocrypt_exchange",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("JERC_AUTOCRYPT_TEST_STAGE", stage)
             .env("JERC_AUTOCRYPT_TEST_ROOT", root.path())
             .env("GNUPGHOME", &home)
             .env("XDG_DATA_HOME", home.join("data"))
-            .status().unwrap();
+            .status()
+            .unwrap();
         if !result.success() {
             for name in ["alice", "bob", "carol", "new-device"] {
-                let _ = Command::new("gpgconf").args(["--kill", "all"])
-                    .env("GNUPGHOME", root.path().join(name)).status();
+                let _ = Command::new("gpgconf")
+                    .args(["--kill", "all"])
+                    .env("GNUPGHOME", root.path().join(name))
+                    .status();
             }
             panic!("Autocrypt exchange stage failed: {stage}");
         }
     }
     for name in ["alice", "bob", "carol", "new-device"] {
-        let _ = Command::new("gpgconf").args(["--kill", "all"])
-            .env("GNUPGHOME", root.path().join(name)).status();
+        let _ = Command::new("gpgconf")
+            .args(["--kill", "all"])
+            .env("GNUPGHOME", root.path().join(name))
+            .status();
     }
 }

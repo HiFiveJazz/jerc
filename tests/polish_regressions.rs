@@ -22,7 +22,6 @@ fn inline_forward_keeps_html_and_original_file_but_never_attaches_eml() {
         html_body: parts.html,
         in_reply_to: None,
         references: vec![],
-        forwarded_raw: None,
         openpgp: None,
         attachments: parts.attachments,
         custom_headers: vec![],

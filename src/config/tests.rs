@@ -101,16 +101,13 @@ fn parses_account_config() {
                 default_mailbox = "INBOX"
 
                 [ui]
-                sidebar_width = 27
                 mailbox_width_percent = 35
                 theme = "nord"
             "#,
     )
     .unwrap();
     assert_eq!(config.accounts[0].name, "Kernel");
-    assert_eq!(config.accounts[0].max_messages, 200);
     assert_eq!(config.accounts[0].page_size, 100);
-    assert_eq!(config.ui.sidebar_width, 27);
     assert_eq!(config.ui.mailbox_width_percent, 35);
     assert_eq!(config.ui.theme, "nord");
     assert!(!config.ui.remote_images);
@@ -128,20 +125,6 @@ fn parses_account_config() {
 #[test]
 fn new_mail_audio_defaults_on_and_can_be_muted_without_muting_notifications() {
     assert!(super::UiConfig::default().new_mail_sound_enabled);
-    // The old key controlled an extra BEL and was routinely set to false;
-    // treating it as the audio-only mute would silence existing installations.
-    for legacy in ["false", "true"] {
-        let config: Config = toml::from_str(&format!(
-            "[ui]\nnew_mail_bell = {legacy}\nnew_mail_sound_file = \"sounds/new-mail.oga\""
-        ))
-        .unwrap();
-        assert!(config.ui.new_mail_sound_enabled);
-        assert!(config.ui.new_mail_notifications);
-        assert_eq!(
-            config.ui.new_mail_sound_file.as_deref(),
-            Some("sounds/new-mail.oga")
-        );
-    }
     let config: Config =
         toml::from_str("[ui]\nnew_mail_sound_enabled = false\nnew_mail_notifications = true")
             .unwrap();
@@ -231,7 +214,6 @@ fn parses_external_credential_command() {
                 name = "Personal"
                 source = "imaps://user%40example.com@imap.example.com:993"
                 source_cred_cmd = "pass show mail/example"
-                max_messages = 250
                 page_size = 64
             "#,
     )
@@ -240,7 +222,6 @@ fn parses_external_credential_command() {
         config.accounts[0].source_cred_cmd.as_deref(),
         Some("pass show mail/example")
     );
-    assert_eq!(config.accounts[0].max_messages, 250);
     assert_eq!(config.accounts[0].page_size, 64);
 }
 
@@ -265,7 +246,7 @@ fn parses_outgoing_transport_without_printing_credentials() {
     assert!(debug.contains("smtps://<redacted>"));
 }
 #[test]
-fn per_account_copy_to_is_optional_and_alias_is_accepted() {
+fn per_account_copy_to_is_optional_and_uses_canonical_key() {
     let config: Config = toml::from_str(
         r#"
             [[accounts]]
@@ -276,7 +257,7 @@ fn per_account_copy_to_is_optional_and_alias_is_accepted() {
             [[accounts]]
             name = "Local"
             source = "maildir:///tmp/local"
-            copy-to = "Sent, Archive"
+            copy_to = "Sent, Archive"
 
             [[accounts]]
             name = "Old"
@@ -341,7 +322,7 @@ fn gmail_shorthand_uses_plain_email_and_secure_provider_hosts() {
             [[accounts]]
             name = "Personal"
             email = "first.last+tag@gmail.com"
-            incoming = "imap"
+            source = "imap"
             outgoing = "smtp"
             copy_to = ""
             [accounts.oauth]
@@ -430,7 +411,7 @@ fn custom_provider_requires_explicit_hosts_and_respects_port_overrides() {
             [[accounts]]
             name = "Custom"
             email = "person@example.org"
-            incoming = "imap"
+            source = "imap"
             outgoing = "smtp"
             imap_host = "mail.example.org"
             smtp_host = "relay.example.org"
@@ -728,4 +709,22 @@ fn explicit_smtp_password_sasl_schemes_are_preserved() {
             shorthand
         );
     }
+}
+
+#[test]
+fn obsolete_configuration_keys_are_rejected() {
+    for input in [
+        "[ui]\nsidebar_width = 24",
+        "[ui]\nnew_mail_bell = false",
+        "[[accounts]]\nname = \"Old\"\nincoming = \"imap\"",
+        "[[accounts]]\nname = \"Old\"\nsource = \"imap\"\nmax_messages = 200",
+        "login_hint = \"\"",
+    ] {
+        assert!(toml::from_str::<Config>(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn example_config_uses_the_current_schema() {
+    assert!(toml::from_str::<Config>(include_str!("../../config.example.toml")).is_ok());
 }

@@ -404,16 +404,12 @@ fn reply_wrapping_covers_pasted_text_unicode_undo_and_unmodified_code() {
 }
 
 #[test]
-fn reply_wrapping_setting_survives_drafts_and_older_drafts_still_load() {
+fn reply_wrapping_setting_survives_drafts() {
     let mut composer = Composer::new();
     composer.reply_wrap = true;
-    let mut saved = serde_json::to_value(&composer).unwrap();
-    let restored: Composer = serde_json::from_value(saved.clone()).unwrap();
+    let saved = serde_json::to_value(&composer).unwrap();
+    let restored: Composer = serde_json::from_value(saved).unwrap();
     assert!(restored.reply_wrap);
-
-    saved.as_object_mut().unwrap().remove("reply_wrap");
-    let legacy: Composer = serde_json::from_value(saved).unwrap();
-    assert!(!legacy.reply_wrap);
 }
 
 #[test]
@@ -976,7 +972,7 @@ fn draft_parser_restores_headers_and_body_without_html() {
         body: "Hello draft 🌎".into(),
         html_body: None,
         attachments: vec![],
-        forwarded_raw: None,
+
         openpgp: None,
         custom_headers: vec![],
         in_reply_to: None,
@@ -1639,4 +1635,16 @@ fn full_pending_undo_history_never_submits_or_loses_a_confirmed_draft() {
     assert_eq!(app.composer.as_ref().unwrap().body, "retain me");
     assert!(app.status.is_error);
     assert_eq!(app.account().unwrap().mail_undo.len(), 32);
+}
+
+#[test]
+fn attachment_reminder_ignores_quoted_and_signature_text() {
+    let mut composer = Composer::new();
+    composer.body = "Here is the attached document.".into();
+    assert!(composer.missing_attachment_reminder());
+    composer.attachment_paths.push(PathBuf::from("document.pdf"));
+    assert!(!composer.missing_attachment_reminder());
+    composer.attachment_paths.clear();
+    composer.body = "Thanks!\n\n> Please see attached\n-- \nAttachment Department".into();
+    assert!(!composer.missing_attachment_reminder());
 }

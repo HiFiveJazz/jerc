@@ -1,0 +1,20 @@
+# Copy to keymap.toml next to config.toml. Restart jerc after changing.
+# Each entry maps a physical key to a built-in key in that context.
+# Defaults remain active unless overridden; aliases are never recursive.
+# Supported modifiers: Ctrl-, Alt-, Shift-; uppercase letters imply Shift.
+# Supported names: Enter, Esc, Tab, Backspace, Space, Up, Down, Left,
+# Right, PageUp, PageDown, Home, End, Delete. Esc is reserved.
+# Text-entry modes and confirmation dialogs do not use aliases.
+
+[mail]
+# "Alt-g" = "F"        # server search
+# "x" = "d"            # delete with confirmation
+
+[reader]
+# "Ctrl-f" = "PageDown"
+
+[compose_normal]
+# "Ctrl-f" = "PageDown"
+
+[compose_review]
+# "Alt-f" = "Alt-t"   # schedule email

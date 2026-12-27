@@ -216,7 +216,6 @@ fn offline_outbox_notice_clears_only_after_confirmed_send() {
         custom_headers: vec![],
         in_reply_to: None,
         references: vec![],
-        forwarded_raw: None,
         openpgp: None,
     };
     let entry = QueuedSend::new(message, None, None, None).unwrap();
@@ -285,7 +284,6 @@ fn completed_journal_checkpoint_retry_preserves_unresolved_work_and_never_posts(
                 custom_headers: vec![],
                 in_reply_to: None,
                 references: vec![],
-                forwarded_raw: None,
                 openpgp: None,
             },
             None,
@@ -649,7 +647,6 @@ fn dismissing_uncertain_outbox_preserves_recovery_copy() {
         custom_headers: vec![],
         in_reply_to: None,
         references: vec![],
-        forwarded_raw: None,
         openpgp: None,
     };
     let mut entry = QueuedSend::new(message, None, None, None).unwrap();

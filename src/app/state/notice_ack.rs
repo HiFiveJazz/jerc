@@ -10,10 +10,6 @@ use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 1;
 const MAX_FILE_BYTES: u64 = 160 * 1024;
-// Older writers checked the number of keys but not the serialized size.
-// Accept bounded, structurally valid legacy files so maintenance can compact
-// them; new writes must always fit the original 160 KiB budget.
-const MAX_LEGACY_FILE_BYTES: u64 = 384 * 1024;
 const MAX_KEYS: usize = 2048;
 
 #[derive(Debug)]
@@ -26,7 +22,6 @@ pub(super) struct NoticeAcknowledgments {
 struct FileFormat {
     version: u8,
     keys: Vec<String>,
-    #[serde(default)]
     first_seen: HashMap<String, u64>,
 }
 
@@ -46,14 +41,14 @@ impl NoticeAcknowledgments {
         let Some(config_path) = config_path else {
             return (None, HashSet::new(), HashMap::new());
         };
-        let Some(root) = dirs::cache_dir() else {
+        let Some(root) = crate::paths::cache_dir() else {
             return (None, HashSet::new(), HashMap::new());
         };
         // Distinguish independent configurations. No account names, subjects,
         // mailbox names or message UIDs are written to the acknowledgment file.
         let filename = format!("{}.json", key_digest(&config_path.to_string_lossy()));
         let mut store = Self {
-            path: root.join("jerc").join("notice-ack").join(filename),
+            path: root.join("notice-ack").join(filename),
             readable: true,
         };
         match store.read_state() {
@@ -79,14 +74,14 @@ impl NoticeAcknowledgments {
             }
             Err(error) => return Err(error),
         };
-        if !metadata.file_type().is_file() || metadata.len() > MAX_LEGACY_FILE_BYTES {
+        if !metadata.file_type().is_file() || metadata.len() > MAX_FILE_BYTES {
             return Err(std::io::Error::other("invalid notice acknowledgment file"));
         }
         let mut bytes = Vec::new();
         File::open(&self.path)?
-            .take(MAX_LEGACY_FILE_BYTES + 1)
+            .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_LEGACY_FILE_BYTES {
+        if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(std::io::Error::other(
                 "notice acknowledgment file too large",
             ));

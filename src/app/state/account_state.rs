@@ -637,10 +637,16 @@ impl AccountState {
             return None;
         }
         let folder = self.mailboxes.iter().find(|m| m.name == mailbox)?;
-        if !matches!(folder.role, MailboxRole::Inbox | MailboxRole::Archive | MailboxRole::Other) {
+        if !matches!(
+            folder.role,
+            MailboxRole::Inbox | MailboxRole::Archive | MailboxRole::Other
+        ) {
             return None;
         }
-        self.from.parse::<lettre::message::Mailbox>().ok().map(|m| m.email.to_string())
+        self.from
+            .parse::<lettre::message::Mailbox>()
+            .ok()
+            .map(|m| m.email.to_string())
     }
 
     pub(super) fn learn_autocrypt_page(&self, mailbox: &str, page: &mut crate::model::MessagePage) {
@@ -650,13 +656,22 @@ impl AccountState {
             // Advertisements are transient worker inputs, not mailbox cache data.
             if message.autocrypt_header.is_some()
                 && let Some(header) = message.autocrypt_header.take()
-                && identity.is_some() && headers.len() < 32 {
+                && identity.is_some()
+                && headers.len() < 32
+            {
                 headers.push(header);
             }
         }
         let Some(identity) = identity else { return };
         for batch in headers.chunks(4) {
-            if self.worker.post(ActionKind::LearnAutocrypt { identity: identity.clone(), headers: batch.to_vec() }).is_err() {
+            if self
+                .worker
+                .post(ActionKind::LearnAutocrypt {
+                    identity: identity.clone(),
+                    headers: batch.to_vec(),
+                })
+                .is_err()
+            {
                 break; // Discovery is opportunistic when the bounded queue fills.
             }
         }
@@ -709,7 +724,12 @@ impl AccountState {
     /// Queue only nearby, missing preview bodies. A superseding window is
     /// coalesced by the background worker; the foreground always wins.
     pub(super) fn prefetch_near_cursor(&mut self, direction: isize) {
-        if self.current_mailbox.as_deref().and_then(|m| self.autocrypt_identity(m)).is_some() {
+        if self
+            .current_mailbox
+            .as_deref()
+            .and_then(|m| self.autocrypt_identity(m))
+            .is_some()
+        {
             return;
         }
         let visible = self.visible_message_indices_shared();

@@ -38,7 +38,7 @@ pub(super) enum UndoState {
 }
 
 impl MailUndo {
-    fn is_pending(&self) -> bool {
+    pub(super) fn is_pending(&self) -> bool {
         matches!(
             self,
             Self::Send { .. }
@@ -866,8 +866,7 @@ pub(super) fn checkpoint_path(config: &Config) -> Option<PathBuf> {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     Some(
-        dirs::data_local_dir()?
-            .join("jerc")
+        crate::paths::data_dir()?
             .join("undo")
             .join(format!("{key}.json")),
     )

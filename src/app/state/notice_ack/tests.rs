@@ -28,30 +28,7 @@ fn corrupt_acknowledgments_cannot_hide_notices() {
     let store = NoticeAcknowledgments::for_test(path);
     assert!(store.read().is_err());
 }
-#[test]
-fn legacy_ack_file_without_timestamps_is_still_accepted() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old.json");
-    let id = key_digest("connection:Burner:1");
-    std::fs::write(&path, format!(r#"{{"version":1,"keys":["{id}"]}}"#)).unwrap();
-    let (keys, first_seen) = NoticeAcknowledgments::for_test(path.clone())
-        .read_state()
-        .unwrap();
-    assert!(keys.contains(&id));
-    assert!(first_seen.is_empty());
-    let mut now = HashMap::new();
-    now.insert(id.clone(), 123456);
-    NoticeAcknowledgments::for_test(path)
-        .save_state(&keys, &now)
-        .unwrap();
-    assert_eq!(
-        now,
-        NoticeAcknowledgments::for_test(dir.path().join("old.json"))
-            .read_state()
-            .unwrap()
-            .1
-    );
-}
+
 #[test]
 fn oversized_acknowledgment_save_preserves_previous_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -74,34 +51,23 @@ fn oversized_acknowledgment_save_preserves_previous_file() {
 }
 
 #[test]
-fn valid_oversized_legacy_file_can_be_compacted() {
+fn oversized_acknowledgment_file_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ack.json");
     let keys: Vec<_> = (0..MAX_KEYS)
-        .map(|index| key_digest(&format!("legacy:{index}")))
+        .map(|index| key_digest(&format!("notice:{index}")))
         .collect();
     let first_seen = keys
         .iter()
         .map(|key| (key.clone(), 1_797_600_000_000))
         .collect();
-    let file = FileFormat {
+    let bytes = serde_json::to_vec(&FileFormat {
         version: VERSION,
-        keys: keys.clone(),
+        keys,
         first_seen,
-    };
-    let bytes = serde_json::to_vec(&file).unwrap();
+    })
+    .unwrap();
     assert!(bytes.len() as u64 > MAX_FILE_BYTES);
-    assert!((bytes.len() as u64) <= MAX_LEGACY_FILE_BYTES);
     fs::write(&path, bytes).unwrap();
-
-    let store = NoticeAcknowledgments::for_test(path.clone());
-    let (loaded, seen) = store.read_state().unwrap();
-    assert_eq!(loaded.len(), MAX_KEYS);
-    assert_eq!(seen.len(), MAX_KEYS);
-
-    let active = HashSet::from([keys[0].clone()]);
-    let timestamps = HashMap::from([(keys[0].clone(), seen[&keys[0]])]);
-    store.save_state(&active, &timestamps).unwrap();
-    assert!(fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES);
-    assert_eq!(store.read_state().unwrap(), (active, timestamps));
+    assert!(NoticeAcknowledgments::for_test(path).read_state().is_err());
 }

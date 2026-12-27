@@ -280,8 +280,27 @@ impl App {
                 let pending = self.pending_compose.take().expect("matching source");
                 match result {
                     Ok(prepared) => {
+                        let signature = self.accounts.get(pending.account)
+                            .and_then(|account| account.mailbox_signatures.get(&pending.mailbox)
+                                .map(String::as_str).or(account.signature.as_deref()))
+                            .filter(|signature| !signature.trim().is_empty()).map(str::to_owned);
                         if let Some(composer) = self.composer.as_mut() {
                             Self::merge_prepared_compose(composer, *prepared, &pending);
+                            if let Some(signature) = signature {
+                                let delimiter = format!("\n\n-- \n{signature}\n");
+                                let offset = composer.body.lines().scan(0usize, |position, line| {
+                                    let start = *position;
+                                    *position += line.len() + 1;
+                                    Some((start, line))
+                                }).find(|(_, line)| line.starts_with("On ") && line.ends_with(" wrote:")
+                                    || line.starts_with(crate::outgoing::FORWARD_SEPARATOR))
+                                    .map_or(composer.body.len(), |(offset, _)| offset);
+                                let cursor_offset = composer.body[..offset].chars().count();
+                                composer.body.insert_str(offset, &delimiter);
+                                if composer.field == ComposeField::Body && composer.cursor > cursor_offset {
+                                    composer.cursor += delimiter.chars().count();
+                                }
+                            }
                         }
                         self.resumed_draft_account = None;
                         self.status = StatusLine::info("original MIME ready; editor preserved");

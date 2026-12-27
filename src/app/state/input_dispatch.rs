@@ -4,6 +4,55 @@ use super::*;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.scheduled_view.is_some() {
+            self.handle_scheduled_key(key);
+            return;
+        }
+        if self.global_view.is_some() {
+            self.handle_global_key(key);
+            return;
+        }
+        if let Some((owner, _)) = self.mailbox_edit_request {
+            if self.accounts.get(owner).is_some_and(|account| account.worker.has_unacknowledged_writes()) {
+                self.status = StatusLine::info("Waiting for mailbox change acknowledgement");
+                return;
+            }
+            self.mailbox_edit_request = None;
+            if let Some(account) = self.accounts.get_mut(owner) {
+                account.abandon_mailbox_list();
+                let _ = account.request_mailbox_list();
+            }
+            self.status = StatusLine::error("Mailbox change unconfirmed; check refreshed server list before retrying");
+            return;
+        }
+        if self.mailbox_edit_input.is_some() {
+            self.handle_mailbox_edit_key(key);
+            return;
+        }
+        if self.schedule_input.is_some() {
+            self.handle_schedule_key(key);
+            return;
+        }
+        // Never translate text typed into a search, compose field or modal.
+        let context = if self.crypto_prompt.is_some() || self.flag_picker.is_some()
+            || self.patch_dialog.is_some() || self.setup.is_some() || self.contacts_modal.is_some()
+            || self.draft_resume_prompt_open() || self.manual_review_visible || self.show_startup_warnings
+            || self.attachment_picker_visible || self.remove_account_confirmation.is_some()
+            || self.confirmation.is_some() || self.theme_picker_visible || self.help_visible
+            || self.detach_confirmation.is_some() || self.text_mouse_menu.is_some()
+            || self.account().is_some_and(|account| account.search_editing)
+        {
+            ""
+        } else if let Some(composer) = &self.composer {
+            if composer.sending || composer.exit_prompt || composer.help_visible
+                || composer.attachment_manager_open || composer.file_picker.is_some()
+                || composer.advanced_headers_open
+            { "" }
+            else if composer.confirm_send { "compose_review" }
+            else if composer.mode == ComposeMode::Normal { "compose_normal" }
+            else { "" }
+        } else if self.message_open { "reader" } else { "mail" };
+        let key = self.keymap.translate(context, key);
         if self.crypto_prompt.is_some() {
             self.handle_crypto_key(key);
             return;
@@ -12,8 +61,11 @@ impl App {
             && matches!(key.code, KeyCode::Char('v' | 'w'))
             && self.crypto_shortcut_available()
         {
-            if key.code == KeyCode::Char('v') { self.open_crypto_prompt(); }
-            else { self.lookup_crypto_recipients(); }
+            if key.code == KeyCode::Char('v') {
+                self.open_crypto_prompt();
+            } else {
+                self.lookup_crypto_recipients();
+            }
             return;
         }
 
@@ -184,6 +236,18 @@ impl App {
         }
         if self.account().is_some_and(|account| account.search_editing) {
             self.handle_search_key(key);
+            return;
+        }
+        if !self.message_open && key.modifiers == KeyModifiers::ALT {
+            match key.code {
+                KeyCode::Char('f') => { self.open_global_view(false); return; }
+                KeyCode::Char('i') => { self.open_global_view(true); return; }
+                KeyCode::Char('y') => { self.open_scheduled_view(); return; }
+                _ => {}
+            }
+        }
+        if !self.message_open && key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char('m') {
+            self.mailbox_edit_input = Some(String::new());
             return;
         }
         // Alt-d removes the currently selected *local account*, never a remote

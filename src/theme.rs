@@ -115,7 +115,7 @@ struct ThemeSpec {
     border: Option<String>,
     selected_fg: Option<String>,
     selected_bg: Option<String>,
-    visual_selection_bg: Option<String>,
+    visual_selection_bg: String,
 }
 
 const BUILTIN_THEMES: &[(&str, &str)] = &[
@@ -212,10 +212,7 @@ fn parse_theme(json: &str, fallback_id: &str) -> Result<Theme> {
             .unwrap_or_else(|| spec.primary.as_deref().unwrap_or("#7aa2f7")),
     )?;
 
-    let visual_selection_bg = match spec.visual_selection_bg.as_deref() {
-        Some(value) => parse_color(value)?,
-        None => derive_visual_selection_bg(background, surface, primary),
-    };
+    let visual_selection_bg = parse_color(&spec.visual_selection_bg)?;
 
     Ok(Theme {
         id,
@@ -235,21 +232,6 @@ fn parse_theme(json: &str, fallback_id: &str) -> Result<Theme> {
         popup_bg: surface,
         status_bg: background,
     })
-}
-
-// Older custom themes need no migration. Blend their base with a small
-// amount of accent, retaining a dark or light palette as appropriate.
-fn derive_visual_selection_bg(background: Color, surface: Color, accent: Color) -> Color {
-    let (r, g, b) = match (background, surface) {
-        (Color::Rgb(r, g, b), _) | (_, Color::Rgb(r, g, b)) => (r, g, b),
-        _ => (26, 27, 38),
-    };
-    let (ar, ag, ab) = match accent {
-        Color::Rgb(r, g, b) => (r, g, b),
-        _ => (122, 162, 247),
-    };
-    let blend = |base: u8, tint: u8| ((u16::from(base) * 3 + u16::from(tint)) / 4) as u8;
-    Color::Rgb(blend(r, ar), blend(g, ag), blend(b, ab))
 }
 
 fn parse_color(value: &str) -> Result<Color> {
@@ -305,9 +287,8 @@ pub fn theme_index(themes: &[Theme], name: &str) -> usize {
 
 #[must_use]
 pub fn theme_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("jerc")
+    crate::paths::config_dir()
+        .unwrap_or_else(|| PathBuf::from(".").join("jerc"))
         .join("themes")
 }
 

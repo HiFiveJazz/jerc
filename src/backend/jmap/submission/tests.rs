@@ -13,7 +13,6 @@ fn outgoing() -> OutgoingMessage {
         custom_headers: Vec::new(),
         in_reply_to: None,
         references: Vec::new(),
-        forwarded_raw: None,
         openpgp: None,
     }
 }

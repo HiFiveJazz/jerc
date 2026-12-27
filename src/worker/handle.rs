@@ -282,25 +282,42 @@ impl WorkerHandle {
             } else {
                 self.sender.try_send(action)?;
             }
-        } else if matches!(&action.kind, ActionKind::LearnAutocrypt { .. }
-            | ActionKind::AutocryptVerify { .. } | ActionKind::AutocryptWkd { .. }) {
-            if self.crypto_stop.load(Ordering::Acquire) { return Err(TrySendError::Disconnected(action)); }
+        } else if matches!(
+            &action.kind,
+            ActionKind::LearnAutocrypt { .. }
+                | ActionKind::AutocryptVerify { .. }
+                | ActionKind::AutocryptWkd { .. }
+        ) {
+            if self.crypto_stop.load(Ordering::Acquire) {
+                return Err(TrySendError::Disconnected(action));
+            }
             let mut queue = self.crypto_sender.lock().expect("crypto queue lock");
             if queue.is_none() {
                 let (tx, rx) = sync_channel::<Action>(16);
                 let stop = Arc::clone(&self.crypto_stop);
                 let events = self.crypto_events.clone();
                 let account = self.selected_idle_account;
-                let spawned = thread::Builder::new().name(format!("mail-crypto-{account}")).spawn(move || {
-                    while let Ok(request) = rx.recv() {
-                        if stop.load(Ordering::Acquire) { break; }
-                        if let Some(kind) = super::helpers::crypto_action(&request.kind)
-                            && !stop.load(Ordering::Acquire) {
-                            let _ = events.try_send(RuntimeEvent::Worker(WorkerEvent { account, request_id: request.id, kind }));
+                let spawned = thread::Builder::new()
+                    .name(format!("mail-crypto-{account}"))
+                    .spawn(move || {
+                        while let Ok(request) = rx.recv() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Some(kind) = super::helpers::crypto_action(&request.kind)
+                                && !stop.load(Ordering::Acquire)
+                            {
+                                let _ = events.try_send(RuntimeEvent::Worker(WorkerEvent {
+                                    account,
+                                    request_id: request.id,
+                                    kind,
+                                }));
+                            }
                         }
-                    }
-                });
-                if spawned.is_err() { return Err(TrySendError::Disconnected(action)); }
+                    });
+                if spawned.is_err() {
+                    return Err(TrySendError::Disconnected(action));
+                }
                 *queue = Some(tx);
             }
             queue.as_ref().expect("crypto queue").try_send(action)?;
@@ -361,7 +378,9 @@ impl WorkerHandle {
     /// is outstanding. Read-only fetches and prefetches can be abandoned.
     pub fn detach_for_exit(&mut self) {
         self.crypto_stop.store(true, Ordering::Release);
-        if let Ok(queue) = self.crypto_sender.get_mut() { drop(queue.take()); }
+        if let Ok(queue) = self.crypto_sender.get_mut() {
+            drop(queue.take());
+        }
         self.idle_stop.store(true, Ordering::Relaxed);
         if let Some(target) = &self.selected_idle {
             target.stop();
@@ -398,7 +417,9 @@ impl WorkerHandle {
 
     pub fn retire_for_reload(&mut self) {
         self.crypto_stop.store(true, Ordering::Release);
-        if let Ok(queue) = self.crypto_sender.get_mut() { drop(queue.take()); }
+        if let Ok(queue) = self.crypto_sender.get_mut() {
+            drop(queue.take());
+        }
         // Callers must defer reload while any write's completion is unknown.
         assert!(
             !self.has_unacknowledged_writes(),
@@ -468,7 +489,9 @@ impl WorkerHandle {
 
     pub fn shutdown(&mut self) {
         self.crypto_stop.store(true, Ordering::Release);
-        if let Ok(queue) = self.crypto_sender.get_mut() { drop(queue.take()); }
+        if let Ok(queue) = self.crypto_sender.get_mut() {
+            drop(queue.take());
+        }
         let Some(join) = self.join.take() else {
             return;
         };

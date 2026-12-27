@@ -3,10 +3,9 @@
 use super::*;
 use crate::model::MessageFlags;
 
-const SHARDED_VERSION: u8 = 2;
-// Keep the v3 manifest envelope so older builds retain the deferred Seen
-// journal. Older readers reject the unknown flag-* shard and discard only
-// that folder's disposable display cache; newer readers accept v1/v2/v3.
+const NAVIGATION_VERSION: u8 = 3;
+// The manifest also contains deferred Seen operations. Its schema is unchanged.
+// Old display shards with incompatible identities/headers are rejected individually.
 const INDEX_VERSION: u8 = 3;
 // Bound startup file opens and reclaim superseded inline body data.
 pub(super) const MAX_PAGE_REVISIONS: usize = 16;
@@ -95,13 +94,8 @@ struct PendingAppend {
 #[derive(Deserialize)]
 struct DiskIndex {
     version: u8,
-    #[serde(default)]
-    snapshot: Option<Snapshot>, // version one
-    #[serde(default)]
     mailboxes: Vec<Mailbox>,
-    #[serde(default)]
     deferred_seen: Vec<DeferredSeen>,
-    #[serde(default)]
     folders: HashMap<String, Shard>,
 }
 
@@ -398,9 +392,8 @@ fn load_folder(dir: &Path, name: &str, shard: &Shard) -> Option<CachedMailbox> {
 }
 
 pub(super) fn load(path: &Path) -> Option<(Snapshot, IndexCheckpoint)> {
-    // Existing version-two indexes have a lock file. A read lock prevents
-    // the manifest's referenced shards being retired during startup loading.
-    // Version-one caches do not have a lock and still load normally.
+    // A read lock prevents the manifest's referenced shards being retired
+    // during startup loading.
     let _guard = match fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -414,86 +407,68 @@ pub(super) fn load(path: &Path) -> Option<(Snapshot, IndexCheckpoint)> {
         Err(_) => return None,
     };
     let disk: DiskIndex = read_json(path, MAX_CACHE_BYTES)?;
-    let (mut snapshot, mut checkpoint) = match disk.version {
-        VERSION => {
-            let mut snapshot = disk.snapshot?;
-            if snapshot.folders.len() > MAX_FOLDERS {
-                return None;
-            }
-            snapshot.folders.retain(|_, folder| usable_folder(folder));
-            let checkpoint = IndexCheckpoint {
-                metadata_dirty: true,
-                navigation_dirty: true,
-                folders_dirty: snapshot.folders.keys().cloned().collect(),
-                ..Default::default()
+    if disk.version != INDEX_VERSION {
+        return None;
+    }
+    let (mut snapshot, mut checkpoint) = {
+        if disk.folders.len() > MAX_FOLDERS {
+            return None;
+        }
+        let nav_path = navigation_path(path);
+        let manifest_bytes = fs::metadata(path).ok()?.len();
+        let nav_bytes = fs::symlink_metadata(&nav_path)
+            .ok()
+            .filter(|m| m.file_type().is_file() && m.len() <= MAX_CACHE_BYTES)
+            .map_or(0, |m| m.len());
+        let index_bytes = disk.folders.values().fold(manifest_bytes, |sum, shard| {
+            sum.saturating_add(shard.total_bytes())
+        });
+        if index_bytes > MAX_CACHE_BYTES {
+            return None;
+        }
+        let mut folders = HashMap::new();
+        let mut committed = disk.folders;
+        let original_count = committed.len();
+        let dir = shard_dir(path);
+        committed.retain(|name, shard| {
+            let Some(folder) = load_folder(&dir, name, shard) else {
+                return false;
             };
-            (snapshot, checkpoint)
-        }
-        SHARDED_VERSION | INDEX_VERSION => {
-            if disk.folders.len() > MAX_FOLDERS {
-                return None;
-            }
-            let nav_path = navigation_path(path);
-            let manifest_bytes = fs::metadata(path).ok()?.len();
-            let nav_bytes = fs::symlink_metadata(&nav_path)
-                .ok()
-                .filter(|m| m.file_type().is_file() && m.len() <= MAX_CACHE_BYTES)
-                .map_or(0, |m| m.len());
-            let index_bytes = disk.folders.values().fold(manifest_bytes, |sum, shard| {
-                sum.saturating_add(shard.total_bytes())
-            });
-            if index_bytes > MAX_CACHE_BYTES {
-                return None;
-            }
-            let mut folders = HashMap::new();
-            let mut committed = disk.folders;
-            let original_count = committed.len();
-            let dir = shard_dir(path);
-            committed.retain(|name, shard| {
-                if disk.version == SHARDED_VERSION && !shard.pages.is_empty() {
-                    return false;
+            folders.insert(name.clone(), folder);
+            true
+        });
+        // A bad or oversized optional navigation file cannot invalidate
+        // the mailbox data. It will be repaired by the next checkpoint.
+        let mut navigation_dirty = false;
+        if index_bytes.saturating_add(nav_bytes) <= MAX_CACHE_BYTES
+            && let Some(nav) = read_json::<NavigationFile>(&nav_path, MAX_CACHE_BYTES - index_bytes)
+            && nav.version == NAVIGATION_VERSION
+            && nav.folders.len() <= MAX_FOLDERS
+        {
+            for (name, position) in nav.folders {
+                if let Some(folder) = folders.get_mut(&name) {
+                    restore_position(folder, &position);
                 }
-                let Some(folder) = load_folder(&dir, name, shard) else {
-                    return false;
-                };
-                folders.insert(name.clone(), folder);
-                true
-            });
-            // A bad or oversized optional navigation file cannot invalidate
-            // the mailbox data. It will be repaired by the next checkpoint.
-            let mut navigation_dirty = false;
-            if index_bytes.saturating_add(nav_bytes) <= MAX_CACHE_BYTES
-                && let Some(nav) =
-                    read_json::<NavigationFile>(&nav_path, MAX_CACHE_BYTES - index_bytes)
-                && nav.version == SHARDED_VERSION
-                && nav.folders.len() <= MAX_FOLDERS
-            {
-                for (name, position) in nav.folders {
-                    if let Some(folder) = folders.get_mut(&name) {
-                        restore_position(folder, &position);
-                    }
-                }
-            } else if nav_path.exists() {
-                navigation_dirty = true;
             }
-            (
-                Snapshot {
-                    mailboxes: disk.mailboxes,
-                    folders,
-                    deferred_seen: disk.deferred_seen,
-                    deferred_mutations: Vec::new(),
-                },
-                IndexCheckpoint {
-                    metadata_dirty: original_count != committed.len(),
-                    navigation_dirty,
-                    committed,
-                    manifest_bytes,
-                    nav_bytes,
-                    ..Default::default()
-                },
-            )
+        } else if nav_path.exists() {
+            navigation_dirty = true;
         }
-        _ => return None,
+        (
+            Snapshot {
+                mailboxes: disk.mailboxes,
+                folders,
+                deferred_seen: disk.deferred_seen,
+                deferred_mutations: Vec::new(),
+            },
+            IndexCheckpoint {
+                metadata_dirty: original_count != committed.len(),
+                navigation_dirty,
+                committed,
+                manifest_bytes,
+                nav_bytes,
+                ..Default::default()
+            },
+        )
     };
     let old_count = snapshot.deferred_seen.len();
     snapshot
@@ -680,7 +655,7 @@ impl IndexCheckpoint {
         // An account reload or second process can have committed after this
         // writer loaded its snapshot. Never reuse references to retired files.
         let current = read_json::<DiskIndex>(path, MAX_CACHE_BYTES)
-            .filter(|disk| matches!(disk.version, SHARDED_VERSION | INDEX_VERSION))
+            .filter(|disk| disk.version == INDEX_VERSION)
             .map(|disk| disk.folders)
             .unwrap_or_default();
         if self.metadata_dirty || !self.folders_dirty.is_empty() {
@@ -745,7 +720,7 @@ impl IndexCheckpoint {
             let (tmp, bytes) = stage_json(
                 &nav_path,
                 &NavigationFile {
-                    version: SHARDED_VERSION,
+                    version: NAVIGATION_VERSION,
                     folders: positions,
                 },
             )?;

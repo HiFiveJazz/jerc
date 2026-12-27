@@ -6,7 +6,10 @@ const CAROL: &str = "carol@example.org";
 const HIDDEN: &str = "hidden@example.org";
 
 fn dummy_public() -> Vec<u8> {
-    [6, 13, 2, 14, 2].into_iter().flat_map(|tag| [0xc0 | tag, 1, 42]).collect()
+    [6, 13, 2, 14, 2]
+        .into_iter()
+        .flat_map(|tag| [0xc0 | tag, 1, 42])
+        .collect()
 }
 
 #[test]
@@ -22,17 +25,33 @@ fn gossip_only_from_decrypted_headers_for_visible_recipients() {
     inner.extend_from_slice(b"Content-Type: text/plain\r\n\r\n");
     inner.extend(gossip_header(ALICE, &dummy_public()));
     let ads = unique_gossip(&inner, &visible);
-    assert_eq!(ads.iter().map(|(addr, _)| addr.as_str()).collect::<Vec<_>>(), [BOB, CAROL]);
+    assert_eq!(
+        ads.iter()
+            .map(|(addr, _)| addr.as_str())
+            .collect::<Vec<_>>(),
+        [BOB, CAROL]
+    );
     let mut duplicate = gossip_header(BOB, &dummy_public());
     duplicate.extend(inner);
-    assert_eq!(unique_gossip(&duplicate, &visible).iter().map(|(addr, _)| addr.as_str()).collect::<Vec<_>>(), [CAROL]);
+    assert_eq!(
+        unique_gossip(&duplicate, &visible)
+            .iter()
+            .map(|(addr, _)| addr.as_str())
+            .collect::<Vec<_>>(),
+        [CAROL]
+    );
 }
 
 #[test]
 fn gossip_required_reply_and_verified_key_precedence() {
     let config = OpenPgpConfig {
-        mode: crate::openpgp::EncryptionMode::Automatic, self_key: String::new(),
-        prefer_encrypt: true, recipients: BTreeMap::new(), sign: true, snapshot: None,
+        mode: crate::openpgp::EncryptionMode::Automatic,
+        self_key: String::new(),
+        prefer_encrypt: true,
+        recipients: BTreeMap::new(),
+        sign: true,
+        hide_recipient_ids: true,
+        snapshot: None,
     };
     let mut state = State::default();
     let mut peer = Peer {
@@ -40,13 +59,29 @@ fn gossip_required_reply_and_verified_key_precedence() {
         ..Peer::default()
     };
     state.peers.insert(BOB.into(), peer.clone());
-    assert!(!plan_for(&config, &state, ALICE, &[BOB.into()]).unwrap().encrypted());
+    assert!(
+        !plan_for(&config, &state, ALICE, &[BOB.into()])
+            .unwrap()
+            .encrypted()
+    );
     let mut required = config.clone();
     required.require_encryption();
-    assert_eq!(plan_for(&required, &state, ALICE, &[BOB.into()]).unwrap().keys.unwrap()[BOB], "A".repeat(40));
+    assert_eq!(
+        plan_for(&required, &state, ALICE, &[BOB.into()])
+            .unwrap()
+            .keys
+            .unwrap()[BOB],
+        "A".repeat(40)
+    );
     peer.verified = Some("B".repeat(40));
     state.peers.insert(BOB.into(), peer.clone());
-    assert_eq!(plan_for(&config, &state, ALICE, &[BOB.into()]).unwrap().keys.unwrap()[BOB], "B".repeat(40));
+    assert_eq!(
+        plan_for(&config, &state, ALICE, &[BOB.into()])
+            .unwrap()
+            .keys
+            .unwrap()[BOB],
+        "B".repeat(40)
+    );
     peer.conflict = true;
     state.peers.insert(BOB.into(), peer);
     assert!(plan_for(&config, &state, ALICE, &[BOB.into()]).is_err());
@@ -55,12 +90,27 @@ fn gossip_required_reply_and_verified_key_precedence() {
 #[test]
 fn wkd_lookup_requires_encryption_and_never_downgrades_for_bcc() {
     let config = OpenPgpConfig {
-        mode: crate::openpgp::EncryptionMode::Automatic, self_key: String::new(),
-        prefer_encrypt: false, recipients: BTreeMap::new(), sign: true, snapshot: None,
+        mode: crate::openpgp::EncryptionMode::Automatic,
+        self_key: String::new(),
+        prefer_encrypt: false,
+        recipients: BTreeMap::new(),
+        sign: true,
+        hide_recipient_ids: true,
+        snapshot: None,
     };
     let mut state = State::default();
-    state.peers.insert(BOB.into(), Peer { wkd: Some(Candidate::new("B".repeat(40), 1, &dummy_public())), ..Peer::default() });
-    assert!(plan_for(&config, &state, ALICE, &[BOB.into()]).unwrap().encrypted());
+    state.peers.insert(
+        BOB.into(),
+        Peer {
+            wkd: Some(Candidate::new("B".repeat(40), 1, &dummy_public())),
+            ..Peer::default()
+        },
+    );
+    assert!(
+        plan_for(&config, &state, ALICE, &[BOB.into()])
+            .unwrap()
+            .encrypted()
+    );
     assert!(plan_for(&config, &state, ALICE, &[BOB.into(), HIDDEN.into()]).is_err());
 }
 

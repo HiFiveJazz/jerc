@@ -5,10 +5,12 @@ const ALICE: &str = "alice@example.org";
 fn test_armor() -> String {
     // structurally valid framing, not valid encrypted data
     let bytes = [
-        0xc3, 13, 4, 9, 3, 8, 0, 0, 0, 0, 0, 0, 0, 0, 96,
-        0xd2, 2, 1, 42,
+        0xc3, 13, 4, 9, 3, 8, 0, 0, 0, 0, 0, 0, 0, 0, 96, 0xd2, 2, 1, 42,
     ];
-    format!("{MESSAGE_BEGIN}\n\n{}\n{MESSAGE_END}\n", STANDARD.encode(bytes))
+    format!(
+        "{MESSAGE_BEGIN}\n\n{}\n{MESSAGE_END}\n",
+        STANDARD.encode(bytes)
+    )
 }
 
 #[test]
@@ -16,16 +18,29 @@ fn setup_code_has_nine_groups_of_four_digits() {
     let code = setup_code().unwrap();
     assert_eq!(code.len(), 44);
     assert_eq!(code.split('-').count(), 9);
-    assert!(code.split('-').all(|part| part.len() == 4 && part.bytes().all(|b| b.is_ascii_digit())));
+    assert!(
+        code.split('-')
+            .all(|part| part.len() == 4 && part.bytes().all(|b| b.is_ascii_digit()))
+    );
     assert_ne!(code, setup_code().unwrap());
 }
 
 #[test]
 fn setup_requires_symmetric_integrity_protected_packets() {
     assert!(symmetric_only(&test_armor()).is_ok());
-    let public_key = format!("{MESSAGE_BEGIN}\n\n{}\n{MESSAGE_END}", STANDARD.encode([0xc1, 1, 1, 0xd2, 2, 1, 42]));
+    let public_key = format!(
+        "{MESSAGE_BEGIN}\n\n{}\n{MESSAGE_END}",
+        STANDARD.encode([0xc1, 1, 1, 0xd2, 2, 1, 42])
+    );
     assert!(symmetric_only(&public_key).is_err());
-    assert!(armor_block(test_armor().replace(MESSAGE_END, "").as_bytes(), MESSAGE_BEGIN, MESSAGE_END).is_err());
+    assert!(
+        armor_block(
+            test_armor().replace(MESSAGE_END, "").as_bytes(),
+            MESSAGE_BEGIN,
+            MESSAGE_END
+        )
+        .is_err()
+    );
     assert!(packets(&[0xd2, 224, 1, 1, 42]).is_some()); // partial length
     assert!(packets(&[0xd2, 255, 255, 255, 255, 255]).is_none());
 }
@@ -33,13 +48,21 @@ fn setup_requires_symmetric_integrity_protected_packets() {
 #[test]
 fn standard_setup_mime_is_self_addressed_and_rejects_tampering() {
     let message = setup_message(ALICE, test_armor().as_bytes());
-    let wire = crate::outgoing::build_outgoing(&message, ALICE).unwrap().formatted();
+    let wire = crate::outgoing::build_outgoing(&message, ALICE)
+        .unwrap()
+        .formatted();
     let payload = setup_payload(ALICE, &wire).unwrap();
-    assert!(std::str::from_utf8(&payload).unwrap().starts_with(MESSAGE_BEGIN));
+    assert!(
+        std::str::from_utf8(&payload)
+            .unwrap()
+            .starts_with(MESSAGE_BEGIN)
+    );
     assert!(setup_payload("bob@example.org", &wire).is_err());
     let mut invalid = message.clone();
     invalid.cc = "bob@example.org".into();
-    let wire = crate::outgoing::build_outgoing(&invalid, ALICE).unwrap().formatted();
+    let wire = crate::outgoing::build_outgoing(&invalid, ALICE)
+        .unwrap()
+        .formatted();
     assert!(setup_payload(ALICE, &wire).is_err());
     assert!(setup_payload(ALICE, b"Autocrypt-Setup-Message: v1\r\n\r\nfake").is_err());
 }
@@ -50,7 +73,10 @@ fn setup_code_not_transmitted_or_accepted_as_multiple_lines() {
     let message = setup_message(ALICE, test_armor().as_bytes());
     assert!(message.openpgp.is_none());
     assert!(message.body.contains("separate"));
-    assert_eq!(message.custom_headers, vec![("Autocrypt-Setup-Message".to_owned(), "v1".to_owned())]);
+    assert_eq!(
+        message.custom_headers,
+        vec![("Autocrypt-Setup-Message".to_owned(), "v1".to_owned())]
+    );
 }
 
 // Independent protocol test vector: encrypted example in
@@ -80,7 +106,10 @@ const SPEC_SETUP: &str = concat!(
 fn independent_spec_setup_packet_vector() {
     symmetric_only(SPEC_SETUP).unwrap();
     let wrapped = format!("<html><pre>{SPEC_SETUP}</pre></html>");
-    assert_eq!(armor_block(wrapped.as_bytes(), MESSAGE_BEGIN, MESSAGE_END).unwrap(), SPEC_SETUP.trim_end());
+    assert_eq!(
+        armor_block(wrapped.as_bytes(), MESSAGE_BEGIN, MESSAGE_END).unwrap(),
+        SPEC_SETUP.trim_end()
+    );
 }
 
 #[test]
@@ -89,11 +118,30 @@ fn independent_spec_setup_decryption() {
     let home = tempfile::tempdir().unwrap();
     let mut cmd = gpg();
     cmd.arg("--homedir").arg(home.path()).args([
-        "--no-symkey-cache", "--pinentry-mode", "loopback", "--passphrase-fd", "0", "--decrypt",
+        "--no-symkey-cache",
+        "--pinentry-mode",
+        "loopback",
+        "--passphrase-fd",
+        "0",
+        "--decrypt",
     ]);
-    let input = code_input("1742-0185-6197-1303-7016-8412-3581-4441-0597", SPEC_SETUP.as_bytes()).unwrap();
-    let output = crate::process_safety::run(&mut cmd, Some(&input), SETUP_LIMIT, SETUP_LIMIT, Duration::from_secs(60));
-    let _ = std::process::Command::new("gpgconf").arg("--homedir").arg(home.path()).args(["--kill", "all"]).output();
+    let input = code_input(
+        "1742-0185-6197-1303-7016-8412-3581-4441-0597",
+        SPEC_SETUP.as_bytes(),
+    )
+    .unwrap();
+    let output = crate::process_safety::run(
+        &mut cmd,
+        Some(&input),
+        SETUP_LIMIT,
+        SETUP_LIMIT,
+        Duration::from_secs(60),
+    );
+    let _ = std::process::Command::new("gpgconf")
+        .arg("--homedir")
+        .arg(home.path())
+        .args(["--kill", "all"])
+        .output();
     let output = output.unwrap();
     assert!(output.status.success());
     let secret = armor_block(&output.stdout, KEY_BEGIN, KEY_END).unwrap();

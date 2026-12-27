@@ -348,11 +348,7 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let subject_line = Line::from(spans);
         let subject_cell = if attachment_mark {
             let subtitle = account.bodies.get(&message.id).map_or_else(
-                || {
-                    attachment_subtitle(&crate::mail::visible_attachment_hints(
-                        &message.attachment_names_hint,
-                    ))
-                },
+                || attachment_subtitle(&message.attachment_names_hint),
                 |body| attachment_subtitle(&body.attachment_names),
             );
             Cell::from(Text::from(vec![

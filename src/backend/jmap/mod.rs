@@ -1127,6 +1127,53 @@ impl MailBackend for JmapBackend {
         Ok(())
     }
 
+    fn edit_mailbox(&mut self, edit: &super::MailboxEdit) -> Result<()> {
+        use super::MailboxEdit;
+        self.load_mailboxes()?;
+        let state = self.mailbox_state.clone().context("missing mailbox state")?;
+        let name_ok = |name: &str| !name.trim().is_empty() && name.len() <= 255
+            && !name.contains('/') && !name.chars().any(char::is_control);
+        let mut args = json!({"ifInState": state});
+        let mut expected_id = None;
+        match edit {
+            MailboxEdit::Create(name) => {
+                ensure!(name_ok(name), "enter a valid root mailbox name");
+                args["create"] = json!({"new": {"name": name, "parentId": null}});
+            }
+            MailboxEdit::Rename { old, new } => {
+                ensure!(name_ok(new), "enter a valid new leaf name");
+                let id = self.mailbox_names.get(old).context("mailbox not found")?.clone();
+                ensure!(self.mailboxes.get(&id).is_some_and(|m| m.role == MailboxRole::Other),
+                    "cannot rename a protected mailbox");
+                args["update"] = json!({(id.clone()): {"name": new}});
+                expected_id = Some(id);
+            }
+            MailboxEdit::Delete(name) => {
+                let id = self.mailbox_names.get(name).context("mailbox not found")?.clone();
+                ensure!(self.mailboxes.get(&id).is_some_and(|m| m.role == MailboxRole::Other && m.total == 0),
+                    "only empty, unprotected mailboxes can be deleted");
+                args["destroy"] = json!([id.clone()]);
+                args["onDestroyRemoveEmails"] = json!(false);
+                expected_id = Some(id);
+            }
+        }
+        let response = self.call("Mailbox/set", args);
+        self.mailbox_state = None;
+        self.queries.clear();
+        self.mailbox_names.clear();
+        if let Ok(mut shared) = self.shared.lock() { shared.mailbox_names.clear(); }
+        let response = response?;
+        let success = match edit {
+            MailboxEdit::Create(_) => response["created"]["new"]["id"].as_str().is_some(),
+            MailboxEdit::Rename { .. } => expected_id.as_ref().is_some_and(|id|
+                response["updated"].as_object().is_some_and(|updated| updated.contains_key(id))),
+            MailboxEdit::Delete(_) => expected_id.as_ref().is_some_and(|id|
+                response["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id.as_str())))),
+        };
+        ensure!(success, "JMAP mailbox change rejected or unconfirmed; refresh before retrying");
+        Ok(())
+    }
+
     fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>> {
         self.load_mailboxes()?;
         let mut out = self.named_mailboxes()?;
@@ -2784,11 +2831,15 @@ fn autocrypt_observation(email: &Value) -> Option<String> {
                 raw.push_str(lines.next()?.trim_start());
                 raw.push_str("\r\n");
                 for line in lines {
-                    if !line.starts_with([' ', '\t']) { return None; }
+                    if !line.starts_with([' ', '\t']) {
+                        return None;
+                    }
                     raw.push_str(line);
                     raw.push_str("\r\n");
                 }
-                if raw.len() > 32 * 1024 { return None; }
+                if raw.len() > 32 * 1024 {
+                    return None;
+                }
             }
         }
     }

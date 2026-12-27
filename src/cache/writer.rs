@@ -66,7 +66,7 @@ pub(super) fn run_cache_writer(
     mut stored: Snapshot,
     mut index_dirty: IndexCheckpoint,
 ) {
-    // Migration is local and happens on the writer, not on the UI thread.
+    // Repair dirty current-format checkpoints off the UI thread.
     if index_dirty.is_dirty() {
         let _ = index_dirty.flush(&path, &stored);
     }

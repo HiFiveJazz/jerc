@@ -241,21 +241,20 @@ fn first_run_global_opt_out_is_read_again_on_each_login_attempt() {
 
     // The user can create a config containing only the global opt-out, then
     // retry the same wizard without saving an account or restarting Jerc.
-    for setting in ["login = \"\"\n", "login_hint = \"\"\n"] {
-        fs::write(&path, setting).unwrap();
-        let config = Config::load_or_empty(Some(&path)).unwrap();
-        assert!(config.accounts.is_empty());
-        assert!(config.disable_login_hints);
-        assert!(
-            Config::load_preferences_only(Some(&path))
-                .unwrap()
-                .disable_login_hints
-        );
-        let (provisional, duplicate) = wizard.preview_account_for_login(&path).unwrap();
-        assert!(!duplicate);
-        assert_hint(&provisional, None);
-        assert_eq!(fs::read_to_string(&path).unwrap(), setting);
-    }
+    let setting = "login = \"\"\n";
+    fs::write(&path, setting).unwrap();
+    let config = Config::load_or_empty(Some(&path)).unwrap();
+    assert!(config.accounts.is_empty());
+    assert!(config.disable_login_hints);
+    assert!(
+        Config::load_preferences_only(Some(&path))
+            .unwrap()
+            .disable_login_hints
+    );
+    let (provisional, duplicate) = wizard.preview_account_for_login(&path).unwrap();
+    assert!(!duplicate);
+    assert_hint(&provisional, None);
+    assert_eq!(fs::read_to_string(&path).unwrap(), setting);
 
     // An existing or newly configured account retains the opt-out on login,
     // but the duplicate-name protection remains active.

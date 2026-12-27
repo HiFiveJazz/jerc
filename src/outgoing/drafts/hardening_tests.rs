@@ -28,3 +28,16 @@ fn replacing_local_recovery_is_atomic_and_keeps_private_permissions() {
         );
     }
 }
+
+#[test]
+fn local_draft_rejects_missing_encryption_policy_and_obsolete_attachments() {
+    let draft = Composer::new();
+    let original = serde_json::to_value(&draft).unwrap();
+    let mut missing = original.clone();
+    missing.as_object_mut().unwrap().remove("require_openpgp");
+    assert!(serde_json::from_value::<Composer>(missing).is_err());
+
+    let mut obsolete = original;
+    obsolete["attachments"] = serde_json::json!("old-file.txt");
+    assert!(serde_json::from_value::<Composer>(obsolete).is_err());
+}

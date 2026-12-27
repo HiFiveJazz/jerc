@@ -10,6 +10,7 @@ fn policy() -> OpenPgpConfig {
             ("hidden@example.org".into(), "D".repeat(40)),
         ]),
         sign: true,
+        hide_recipient_ids: true,
         mode: EncryptionMode::Manual,
         prefer_encrypt: false,
         snapshot: None,
@@ -29,7 +30,6 @@ fn message() -> OutgoingMessage {
         custom_headers: Vec::new(),
         in_reply_to: None,
         references: Vec::new(),
-        forwarded_raw: None,
         openpgp: Some(policy()),
     }
 }
@@ -93,15 +93,22 @@ fn splits_mime_and_never_includes_bcc_in_outer_headers() {
 }
 
 #[test]
-fn encryption_policy_survives_queue_serialization_and_old_messages_load() {
+fn encryption_policy_survives_queue_serialization_and_missing_policy_is_rejected() {
     let original = message();
     let json = serde_json::to_value(&original).unwrap();
     let loaded: OutgoingMessage = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(loaded, original);
-    let mut old = json;
-    old.as_object_mut().unwrap().remove("openpgp");
-    let loaded: OutgoingMessage = serde_json::from_value(old).unwrap();
-    assert!(loaded.openpgp.is_none());
+    let mut missing = json;
+    missing.as_object_mut().unwrap().remove("openpgp");
+    assert!(serde_json::from_value::<OutgoingMessage>(missing).is_err());
+    let mut plaintext = original.clone();
+    plaintext.openpgp = None;
+    let json = serde_json::to_value(&plaintext).unwrap();
+    assert!(json["openpgp"].is_null());
+    assert_eq!(
+        serde_json::from_value::<OutgoingMessage>(json).unwrap(),
+        plaintext
+    );
     assert!(crate::outgoing::build_draft(&original, &original.from).is_err());
 }
 
@@ -197,6 +204,7 @@ fn real_gpg_signed_encrypted_round_trip() {
             ("hidden@example.org".into(), hidden),
         ]),
         sign: true,
+        hide_recipient_ids: true,
         mode: EncryptionMode::Manual,
         prefer_encrypt: false,
         snapshot: None,
@@ -278,13 +286,42 @@ fn signature_status_uses_primary_fingerprint_and_never_claims_identity() {
     let status = format!("[GNUPG:] VALIDSIG {sub} 2024-01-01 1 0 4 0 22 10 00 {primary}");
     assert_eq!(signature_from_status(&status), Signature::Valid(primary));
     assert_eq!(signature_from_status(""), Signature::Unsigned);
-    assert_eq!(signature_from_status(&format!("{status}\n{status}")), Signature::Unavailable);
+    assert_eq!(
+        signature_from_status(&format!("{status}\n{status}")),
+        Signature::Unavailable
+    );
 }
 
 #[test]
 fn gossip_never_appears_in_outer_encrypted_headers() {
     let raw = b"From: alice@example.org\r\nTo: bob@example.org\r\nAutocrypt-Gossip: addr=bob@example.org;\r\n keydata=example\r\nContent-Type: text/plain\r\n\r\nBody";
     let (outer, inner) = split_entity(raw).unwrap();
-    assert!(!String::from_utf8(outer).unwrap().contains("Autocrypt-Gossip"));
-    assert!(String::from_utf8(inner).unwrap().contains("Autocrypt-Gossip"));
+    assert!(
+        !String::from_utf8(outer)
+            .unwrap()
+            .contains("Autocrypt-Gossip")
+    );
+    assert!(
+        String::from_utf8(inner)
+            .unwrap()
+            .contains("Autocrypt-Gossip")
+    );
+}
+
+#[test]
+fn recipient_id_hiding_is_private_by_default_and_configurable() {
+    let default: OpenPgpConfig = toml::from_str("").unwrap();
+    assert!(default.hide_recipient_ids);
+    let compatible: OpenPgpConfig = toml::from_str("hide_recipient_ids = false").unwrap();
+    assert!(!compatible.hide_recipient_ids);
+    let encoded = serde_json::to_string(&compatible).unwrap();
+    assert!(!serde_json::from_str::<OpenPgpConfig>(&encoded).unwrap().hide_recipient_ids);
+}
+
+#[test]
+fn visible_recipient_ids_do_not_leak_bcc() {
+    let mut message = message();
+    message.openpgp.as_mut().unwrap().hide_recipient_ids = false;
+    assert!(crate::outgoing::validate_wire(&mut message, "sender@example.org").is_err());
+    assert!(crate::outgoing::prepare_wire(&message, "sender@example.org").is_err());
 }

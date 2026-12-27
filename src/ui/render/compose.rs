@@ -12,19 +12,6 @@ pub(super) fn compose_attachment_names(composer: &crate::app::Composer) -> Vec<S
                 .unwrap_or_else(|| path.display().to_string())
         })
         .collect::<Vec<_>>();
-    names.extend(
-        composer
-            .attachments
-            .split(';')
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(|path| {
-                std::path::Path::new(path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_owned())
-            }),
-    );
     names.extend(composer.draft_attachment_names.iter().cloned());
     names
 }
@@ -472,15 +459,7 @@ pub(super) fn draw_compose_attachment_manager(frame: &mut Frame<'_>, app: &App) 
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let mut files = composer.attachment_paths.clone();
-    files.extend(
-        composer
-            .attachments
-            .split(';')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(std::path::PathBuf::from),
-    );
+    let files = &composer.attachment_paths;
     if files.is_empty() {
         let label = if composer.draft_attachment_names.is_empty() {
             " No files attached".to_owned()

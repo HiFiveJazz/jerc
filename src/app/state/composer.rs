@@ -65,7 +65,6 @@ impl Composer {
             to: String::new(),
             cc: String::new(),
             bcc: String::new(),
-            attachments: String::new(),
             attachment_paths: Vec::new(),
             headers: String::new(),
             file_picker: None,
@@ -338,7 +337,6 @@ impl Composer {
             &self.subject,
             &self.body,
             &self.headers,
-            &self.attachments,
         ]
         .iter()
         .any(|value| !value.trim().is_empty())
@@ -347,43 +345,42 @@ impl Composer {
             || self.in_reply_to.is_some()
     }
 
+    pub(crate) fn missing_attachment_reminder(&self) -> bool {
+        if self.total_attachment_count() != 0
+            || !self.send_preview.document.forwarded_attachments.is_empty()
+        {
+            return false;
+        }
+        // Ignore quoted originals and the standard signature delimiter.
+        let mentions = |text: &str| {
+            text.split(|c: char| !c.is_alphabetic()).any(|word| {
+                matches!(word.to_ascii_lowercase().as_str(),
+                    "attachment" | "attachments" | "attached" | "attaching" | "enclosed")
+            })
+        };
+        mentions(&self.subject) || self.body.lines()
+            .take_while(|line| *line != "-- " && !(line.starts_with("On ") && line.ends_with(" wrote:")))
+            .filter(|line| !line.trim_start().starts_with('>'))
+            .any(mentions)
+    }
+
     pub fn total_attachment_count(&self) -> usize {
         self.attachment_count() + self.draft_attachment_names.len()
     }
 
     pub fn attachment_count(&self) -> usize {
         self.attachment_paths.len()
-            + self
-                .attachments
-                .split(';')
-                .filter(|part| !part.trim().is_empty())
-                .count()
     }
 
     pub(super) fn remove_managed_attachment(&mut self) -> Option<PathBuf> {
         let selected = self.attachment_manager_selected;
-        let (removed, index, legacy) = if selected < self.attachment_paths.len() {
-            (self.attachment_paths.remove(selected), selected, false)
-        } else {
-            let index = selected - self.attachment_paths.len();
-            let mut paths: Vec<String> = self
-                .attachments
-                .split(';')
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if index >= paths.len() {
-                return None;
-            }
-            let removed = PathBuf::from(paths.remove(index));
-            self.attachments = paths.join(";");
-            (removed, index, true)
-        };
+        if selected >= self.attachment_paths.len() {
+            return None;
+        }
+        let removed = self.attachment_paths.remove(selected);
         self.removed_attachments.push(RemovedAttachment {
-            index,
+            index: selected,
             path: removed.clone(),
-            legacy,
         });
         self.attachment_manager_selected = selected.min(self.attachment_count().saturating_sub(1));
         Some(removed)
@@ -391,23 +388,9 @@ impl Composer {
 
     pub(super) fn undo_managed_attachment(&mut self) -> Option<PathBuf> {
         let entry = self.removed_attachments.pop()?;
-        if entry.legacy {
-            let mut paths: Vec<String> = self
-                .attachments
-                .split(';')
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned)
-                .collect();
-            let index = entry.index.min(paths.len());
-            paths.insert(index, entry.path.to_string_lossy().into_owned());
-            self.attachments = paths.join(";");
-            self.attachment_manager_selected = self.attachment_paths.len() + index;
-        } else {
-            let index = entry.index.min(self.attachment_paths.len());
-            self.attachment_paths.insert(index, entry.path.clone());
-            self.attachment_manager_selected = index;
-        }
+        let index = entry.index.min(self.attachment_paths.len());
+        self.attachment_paths.insert(index, entry.path.clone());
+        self.attachment_manager_selected = index;
         Some(entry.path)
     }
 
@@ -704,7 +687,6 @@ impl Composer {
             ComposeField::Cc => &self.cc,
             ComposeField::Bcc => &self.bcc,
             ComposeField::Subject => &self.subject,
-            ComposeField::Attachments => &self.attachments,
             ComposeField::Headers => &self.headers,
             ComposeField::Body => &self.body,
         }
@@ -716,7 +698,6 @@ impl Composer {
             ComposeField::Cc => &mut self.cc,
             ComposeField::Bcc => &mut self.bcc,
             ComposeField::Subject => &mut self.subject,
-            ComposeField::Attachments => &mut self.attachments,
             ComposeField::Headers => &mut self.headers,
             ComposeField::Body => &mut self.body,
         }

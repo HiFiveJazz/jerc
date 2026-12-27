@@ -1,5 +1,6 @@
 pub(crate) mod help_palette;
 mod input;
+pub(crate) mod keymap;
 pub(crate) mod navigation;
 mod state;
 pub(crate) mod vim;

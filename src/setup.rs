@@ -17,7 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::config::{AccountConfig, Config};
 use crate::discovery::MailConfiguration;
 
-pub const FIELD_COUNT: usize = 21;
+pub const FIELD_COUNT: usize = OAUTH_SCOPE + 1;
 /// The stage progress now lives in the popup border title, so no
 /// additional content rows are reserved above the wizard body.
 pub const PROGRESS_ROWS: u16 = 0;
@@ -33,15 +33,14 @@ pub const SMTP_LOGIN: usize = 8;
 pub const CLIENT_ID: usize = 9;
 pub const TENANT: usize = 10;
 pub const GOOGLE_SECRET: usize = 11;
-pub const USERNAME: usize = 12;
-pub const SECURITY: usize = 13;
-pub const AUTH_METHOD: usize = 14;
-pub const PASSWORD: usize = 15;
-pub const SMTP_SECURITY: usize = 16;
-pub const IMAP_SECURITY: usize = 17;
-pub const SMTP_AUTH: usize = 18;
-pub const OAUTH_ISSUER: usize = 19;
-pub const OAUTH_SCOPE: usize = 20;
+pub const SECURITY: usize = 12;
+pub const AUTH_METHOD: usize = 13;
+pub const PASSWORD: usize = 14;
+pub const SMTP_SECURITY: usize = 15;
+pub const IMAP_SECURITY: usize = 16;
+pub const SMTP_AUTH: usize = 17;
+pub const OAUTH_ISSUER: usize = 18;
+pub const OAUTH_SCOPE: usize = 19;
 
 pub const LABELS: [&str; FIELD_COUNT] = [
     "Email address",
@@ -56,7 +55,6 @@ pub const LABELS: [&str; FIELD_COUNT] = [
     "OAuth application ID",
     "Microsoft tenant",
     "Google desktop secret",
-    "Username (both)",
     "Security (both)",
     "Authentication",
     "Password",
@@ -465,7 +463,6 @@ impl SetupWizard {
             TENANT,
             GOOGLE_SECRET,
             AUTH_METHOD,
-            USERNAME,
             OAUTH_ISSUER,
             OAUTH_SCOPE,
         ]
@@ -654,7 +651,6 @@ impl SetupWizard {
                 TENANT,
                 GOOGLE_SECRET,
                 AUTH_METHOD,
-                USERNAME,
                 OAUTH_ISSUER,
                 OAUTH_SCOPE,
             ]
@@ -684,7 +680,7 @@ impl SetupWizard {
         }
         self.edited[self.selected] = true;
         self.last_test_result = None;
-        if self.selected == EMAIL || self.selected == NAME || self.selected == USERNAME {
+        if self.selected == EMAIL || self.selected == NAME {
             self.authenticated = false;
             self.login_failed = false;
             if self.selected == EMAIL {
@@ -721,9 +717,6 @@ impl SetupWizard {
                 != proposal.smtp.auth.eq_ignore_ascii_case("OAuth2"));
         let imap_implicit_tls = proposal.imap_implicit_tls();
         let smtp_implicit_tls = proposal.smtp_implicit_tls();
-        if !self.edited[USERNAME] {
-            self.fields[USERNAME] = proposal.imap.username.clone();
-        }
         if !self.edited[OAUTH_ISSUER]
             && let Some(issuer) = discovered_oauth_issuer
         {
@@ -945,9 +938,6 @@ impl SetupWizard {
         if !self.edited[AUTH_METHOD] {
             self.fields[AUTH_METHOD] = "Normal password".into();
         }
-        if !self.edited[USERNAME] {
-            self.fields[USERNAME] = self.fields[EMAIL].trim().to_owned();
-        }
         for index in [IMAP_LOGIN, SMTP_LOGIN] {
             if !self.edited[index] {
                 self.fields[index] = self.fields[EMAIL].trim().to_owned();
@@ -1044,23 +1034,12 @@ impl SetupWizard {
             native_only || !self.mixed_auth,
             "IMAP and SMTP advertise different authentication; choose a consistent supported account configuration"
         );
-        let common_login = if values[USERNAME].trim().is_empty() {
-            email
-        } else {
-            values[USERNAME].trim()
-        };
-        ensure!(
-            !common_login.chars().any(char::is_control)
-                && !common_login.contains(char::is_whitespace),
-            "shared username must be a single-line login"
-        );
         for (idx, label) in [(IMAP_LOGIN, "IMAP"), (SMTP_LOGIN, "SMTP")] {
             if native_only && idx == SMTP_LOGIN {
                 continue;
             }
             let value = values[idx].trim();
-            // Clearing a visible username must not silently restore the hidden
-            // legacy shared login when saving the account.
+            // Do not silently replace an explicitly cleared username.
             ensure!(
                 !self.edited[idx] || !value.is_empty(),
                 "enter {label} username"
@@ -1121,7 +1100,7 @@ impl SetupWizard {
             // Build an encoded, credential-free JMAP URL. Passwords are kept
             // only in private credential files, never in the account source.
             let login = if values[IMAP_LOGIN].trim().is_empty() {
-                common_login
+                email
             } else {
                 values[IMAP_LOGIN].trim()
             };
@@ -1175,7 +1154,7 @@ impl SetupWizard {
                 continue;
             }
             let login = if values[index].trim().is_empty() {
-                common_login
+                email
             } else {
                 values[index].trim()
             };
@@ -1340,9 +1319,8 @@ impl SetupWizard {
         let secret_file = if !self.uses_oauth() {
             // Never write plaintext secrets alongside potentially Git-managed
             // config files. Use OS per-user data storage instead.
-            let folder = dirs::data_local_dir()
+            let folder = crate::paths::data_dir()
                 .ok_or_else(|| anyhow!("cannot locate private user data directory"))?
-                .join("jerc")
                 .join("credentials");
             if !folder.exists() {
                 fs::create_dir_all(&folder)?;

@@ -177,23 +177,6 @@ fn attachment_manager_detach_can_be_undone_in_original_order() {
 }
 
 #[test]
-fn legacy_attachment_manager_detach_can_be_undone() {
-    let mut composer = Composer::new();
-    composer.attachments = "/tmp/old-a.txt;/tmp/old-b.txt".to_owned();
-    composer.attachment_manager_selected = 0;
-    assert_eq!(
-        composer.remove_managed_attachment(),
-        Some(PathBuf::from("/tmp/old-a.txt"))
-    );
-    assert_eq!(composer.attachment_count(), 1);
-    assert_eq!(
-        composer.undo_managed_attachment(),
-        Some(PathBuf::from("/tmp/old-a.txt"))
-    );
-    assert_eq!(composer.attachments, "/tmp/old-a.txt;/tmp/old-b.txt");
-}
-
-#[test]
 fn smooth_picker_scroll_only_refreshes_preview_at_destination() {
     let temp = tempfile::tempdir().unwrap();
     for index in 0..30 {
@@ -275,7 +258,7 @@ fn picker_handles_semicolon_names_and_restores_selected_files() {
         .file_picker_key(crossterm::event::KeyCode::Char(' '))
         .unwrap();
     assert_eq!(composer.attachment_count(), 1);
-    let loaded = super::load_compose_attachments("", &composer.attachment_paths).unwrap();
+    let loaded = super::load_compose_attachments(&composer.attachment_paths).unwrap();
     assert_eq!(loaded[0].filename, "report;v2.txt");
     assert_eq!(loaded[0].data.as_slice(), b"attachment test");
     // Space on the final file does not jump back to the previous item.
@@ -559,7 +542,9 @@ fn manage_attachments_removes_files_from_unrelated_directories() {
     );
     assert_eq!(composer.attachment_paths, vec![second]);
     assert_eq!(composer.attachment_manager_selected, 0);
-    composer.attachments = "/tmp/legacy/old.txt".to_owned();
+    composer
+        .attachment_paths
+        .push(PathBuf::from("/tmp/other/old.txt"));
     composer.attachment_manager_selected = 1;
     assert_eq!(
         composer
@@ -614,7 +599,7 @@ fn picker_attached_files_are_encoded_as_mime_parts() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("hello.txt");
     std::fs::write(&file, b"hello attachment content").unwrap();
-    let files = super::load_compose_attachments("", &[file]).unwrap();
+    let files = super::load_compose_attachments(&[file]).unwrap();
     let message = crate::model::OutgoingMessage {
         from: "sender@example.com".to_owned(),
         to: "receiver@example.com".to_owned(),
@@ -627,7 +612,6 @@ fn picker_attached_files_are_encoded_as_mime_parts() {
         custom_headers: Vec::new(),
         in_reply_to: None,
         references: Vec::new(),
-        forwarded_raw: None,
         openpgp: None,
     };
     let raw = crate::outgoing::build_outgoing(&message, "sender@example.com")

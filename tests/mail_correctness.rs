@@ -15,7 +15,6 @@ fn draft() -> OutgoingMessage {
         html_body: None,
         in_reply_to: None,
         references: vec![],
-        forwarded_raw: None,
         openpgp: None,
         attachments: vec![],
         custom_headers: vec![],
@@ -152,30 +151,6 @@ fn mime_alternative_and_multiple_attachments_have_correct_hierarchy() {
     assert_eq!(parts[0].attachment_name(), Some("résumé.txt"));
     assert_eq!(parts[0].decoded().as_ref(), b"alpha");
     assert_eq!(parts[1].decoded().as_ref(), &[0, 1, 2, 255]);
-}
-
-#[test]
-fn attached_forward_preserves_original_bytes_not_renderer_text() {
-    let mut draft = draft();
-    let original =
-        b"Message-ID: <original@kernel.org>\r\nContent-Type: text/html\r\n\r\n<b>RAW HTML</b>\r\n";
-    draft.forwarded_raw = Some(original.to_vec());
-    let (_, bytes) = wire(&draft);
-    let parsed = MessageParser::new().parse(&bytes).unwrap();
-    let raw = String::from_utf8_lossy(&bytes);
-    assert!(raw.contains("message/rfc822"));
-    let attached = parsed.attachments().collect::<Vec<_>>();
-    assert_eq!(attached.len(), 1);
-    assert_eq!(attached[0].decoded().as_ref(), original);
-    assert_eq!(
-        attached[0]
-            .nested()
-            .expect("nested original MIME message")
-            .message_id(),
-        Some("original@kernel.org")
-    );
-    // MIME encapsulation includes original body, even when the user sees a rich rendered projection.
-    assert!(raw.contains("forwarded.eml"));
 }
 
 #[test]

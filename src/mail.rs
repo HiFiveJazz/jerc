@@ -284,38 +284,6 @@ fn attachment_display_name(part: &mail_parser::MessagePart<'_>, index: usize) ->
     }
 }
 
-/// Cached IMAP summary hints predate the calendar MIME deduplication fix.
-/// Until the message body is fetched, hide a single generic placeholder when
-/// a named calendar invite is also advertised. The decoded MIME parts remain
-/// authoritative: distinct invitations are still available after opening.
-pub fn visible_attachment_hints(hints: &[String]) -> Vec<String> {
-    let has_ics = hints
-        .iter()
-        .any(|name| name.to_ascii_lowercase().ends_with(".ics"));
-    let generic_count = hints
-        .iter()
-        .filter(|name| {
-            name.strip_prefix("attachment-").is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|ch| ch.is_ascii_digit())
-            })
-        })
-        .count();
-    // Only the exact legacy two-chip case is unambiguous enough to
-    // collapse without decoded MIME bytes. Keep larger/mixed lists intact.
-    if !has_ics || generic_count != 1 || hints.len() != 2 {
-        return hints.to_vec();
-    }
-    hints
-        .iter()
-        .filter(|name| {
-            !name.strip_prefix("attachment-").is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|ch| ch.is_ascii_digit())
-            })
-        })
-        .cloned()
-        .collect()
-}
-
 // Raw message limits apply before mail-parser can decode MIME parts.
 // Explicit attachments/forwarding may be larger than a reader preview.
 pub const MAX_BODY_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -435,7 +403,9 @@ pub(crate) fn parse_body_compact(id: MessageId, raw: &[u8]) -> Result<MessageBod
         .map(|(index, part)| attachment_display_name(&part, index))
         .collect();
     let mut body = compact_message_body(id, plain_text, html_source, attachment_names)?;
-    if crate::openpgp::is_signed(&message) { body.signature = crate::openpgp::Signature::Pending; }
+    if crate::openpgp::is_signed(&message) {
+        body.signature = crate::openpgp::Signature::Pending;
+    }
     Ok(body)
 }
 

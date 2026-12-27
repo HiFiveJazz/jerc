@@ -39,7 +39,6 @@ fn sendmail_uses_envelope_recipients_including_bcc_without_header_leak() {
         custom_headers: Vec::new(),
         in_reply_to: None,
         references: Vec::new(),
-        forwarded_raw: None,
         openpgp: None,
     };
     let receipt = sender.send(&message).unwrap();

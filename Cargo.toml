@@ -94,10 +94,6 @@ inherits = "release"
 opt-level = 3
 lto = "thin"
 
-# Backward-compatible name for the size-optimized release profile.
-[profile.release-size]
-inherits = "release"
-
 # Preserve speed-oriented profiling for heaptrack.
 [profile.profiling]
 inherits = "release"

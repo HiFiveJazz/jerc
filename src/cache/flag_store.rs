@@ -39,11 +39,11 @@ impl FlagStore {
         {
             return (None, Vec::new());
         }
-        let Some(dir) = dirs::cache_dir() else {
+        let Some(dir) = crate::paths::cache_dir() else {
             return (None, Vec::new());
         };
         let path = dir
-            .join("jerc/mail-index")
+            .join("mail-index")
             .join(format!("{}.flags.json", account_cache_stem(account)));
         let (store, entries) = Self::open_path(path);
         (Some(store), entries)
