@@ -57,7 +57,7 @@ impl MailUndo {
                 identity,
                 source,
                 ..
-            } if !matches!(identity, Some(CacheIdentity::Jmap { .. }))
+            } if !matches!(identity, Some(CacheIdentity::Jmap { .. } | CacheIdentity::Graph { .. }))
                 || (account.capabilities.is_some()
                     && !account.connecting
                     && !account.unverified_mailboxes.contains(source)) =>

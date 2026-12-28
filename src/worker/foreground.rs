@@ -450,7 +450,7 @@ pub(super) fn run_worker(
                     backend.submit_message(&message, sent_mailbox.as_deref(), copy_to.as_deref())?
                 {
                     return Ok(WorkerEventKind::MessageSent {
-                        smtp_status: "JMAP".to_owned(),
+                        smtp_status: backend.native_submission_label().to_owned(),
                         sent_mailbox: receipt.sent_mailbox,
                         affected_mailboxes: receipt.affected_mailboxes,
                         sent_copy_saved: receipt.sent_copy_saved,

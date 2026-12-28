@@ -1,4 +1,5 @@
 mod error;
+mod graph;
 mod imap;
 mod jmap;
 mod maildir;
@@ -18,6 +19,7 @@ use crate::model::{Capabilities, Mailbox, MessageBody, MessageId, MessagePage, M
 
 pub use error::{BackendError, ErrorKind};
 pub(crate) use error::{classify, legacy_kind};
+pub use graph::GraphBackend;
 pub use imap::{ImapBackend, ImapSource};
 pub use jmap::{JmapBackend, JmapSource};
 pub use maildir::MaildirBackend;
@@ -52,6 +54,14 @@ pub enum MoveUndo {
         after: Vec<(u64, Vec<String>)>,
         undone: bool,
     },
+    Graph {
+        account_id: String,
+        source: String,
+        destination: String,
+        source_id: String,
+        destination_id: String,
+        messages: Vec<MessageId>,
+    },
     Jmap {
         account_id: String,
         source: String,
@@ -83,6 +93,7 @@ impl MoveUndo {
                 destination,
                 ..
             }
+            | Self::Graph { source, destination, .. }
             | Self::Jmap {
                 source,
                 destination,
@@ -97,13 +108,16 @@ impl MoveUndo {
 pub enum BackendKind {
     Imap,
     Jmap,
+    Graph,
     Pop3,
     Maildir,
 }
 
 impl BackendKind {
     pub fn from_source(source: &str) -> Option<Self> {
-        if source.starts_with("maildir://") {
+        if source == "graph" {
+            Some(Self::Graph)
+        } else if source.starts_with("maildir://") {
             Some(Self::Maildir)
         } else if ImapSource::supports(source) {
             Some(Self::Imap)
@@ -116,7 +130,7 @@ impl BackendKind {
         }
     }
     pub fn persistent_remote_cache(self) -> bool {
-        matches!(self, Self::Imap | Self::Jmap)
+        matches!(self, Self::Imap | Self::Jmap | Self::Graph)
     }
 }
 
@@ -130,6 +144,9 @@ pub fn from_account(account: &AccountConfig) -> Result<Box<dyn MailBackend>> {
         )?)));
     }
 
+    if kind == Some(BackendKind::Graph) {
+        return Ok(Box::new(GraphBackend::new(account)?));
+    }
     if kind == Some(BackendKind::Jmap) {
         return Ok(Box::new(JmapBackend::new(
             JmapSource::parse(&account.source)?,
@@ -159,7 +176,7 @@ pub fn from_account(account: &AccountConfig) -> Result<Box<dyn MailBackend>> {
     }
 
     Err(anyhow!(
-        "unsupported backend scheme; currently implemented: maildir://, imaps://, imap+starttls://, jmaps://, jmaps+bearer://, pop3s://, pop3+starttls://"
+        "unsupported backend scheme; currently implemented: graph, maildir://, imaps://, imap+starttls://, jmaps://, jmaps+bearer://, pop3s://, pop3+starttls://"
     ))
 }
 
@@ -213,6 +230,9 @@ pub fn maildir_path_from_source(source: &str) -> Result<PathBuf> {
 /// tokens, access tokens, client secrets, or OAuth query parameters.
 #[must_use]
 pub fn redact_source(source: &str) -> String {
+    if source == "graph" {
+        return source.to_owned();
+    }
     if source.starts_with("maildir://") {
         return source.to_owned();
     }
@@ -353,6 +373,10 @@ pub trait MailBackend: Send {
         _writer: &mut dyn Write,
     ) -> Result<()> {
         Err(anyhow!("native attachment retrieval is not supported"))
+    }
+
+    fn native_submission_label(&self) -> &'static str {
+        "JMAP"
     }
 
     /// None means native submission was not selected or is not advertised.

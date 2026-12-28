@@ -383,7 +383,9 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
 }
 
 fn setup_field_label(wizard: &crate::setup::SetupWizard, index: usize) -> &'static str {
-    if wizard.is_jmap() {
+    if wizard.is_graph() && index == crate::setup::IMAP_LOGIN {
+        "Microsoft login"
+    } else if wizard.is_jmap() {
         match index {
             crate::setup::IMAP_HOST => "JMAP HTTPS host",
             crate::setup::IMAP_PORT => "JMAP HTTPS port",

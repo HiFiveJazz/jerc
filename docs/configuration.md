@@ -47,6 +47,27 @@ source_cred_cmd = "pass show mail/personal"
 outgoing = "jmap"
 ```
 
+### Microsoft Graph (Outlook.com and Microsoft 365)
+
+Choose **Microsoft Graph** in the account setup wizard, or configure:
+
+```toml
+[[accounts]]
+name = "Outlook"
+email = "you@outlook.com"
+source = "graph"
+
+[accounts.oauth]
+provider = "microsoft"
+callback_host = "localhost"
+callback_path = "/"
+```
+
+No incoming/outgoing server host, SMTP password or port is needed. Graph
+sending is the default. Sign in again when switching from IMAP; the two
+protocols need separate OAuth audiences. See [Microsoft Graph backend](microsoft-graph.md)
+for permissions, test steps and limitations.
+
 ### OAuth accounts
 
 ```toml

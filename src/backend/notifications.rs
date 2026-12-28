@@ -18,6 +18,12 @@ pub enum InboxCheckpoint {
         mailbox: String,
         state: String,
     },
+    Graph {
+        account: String,
+        mailbox: String,
+        newest: i64,
+        ids: HashSet<String>,
+    },
     Ids(Arc<HashSet<String>>),
 }
 

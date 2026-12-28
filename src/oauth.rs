@@ -616,6 +616,7 @@ fn automatic_login_hint(account: &AccountConfig) -> Option<String> {
         uri_username(source)
     } else if source.is_empty()
         || source == "imap"
+        || source == "graph"
         || (!source.contains("://")
             && crate::backend::ImapSource::supports(&format!("{source}://")))
     {
@@ -656,6 +657,15 @@ impl OAuthSettings {
         let Some(oauth) = account.oauth.as_ref() else {
             return Ok(None);
         };
+        let mut graph_oauth;
+        let oauth = if account.source.trim() == "graph" {
+            anyhow::ensure!(oauth.provider.eq_ignore_ascii_case("microsoft"), "Graph requires Microsoft OAuth");
+            graph_oauth = (*oauth).clone();
+            graph_oauth.credential_namespace.get_or_insert_with(|| "graph".to_owned());
+            graph_oauth.scope.get_or_insert_with(|| "offline_access https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send".to_owned());
+            anyhow::ensure!(!graph_oauth.scope.as_deref().unwrap_or_default().contains("outlook.office"), "Graph and Outlook IMAP/SMTP need separate OAuth audiences");
+            &graph_oauth
+        } else { oauth };
         let mut settings = Self::from_config(&account.name, oauth)?;
         // A configured hint wins; an explicitly empty hint disables prefill.
         // This is only a suggestion to the authorization server. It must not
@@ -945,6 +955,13 @@ impl OAuthSettings {
             .persist(&path)
             .map_err(|err| anyhow!("writing OAuth credentials: {}", err.error))?;
         Ok(())
+    }
+
+    pub(crate) fn reject_access_token(&self, rejected: &str) {
+        let mut session = self.credential_slot.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if session.cached_access.as_ref().is_some_and(|cached| cached.token == rejected) {
+            session.cached_access = None;
+        }
     }
 
     pub fn access_token(&self) -> Result<String> {

@@ -611,6 +611,18 @@ pub(crate) fn prepare_wire(
     Ok((email, raw))
 }
 
+/// Graph MIME submission derives the envelope from the MIME headers. Put Bcc
+/// on the outer submission only; never into the encrypted inner body.
+pub(crate) fn prepare_graph_wire(message: &OutgoingMessage, default_from: &str) -> Result<Vec<u8>> {
+    let (_, raw) = prepare_wire(message, default_from)?;
+    if message.bcc.trim().is_empty() { return Ok(raw); }
+    let recipients = parse_recipient_list(&message.bcc, "Bcc")?;
+    let addresses = recipients.into_iter().map(|mailbox| mailbox.email.to_string()).collect::<Vec<_>>();
+    let mut submission = format!("Bcc: {}\r\n", addresses.join(",\r\n ")).into_bytes();
+    submission.extend_from_slice(&raw);
+    Ok(submission)
+}
+
 /// Construct an unsent RFC 5322 message for the user's Drafts folder.
 /// Unlike SMTP mail, a draft can have incomplete/empty recipients. Lettre
 /// requires an SMTP envelope recipient, so we use the sender ONLY in a

@@ -16,7 +16,7 @@ pub use wire::{
     build_outgoing, forward_attribution, forward_html, forward_subject, inline_forward_body,
     inline_forward_parts, reply_recipients, reply_subject, send_warnings, validate_recipients,
 };
-pub(crate) use wire::{autocrypt_plan, prepare_wire, recipient_addresses, validate_wire};
+pub(crate) use wire::{autocrypt_plan, prepare_graph_wire, prepare_wire, recipient_addresses, validate_wire};
 
 #[derive(Debug, Clone)]
 pub struct SendReceipt {
@@ -80,6 +80,10 @@ pub fn from_account(account: &AccountConfig) -> Result<Option<Box<dyn MailSender
     let Some(source) = account.outgoing.as_deref() else {
         return Ok(None);
     };
+    if source == "graph" {
+        anyhow::ensure!(account.source == "graph", "outgoing = graph requires a Graph account");
+        return Ok(None);
+    }
     if source == "jmap" {
         anyhow::ensure!(
             crate::backend::JmapSource::supports(&account.source),

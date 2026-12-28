@@ -37,6 +37,7 @@ fn shared_backend_kind_selects_correct_cache_policy() {
     for (source, kind, cached) in [
         ("imaps+xoauth2://user@example.org", BackendKind::Imap, true),
         ("jmaps+bearer://user@example.org", BackendKind::Jmap, true),
+        ("graph", BackendKind::Graph, true),
         ("pop3+starttls://user@example.org", BackendKind::Pop3, false),
         ("maildir:///tmp/mail", BackendKind::Maildir, false),
     ] {

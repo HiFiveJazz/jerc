@@ -23,6 +23,10 @@ pub enum CacheIdentity {
         next: u32,
         fingerprint: [u8; 32],
     },
+    Graph {
+        account_id: String,
+        mailbox_id: String,
+    },
     Jmap {
         account_id: String,
         mailbox_id: String,
@@ -37,7 +41,7 @@ impl CacheIdentity {
     pub fn uid_validity(&self) -> Option<u32> {
         match self {
             Self::Imap(value) | Self::ImapSynced { validity: value, .. } => Some(*value),
-            Self::Jmap { .. } => None,
+            Self::Jmap { .. } | Self::Graph { .. } => None,
         }
     }
 
@@ -63,6 +67,9 @@ impl CacheIdentity {
                     mailbox_id: n,
                     ..
                 },
+            ) | (
+                Self::Graph { account_id: a, mailbox_id: m },
+                Self::Graph { account_id: b, mailbox_id: n },
             ) => a == b && m == n,
             _ => false,
         }
@@ -86,16 +93,15 @@ impl CacheIdentity {
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Imap(v) | Self::ImapSynced { validity: v, .. } => *v != 0,
-            Self::Jmap {
-                account_id,
-                mailbox_id,
-                ..
-            } => !account_id.is_empty() && !mailbox_id.is_empty(),
+            Self::Jmap { account_id, mailbox_id, .. }
+            | Self::Graph { account_id, mailbox_id } => !account_id.is_empty() && !mailbox_id.is_empty(),
         }
     }
 
     pub fn accepts(&self, id: &MessageId) -> bool {
         match self {
+            Self::Graph { account_id, mailbox_id } => !account_id.is_empty() && !mailbox_id.is_empty()
+                && id.0.strip_prefix("graph:").is_some_and(|id| !id.is_empty()),
             Self::Imap(v) | Self::ImapSynced { validity: v, .. } => *v != 0 && id.0.starts_with(&format!("imap-uid:{v}:")),
             Self::Jmap {
                 account_id,

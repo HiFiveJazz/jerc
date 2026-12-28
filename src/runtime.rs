@@ -219,7 +219,7 @@ fn validate_account_configuration(mut config: Config) -> Result<(Config, Vec<Str
                 let scheme = safe_scheme(&account.source);
                 warnings.push(format!(
                     "{}: incoming source uses invalid or unsupported scheme '{scheme}'. \
-                     Use maildir://, imaps://, imap+starttls://, jmaps://, jmaps+bearer://, pop3s://, or pop3+starttls://. Account skipped.",
+                     Use graph, maildir://, imaps://, imap+starttls://, jmaps://, jmaps+bearer://, pop3s://, or pop3+starttls://. Account skipped.",
                     account.name,
                 ));
             }
@@ -236,7 +236,7 @@ fn validate_account_configuration(mut config: Config) -> Result<(Config, Vec<Str
                 let scheme = account.outgoing.as_deref().map(safe_scheme).unwrap_or("<missing>");
                 warnings.push(format!(
                     "{}: outgoing transport '{scheme}' is invalid. Use smtp:// or smtps:// \
-                     (optional +login, +plain, +none, +xoauth2 or +oauthbearer), jmap (JMAP accounts only), or an absolute sendmail path. Receiving works; sending disabled until fixed.",
+                     (optional +login, +plain, +none, +xoauth2 or +oauthbearer), jmap, graph (native accounts only), or an absolute sendmail path. Receiving works; sending disabled until fixed.",
                     account.name,
                 ));
             }
@@ -261,6 +261,7 @@ pub fn check_configuration(config: Config) -> Result<usize> {
 }
 
 fn safe_scheme(uri: &str) -> &str {
+    if uri == "graph" { return "graph"; }
     let scheme = uri
         .split_once("://")
         .map_or("<invalid>", |(scheme, _)| scheme);
@@ -360,6 +361,14 @@ fn create_worker(
             None,
             outgoing::from_account(account)?,
             runtime_tx.clone(),
+        ));
+    }
+    if kind == Some(backend::BackendKind::Graph) {
+        let foreground = backend::GraphBackend::new(account)?;
+        let background = foreground.fork();
+        return Ok(WorkerHandle::spawn_with_idle_and_selected(
+            index, Box::new(foreground), Some(Box::new(background)), None, None,
+            outgoing::from_account(account)?, runtime_tx.clone(),
         ));
     }
     let backend = backend::from_account(account)?;

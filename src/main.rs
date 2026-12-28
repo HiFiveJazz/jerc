@@ -232,7 +232,7 @@ fn autocrypt_setup(cli: &Cli) -> Result<()> {
             sender.send(&message)?;
         } else {
             anyhow::ensure!(
-                account.outgoing.as_deref() == Some("jmap"),
+                matches!(account.outgoing.as_deref(), Some("jmap" | "graph")),
                 "no outgoing transport configured"
             );
             let mut backend = backend::from_account(account)?;
@@ -530,6 +530,14 @@ fn oauth_probe(config: &Config, name: &str, smtp_challenge: bool) -> Result<()> 
         .reported_protocol_scopes()
         .context("refreshing OAuth token / inspecting reported scopes")?;
     println!("  OAuth refresh: OK");
+    if account.source == "graph" {
+        let mut backend = backend::from_account(account)?;
+        backend.connect().context("authenticating Microsoft Graph mailbox")?;
+        println!("  Microsoft Graph identity: OK");
+        let folders = backend.list_mailboxes()?;
+        println!("  Microsoft Graph folder list: OK ({} folders)", folders.len());
+        return Ok(());
+    }
     if settings.provider == "microsoft" {
         match reported_scopes {
             Some((imap, smtp)) => println!(

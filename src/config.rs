@@ -149,7 +149,7 @@ pub struct AccountConfig {
     pub signature: Option<String>,
     #[serde(default)]
     pub mailbox_signatures: std::collections::BTreeMap<String, String>,
-    /// Optional outgoing transport: `jmap` for native JMAP submission, or a
+    /// Optional outgoing transport: `graph` or `jmap` for native submission, or a
     /// secure SMTP URI (STARTTLS/implicit TLS) with optional authentication suffix.
     /// JMAP accounts with an SMTP URI prefer native submission if advertised.
     #[serde(default)]
@@ -717,6 +717,17 @@ impl AccountConfig {
         } else {
             self.source.trim()
         };
+        if incoming == "graph" {
+            anyhow::ensure!(email.is_some(), "email is required for Microsoft Graph");
+            let oauth = self.oauth.as_mut().ok_or_else(|| anyhow!("Microsoft Graph requires OAuth"))?;
+            anyhow::ensure!(oauth.provider.eq_ignore_ascii_case("microsoft"), "Graph requires Microsoft OAuth");
+            oauth.credential_namespace.get_or_insert_with(|| "graph".to_owned());
+            self.source = "graph".to_owned();
+            anyhow::ensure!(self.outgoing.as_deref().is_none_or(|value| value == "graph"),
+                "Graph accounts use native outgoing = \"graph\"; SMTP needs an Outlook-scoped token");
+            self.outgoing = Some("graph".to_owned());
+            return Ok(());
+        }
         if matches!(
             incoming,
             "imap"

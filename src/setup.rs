@@ -154,6 +154,11 @@ impl SetupWizard {
         }
     }
 
+    /// Graph uses a fixed HTTPS API and delegated Microsoft OAuth.
+    pub fn is_graph(&self) -> bool {
+        self.fields[PROVIDER] == "Microsoft Graph"
+    }
+
     /// JMAP reuses the incoming-server form, but persists a jmaps:// source.
     pub fn is_jmap(&self) -> bool {
         self.fields[PROVIDER] == "JMAP (HTTPS)"
@@ -197,7 +202,7 @@ impl SetupWizard {
 
     pub fn provider_hint(&self) -> &'static str {
         match self.fields[PROVIDER].as_str() {
-            "Microsoft 365" => "microsoft",
+            "Microsoft 365" | "Microsoft Graph" => "microsoft",
             "Google" => "google",
             "JMAP (HTTPS)" => "jmap",
             _ => "auto",
@@ -206,7 +211,7 @@ impl SetupWizard {
 
     /// A password mailbox never enters the browser OAuth flow.
     pub fn uses_oauth(&self) -> bool {
-        self.fields[AUTH_METHOD] == "OAuth2"
+        self.is_graph() || self.fields[AUTH_METHOD] == "OAuth2"
     }
 
     /// Display the actual identity provider, never assume a custom OAuth server
@@ -246,6 +251,13 @@ impl SetupWizard {
             SetupStep::Identity => return vec![Field(NAME), Field(EMAIL)],
             SetupStep::Authenticating => return Vec::new(),
             SetupStep::Settings => {}
+        }
+        if self.is_graph() {
+            let mut rows = vec![BoxTop("Microsoft Graph · HTTPS"), Field(PROVIDER), Field(IMAP_LOGIN), BoxBottom];
+            if self.advanced {
+                rows.extend([BoxTop("Advanced OAuth settings"), Field(CLIENT_ID), Field(TENANT), BoxBottom]);
+            }
+            return rows;
         }
         let mut rows = vec![
             BoxTop("All Servers"),
@@ -506,6 +518,7 @@ impl SetupWizard {
                     "Google",
                     "Other IMAP/SMTP",
                     "JMAP (HTTPS)",
+                    "Microsoft Graph",
                 ];
                 let at = choices
                     .iter()
@@ -521,7 +534,7 @@ impl SetupWizard {
                 self.select_jmap_server(was_jmap);
                 self.edited[PROVIDER] = true;
                 self.fields[AUTH_METHOD] =
-                    if choices[next] == "Microsoft 365" || choices[next] == "Google" {
+                    if matches!(choices[next], "Microsoft 365" | "Microsoft Graph" | "Google") {
                         "OAuth2"
                     } else {
                         "Normal password"
@@ -911,10 +924,17 @@ impl SetupWizard {
                     self.fields[index] = login.clone();
                 }
             }
-            self.message =
-                "Signed in. Review both suggested mailbox usernames, then Enter saves.".into();
+            self.message = if self.is_graph() {
+                "Signed in. Review Microsoft login, then Enter saves.".into()
+            } else {
+                "Signed in. Review both suggested mailbox usernames, then Enter saves.".into()
+            };
         } else if self.provider_hint() == "microsoft" {
-            self.message = "Signed in, but Microsoft did not return a username hint. Verify both logins before saving.".into();
+            self.message = if self.is_graph() {
+                "Signed in. Verify the Microsoft login before saving.".into()
+            } else {
+                "Signed in, but Microsoft did not return a username hint. Verify both logins before saving.".into()
+            };
         } else {
             self.message =
                 "Signed in successfully. Review the detected settings, then Enter saves.".into();
@@ -953,7 +973,7 @@ impl SetupWizard {
     }
 
     fn native_submission_only(&self) -> bool {
-        self.is_jmap() && self.fields[SMTP_HOST].trim().is_empty()
+        self.is_graph() || (self.is_jmap() && self.fields[SMTP_HOST].trim().is_empty())
     }
 
     fn validate(&self) -> Result<String> {
@@ -966,6 +986,9 @@ impl SetupWizard {
             !name.is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
             "account name must contain 1–80 printable characters"
         );
+        if self.is_graph() {
+            return self.validate_graph(name, email);
+        }
         for (idx, label) in [(IMAP_HOST, "IMAP"), (SMTP_HOST, "SMTP")] {
             if native_only && idx == SMTP_HOST {
                 continue;
@@ -1227,6 +1250,26 @@ impl SetupWizard {
             .ok_or_else(|| anyhow!("no generated account"))?;
         crate::oauth::OAuthSettings::for_account(account)?
             .ok_or_else(|| anyhow!("an OAuth provider is required"))?;
+        Ok(text)
+    }
+
+    fn validate_graph(&self, name: &str, email: &str) -> Result<String> {
+        let login = self.fields[IMAP_LOGIN].trim();
+        ensure!(!self.edited[IMAP_LOGIN] || !login.is_empty(), "enter Microsoft login");
+        ensure!(!login.chars().any(|ch| ch.is_whitespace() || ch.is_control()), "invalid Microsoft login");
+        let mut text = format!("[[accounts]]\nname = {}\nemail = {}\nsource = \"graph\"\noutgoing = \"graph\"\n", quoted(name), quoted(email));
+        if !login.is_empty() && login != email {
+            text.push_str(&format!("imap_username = {}\n", quoted(login)));
+        }
+        text.push_str("[accounts.oauth]\nprovider = \"microsoft\"\ncredential_namespace = \"graph\"\ncallback_host = \"localhost\"\ncallback_path = \"/\"\n");
+        for (key, index) in [("client_id", CLIENT_ID), ("tenant", TENANT)] {
+            let value = self.fields[index].trim();
+            ensure!(!value.chars().any(|ch| ch.is_control() || ch.is_whitespace()), "invalid OAuth setting");
+            if !value.is_empty() { text.push_str(&format!("{key} = {}\n", quoted(value))); }
+        }
+        let parsed: Config = toml::from_str(&text)?;
+        crate::oauth::OAuthSettings::for_account(&parsed.accounts[0])?
+            .ok_or_else(|| anyhow!("Microsoft Graph requires OAuth"))?;
         Ok(text)
     }
 

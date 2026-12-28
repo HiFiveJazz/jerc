@@ -1,3 +1,4 @@
+use crate::outgoing::{prepare_wire, prepare_graph_wire};
 use super::build_draft;
 use crate::model::{OutgoingAttachment, OutgoingMessage};
 
@@ -71,4 +72,17 @@ fn rejects_header_injection_in_unfinished_drafts() {
     let mut draft = message();
     draft.to = "someone@example.org\r\nBcc: attacker@example.org".to_owned();
     assert!(build_draft(&draft, "sender@example.org").is_err());
+}
+
+#[test]
+fn graph_submission_keeps_bcc_without_changing_smtp_wire() {
+    let mut mail = message();
+    mail.to = "visible@example.org".into();
+    mail.bcc = "Hidden <hidden@example.org>".into();
+    let (_, smtp) = prepare_wire(&mail, "me@example.org").unwrap();
+    let graph = prepare_graph_wire(&mail, "me@example.org").unwrap();
+    let smtp = String::from_utf8(smtp).unwrap();
+    let graph = String::from_utf8(graph).unwrap();
+    assert!(!smtp.contains("Bcc:"));
+    assert!(graph.starts_with("Bcc: hidden@example.org\r\n"));
 }

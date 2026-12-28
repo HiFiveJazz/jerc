@@ -1070,3 +1070,23 @@ fn narrow_wizard_stacks_fields_and_ctrl_w_clears_the_value() {
     wizard.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
     assert!(wizard.fields[NAME].is_empty());
 }
+
+#[test]
+fn graph_wizard_uses_only_microsoft_https_and_oauth() {
+    let mut wizard = SetupWizard::new(false);
+    wizard.step = SetupStep::Settings;
+    wizard.fields[NAME] = "Outlook".into();
+    wizard.fields[EMAIL] = "mail@example.org".into();
+    wizard.fields[PROVIDER] = "Microsoft Graph".into();
+    wizard.fields[IMAP_LOGIN] = "login@example.org".into();
+    wizard.fields[CLIENT_ID] = "example-public-client".into();
+    assert!(wizard.uses_oauth());
+    assert_eq!(wizard.visible_fields(), vec![PROVIDER, IMAP_LOGIN]);
+    let account = wizard.preview_account().unwrap();
+    assert_eq!(account.source, "graph");
+    assert_eq!(account.outgoing.as_deref(), Some("graph"));
+    assert_eq!(account.imap_username.as_deref(), Some("login@example.org"));
+    assert!(account.imap_host.is_none());
+    assert!(account.smtp_host.is_none());
+    assert_eq!(account.oauth.unwrap().credential_namespace.as_deref(), Some("graph"));
+}

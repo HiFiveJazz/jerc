@@ -647,6 +647,7 @@ fn cache_message_key(mailbox: &str, identity: &CacheIdentity, id: &MessageId) ->
     use aws_lc_rs::digest::{SHA256, digest};
     let key = match identity {
         CacheIdentity::Imap(value) | CacheIdentity::ImapSynced { validity: value, .. } => format!("{mailbox}\0{value}\0{}", id.0),
+        CacheIdentity::Graph { account_id, mailbox_id } => format!("graph\0{account_id}\0{mailbox_id}\0{}", id.0),
         CacheIdentity::Jmap { account_id, .. } => format!("jmap\0{account_id}\0{}", id.0),
     };
     let hash = digest(&SHA256, key.as_bytes());
@@ -747,6 +748,14 @@ pub(crate) fn account_cache_stem(account: &AccountConfig) -> String {
             "" | "/" => "/.well-known/jmap",
             path => path,
         });
+    }
+    if account.source == "graph" {
+        identity.push('\0');
+        identity.push_str(account.email.as_deref().unwrap_or_default());
+        if let Some(login) = &account.imap_username {
+            identity.push('\0');
+            identity.push_str(login);
+        }
     }
     let hash = stable_key(&format!("{}\0{identity}", account.name));
     format!("{hash:016x}")

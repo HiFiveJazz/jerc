@@ -19,7 +19,7 @@
 
 | Features| Highlights |
 | --- | --- |
-| **Online and Offline Mail** | IMAP and Maildir accounts, multiple mailboxes, background refresh, and local-first cached reading. |
+| **Online and Offline Mail** | IMAP, JMAP, Microsoft Graph, POP3 and Maildir accounts, multiple mailboxes, background refresh, and local-first cached reading. |
 | **Attachment Previews** | Preview attachments like PDFs, images, and more! |
 | **Keyboard First** | Vim motions and relative line numbers, smooth scrolling, searchable `?` help, and mouse support. |
 | **Bulk Actions** | Visual selection, persistent marks, bulk actions, archive, spam handling, and in-mailbox filtering. |

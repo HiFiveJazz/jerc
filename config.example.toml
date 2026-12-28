@@ -110,6 +110,19 @@ default_mailbox = "INBOX"
 # copy_to = "auto" # default: move imported draft to Sent after acceptance
 # A configured SMTP URI instead enables fallback only if JMAP submission is absent.
 
+# Microsoft Graph (Outlook.com or Microsoft 365; no IMAP/SMTP host or port):
+# [[accounts]]
+# name = "Outlook"
+# email = "you@outlook.com"
+# source = "graph"
+# outgoing = "graph" # default for Graph accounts
+# [accounts.oauth]
+# provider = "microsoft"
+# client_id = "YOUR_PUBLIC_APP_ID" # optional with a publisher registration
+# callback_host = "localhost"
+# callback_path = "/"
+# Graph uses a separate OAuth credential namespace automatically.
+
 [ui]
 # Optional local names for the seven RFC 9979 flag colors, in fixed order:
 # red, orange, yellow, green, blue, purple, gray.
