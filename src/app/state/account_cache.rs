@@ -2,6 +2,15 @@
 use super::*;
 
 impl AccountState {
+    pub(crate) fn cached_folder_summary(&self, mailbox: &str, id: &MessageId) -> Option<&MessageSummary> {
+        if self.current_mailbox.as_deref() == Some(mailbox) {
+            self.messages.iter().find(|message| &message.id == id)
+        } else {
+            let cached = self.mailbox_cache.get(mailbox)?;
+            cached.messages.iter().chain(&cached.thread_messages).find(|message| &message.id == id)
+        }
+    }
+
     /// Never use a body from a different folder: IMAP UIDs are folder scoped.
     pub(crate) fn cached_folder_body(&self, mailbox: &str, id: &MessageId) -> Option<&MessageBody> {
         if self.current_mailbox.as_deref() == Some(mailbox) && self.native_view.is_none() {

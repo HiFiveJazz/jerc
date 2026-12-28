@@ -144,6 +144,7 @@ pub(super) fn run_worker(
                 "worker_move"
             }
             ActionKind::ArchiveMany { .. } | ActionKind::UnarchiveMany { .. } => "worker_archive",
+            ActionKind::ReportSpam { .. } => "worker_report_spam",
             ActionKind::Send { .. } => "worker_send",
             ActionKind::ScheduleSend { .. } | ActionKind::CheckSchedule { .. } => "worker_schedule",
             ActionKind::SaveDraft { .. } => "worker_save_draft",
@@ -306,6 +307,9 @@ pub(super) fn run_worker(
                     fetch_raw_cached(backend, &mailbox, &id, cache.as_ref())
                 })
                 .and_then(|raw| {
+                    if !cache_only {
+                        learn_projected_autocrypt(backend, &mailbox, &id, &raw, autocrypt.as_deref())?;
+                    }
                     crate::app::Composer::prepare_original_observed(
                         &summary,
                         id,
@@ -402,6 +406,9 @@ pub(super) fn run_worker(
                 ids,
             } => backend
                 .move_many_with_undo(&source, &destination, &ids)
+                .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
+            ActionKind::ReportSpam { source, destination, ids, junk } => backend
+                .report_spam_with_undo(&source, &destination, &ids, junk)
                 .map(|receipt| WorkerEventKind::MutationMoved { receipt }),
             ActionKind::ArchiveMany {
                 source,

@@ -565,3 +565,38 @@ fn compact_summary_preserves_unicode_subject_and_attachment_header() {
     assert_eq!(row.from_address, "sender@example.com");
     assert!(row.has_attachment_hint);
 }
+
+#[test]
+fn summary_fetch_distinguishes_unsolicited_flags_from_incomplete_headers() {
+    use io_imap::codec::{ResponseCodec, decode::Decoder};
+    use io_imap::types::response::{Data, Response};
+    for (raw, flags_only) in [
+        (b"* 1 FETCH (FLAGS (\\Seen))\r\n".as_slice(), true),
+        (b"* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n".as_slice(), true),
+        (b"* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 100)\r\n".as_slice(), false),
+    ] {
+        let (_, response) = ResponseCodec::new().decode(raw).unwrap();
+        let Response::Data(Data::Fetch { items, .. }) = response else {
+            panic!("expected FETCH");
+        };
+        assert_eq!(super::unsolicited_flag_update(items.as_ref()), flags_only);
+        assert!(super::summary_from_fetch(items.as_ref(), Some(41)).is_none());
+        assert!(super::summary_fetch_diagnostic(items.as_ref(), Some(41)).contains("header"));
+    }
+}
+
+#[test]
+fn summary_fetch_accepts_complete_body_header() {
+    use io_imap::codec::{ResponseCodec, decode::Decoder};
+    use io_imap::types::response::{Data, Response};
+    let headers = b"From: Test <sender@example.com>\r\nSubject: Hotmail test\r\n\r\n";
+    let mut raw = format!("* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 100 BODY[HEADER] {{{}}}\r\n", headers.len()).into_bytes();
+    raw.extend(headers);
+    raw.extend(b")\r\n");
+    let (_, response) = ResponseCodec::new().decode(&raw).unwrap();
+    let Response::Data(Data::Fetch { items, .. }) = response else {
+        panic!("expected FETCH");
+    };
+    assert!(!super::unsolicited_flag_update(items.as_ref()));
+    assert_eq!(super::summary_from_fetch(items.as_ref(), Some(41)).unwrap().subject, "Hotmail test");
+}

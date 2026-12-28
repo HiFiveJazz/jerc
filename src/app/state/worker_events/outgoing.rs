@@ -182,9 +182,11 @@ impl App {
                         account.queue_count_reconciliation(&source);
                         if account.current_mailbox.as_deref() == Some(source.as_str()) {
                             account.overlay_seen_flag(&id, seen);
+                            account.overlay_deferred_seen();
                             account.persist_current_cache();
                         }
                     }
+                    account.pump_queued_seen();
                     account.persist_mailboxes();
                 }
                 if account.jmap {
@@ -205,6 +207,7 @@ impl App {
                     .and_then(|entry| match &entry.kind {
                         cache::DeferredMutationKind::Delete => None,
                         cache::DeferredMutationKind::Move { destination }
+                        | cache::DeferredMutationKind::Spam { destination, .. }
                         | cache::DeferredMutationKind::Archive { destination }
                         | cache::DeferredMutationKind::Unarchive { destination } => {
                             Some(destination.clone())

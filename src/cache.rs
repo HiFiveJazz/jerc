@@ -72,6 +72,7 @@ pub(crate) fn write_json_buffered<W: Write, T: Serialize>(
 pub(crate) enum DeferredMutationKind {
     Delete,
     Move { destination: String },
+    Spam { destination: String, junk: bool },
     Archive { destination: String },
     Unarchive { destination: String },
 }
@@ -107,6 +108,7 @@ impl DeferredMutation {
             && match &self.kind {
                 DeferredMutationKind::Delete => true,
                 DeferredMutationKind::Move { destination }
+                | DeferredMutationKind::Spam { destination, .. }
                 | DeferredMutationKind::Archive { destination }
                 | DeferredMutationKind::Unarchive { destination } => {
                     !destination.is_empty()

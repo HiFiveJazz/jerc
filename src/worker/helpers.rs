@@ -86,6 +86,22 @@ pub(super) fn fetch_selected_body(
     read_observed_body(id, &raw, autocrypt)
 }
 
+pub(super) fn learn_projected_autocrypt(
+    backend: &mut dyn MailBackend,
+    mailbox: &str,
+    id: &MessageId,
+    raw: &[u8],
+    identity: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(identity) = identity
+        && crate::openpgp::autocrypt::header_observation(raw).is_none()
+        && let Some(headers) = backend.fetch_autocrypt_headers(mailbox, id)?
+    {
+        crate::openpgp::autocrypt::observe(identity, headers.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn read_observed_body(
     id: &MessageId,
     raw: &[u8],
@@ -154,6 +170,21 @@ pub(super) fn attachment_event(
     })
 }
 
+struct PreviewWriter(Vec<u8>);
+
+impl std::io::Write for PreviewWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > (24usize * 1024 * 1024).saturating_sub(self.0.len()) {
+            return Err(std::io::Error::other("attachment exceeds the preview limit; open or save it instead"));
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn download_attachment_job(
     backend: &mut dyn MailBackend,
     mailbox: &str,
@@ -165,14 +196,14 @@ pub(super) fn download_attachment_job(
                 file.size <= 24 * 1024 * 1024,
                 "attachment exceeds the preview limit; open or save it instead"
             );
-            let mut data = Vec::new();
+            let mut data = PreviewWriter(Vec::new());
             backend.download_native_attachment_into(mailbox, &file, &mut data)?;
             Ok(RemoteAttachmentResult::Preview {
                 index,
                 file: OutgoingAttachment {
                     filename: file.filename,
                     content_type: file.content_type,
-                    data,
+                    data: data.0,
                 },
             })
         }
@@ -296,7 +327,14 @@ pub(super) fn new_mail_preview(
     let mut sender = String::new();
     let mut subject = String::new();
     let mut excerpt = String::new();
-    if let Ok(raw) = backend.notification_raw(mailbox, &candidate)
+    if let Some(result) = backend.notification_preview(mailbox, &candidate) {
+        if let Ok((from, title, body)) = result {
+            id = Some(candidate.clone());
+            sender = from;
+            subject = title;
+            excerpt = body;
+        }
+    } else if let Ok(raw) = backend.notification_raw(mailbox, &candidate)
         && raw.len() <= crate::mail::MAX_BODY_MESSAGE_BYTES
         && let Ok(message) = crate::mail::parse_summary(
             candidate.clone(),
@@ -354,7 +392,11 @@ pub(super) fn crypto_action(kind: &ActionKind) -> Option<WorkerEventKind> {
     let result = match kind {
         ActionKind::LearnAutocrypt { identity, headers } => {
             for raw in headers.iter().take(32) {
-                let _ = observe(identity, raw.as_bytes());
+                if let Err(error) = observe(identity, raw.as_bytes()) {
+                    return Some(WorkerEventKind::AutocryptResult(Err(format!(
+                        "Autocrypt key learning failed: {error:#}"
+                    ))));
+                }
             }
             return None;
         }
@@ -378,4 +420,21 @@ pub(super) fn crypto_action(kind: &ActionKind) -> Option<WorkerEventKind> {
     Some(WorkerEventKind::AutocryptResult(
         result.map_err(|e| format!("{e:#}")),
     ))
+}
+
+#[cfg(test)]
+mod preview_writer_tests {
+    use super::PreviewWriter;
+    use std::io::Write;
+
+    #[test]
+    fn preview_limit_checks_actual_bytes_not_a_remote_size_hint() {
+        let limit = 24 * 1024 * 1024;
+        let mut writer = PreviewWriter(vec![0; limit - 1]);
+        assert!(writer.write_all(&[1, 2]).is_err());
+        assert_eq!(writer.0.len(), limit - 1);
+        writer.write_all(&[1]).unwrap();
+        assert_eq!(writer.0.len(), limit);
+        assert!(writer.write_all(&[2]).is_err());
+    }
 }

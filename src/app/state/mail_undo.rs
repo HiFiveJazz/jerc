@@ -356,6 +356,7 @@ impl App {
         let label = match &kind {
             MutationKind::Delete => "deleting message(s)…",
             MutationKind::Archive { .. } => "archiving message(s)…",
+            MutationKind::Spam { junk, .. } => if *junk { "reporting spam…" } else { "reporting not spam…" },
             MutationKind::Move { destination }
                 if account.mailboxes.iter().any(|mailbox| {
                     mailbox.name == *destination && mailbox.role == MailboxRole::Trash

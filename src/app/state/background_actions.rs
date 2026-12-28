@@ -34,6 +34,7 @@ impl App {
             || self.mail_undo_deadline().is_some()
             || self.accounts.iter().any(|account| {
                 account.worker.has_unacknowledged_writes()
+                    || (account.capabilities.is_some() && !account.queued_seen.is_empty())
                     || (account.capabilities.is_some()
                         && (account
                             .outbox
@@ -53,7 +54,8 @@ impl App {
             || self
                 .accounts
                 .iter()
-                .any(|account| account.worker.has_unacknowledged_writes())
+                .any(|account| account.worker.has_unacknowledged_writes()
+                    || (account.capabilities.is_some() && !account.queued_seen.is_empty()))
     }
 
     #[cfg(unix)]
@@ -61,6 +63,7 @@ impl App {
         for account in &mut self.accounts {
             account.pump_outbox();
             account.pump_deferred_mutations();
+            account.pump_queued_seen();
         }
     }
 
@@ -68,6 +71,11 @@ impl App {
     /// previous process died before its scheduled send time.
     pub(crate) fn pump_scheduled_outbox(&mut self) {
         for account in &mut self.accounts {
+            if account.capabilities.is_none() {
+                account.offline_notice_sends.extend(account.outbox.iter().filter(|entry|
+                    entry.state == SendState::Queued && entry.remaining_delay().is_zero())
+                    .map(|entry| entry.id.clone()));
+            }
             if account.outbox.iter().any(|entry| {
                 entry.state == SendState::Queued
                     && entry.not_before_ms.is_some()

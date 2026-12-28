@@ -177,6 +177,12 @@ pub enum ActionKind {
         destination: String,
         ids: Vec<MessageId>,
     },
+    ReportSpam {
+        source: String,
+        destination: String,
+        ids: Vec<MessageId>,
+        junk: bool,
+    },
     ArchiveMany {
         source: String,
         destination: String,
@@ -614,6 +620,7 @@ fn is_foreground_write(kind: &ActionKind) -> bool {
             | ActionKind::DeleteMany { .. }
             | ActionKind::Move { .. }
             | ActionKind::MoveMany { .. }
+            | ActionKind::ReportSpam { .. }
             | ActionKind::ArchiveMany { .. }
             | ActionKind::UnarchiveMany { .. }
             | ActionKind::UndoMove { .. }

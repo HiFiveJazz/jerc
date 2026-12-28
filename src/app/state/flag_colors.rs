@@ -119,7 +119,7 @@ impl AccountState {
             })
             .map(|pending| pending.request_id)
             .collect::<Vec<_>>();
-        self.worker.has_unacknowledged_writes_except(&durable)
+        !self.queued_seen.is_empty() || self.worker.has_unacknowledged_writes_except(&durable)
     }
 
     fn queue_flag_intent(&mut self, entry: cache::FlagIntent) -> std::io::Result<()> {

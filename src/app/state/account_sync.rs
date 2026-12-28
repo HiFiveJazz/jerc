@@ -412,6 +412,7 @@ impl AccountState {
     pub(super) fn has_inflight_count_writes(&self) -> bool {
         !self.pending_seen.is_empty()
             || !self.pending_seen_counts.is_empty()
+            || !self.queued_seen.is_empty()
             || !self.inflight_deferred_seen.is_empty()
             || !self.pending_mutation_labels.is_empty()
     }
@@ -428,6 +429,7 @@ impl AccountState {
                         || match &entry.kind {
                             cache::DeferredMutationKind::Delete => false,
                             cache::DeferredMutationKind::Move { destination }
+                            | cache::DeferredMutationKind::Spam { destination, .. }
                             | cache::DeferredMutationKind::Archive { destination }
                             | cache::DeferredMutationKind::Unarchive { destination } => {
                                 destination == name
@@ -501,6 +503,10 @@ impl App {
     /// visible account. No bodies and no full folder scans.
     pub fn poll_inboxes(&mut self) {
         let visible_account = self.account_index;
+        let now = Instant::now();
+        let configured = self.inbox_poll_interval;
+        let faster_graph = configured == Duration::from_secs(20)
+            && self.accounts.iter().any(|account| account.graph);
         for (index, account) in self.accounts.iter_mut().enumerate() {
             if account.capabilities.is_none()
                 || account.connecting
@@ -509,6 +515,15 @@ impl App {
                 || !account.pending_mutation_labels.is_empty()
             {
                 continue;
+            }
+            // Keep IMAP/JMAP's ordinary cadence (including healthy IDLE
+            // safety polling) when Graph uses the faster default.
+            if faster_graph {
+                let interval = if account.graph { Duration::from_secs(5) } else { configured };
+                if account.last_periodic_poll.is_some_and(|last| now.duration_since(last) < interval) {
+                    continue;
+                }
+                account.last_periodic_poll = Some(now);
             }
             let active = (index == visible_account)
                 .then_some(account.current_mailbox.as_deref())
@@ -530,7 +545,7 @@ impl App {
             || account.status_requests.busy()
             || account.mailboxes_loading
             || account.messages_loading
-            || !account.pending_bodies.is_empty()
+            || (!account.graph && !account.pending_bodies.is_empty())
             || account.has_inflight_count_writes()
         {
             return;

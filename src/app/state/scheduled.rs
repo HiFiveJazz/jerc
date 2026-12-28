@@ -13,6 +13,7 @@ pub(crate) struct ScheduledRow {
     due: u64,
     pub(crate) remote: bool,
     pub(crate) verified: bool,
+    pub(crate) experimental: bool,
 }
 
 #[derive(Default)]
@@ -75,6 +76,8 @@ impl App {
                     .unwrap_or_else(|| "invalid time".to_owned());
                 view.rows.push(ScheduledRow {
                     owner, id: record.id.clone(), due, remote: record.state == SendState::ServerScheduled,
+                    experimental: record.server_submission.as_deref().and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+                        .is_some_and(|receipt| receipt["provider"].as_str() == Some("graph")),
                     verified: record.server_submission.as_deref().and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
                         .is_some_and(|receipt| receipt["verified"].as_bool() == Some(true)),
                     sender: record.message.to.clone(),
@@ -152,7 +155,13 @@ impl App {
             KeyCode::Char('g') => view.pending_g = true,
             KeyCode::Char('G') => view.selected = view.rows.len().saturating_sub(1),
             KeyCode::Enter if !view.rows.is_empty() => { view.detail = true; view.detail_scroll = 0; }
-            KeyCode::Char('d') if !view.rows.is_empty() => view.confirm = true,
+            KeyCode::Char('d') if !view.rows.is_empty() => {
+                if view.rows.get(view.selected).is_some_and(|row| row.experimental) {
+                    self.status = StatusLine::error("Graph cancellation unverified; inspect Outlook");
+                } else {
+                    view.confirm = true;
+                }
+            }
             KeyCode::Char('r') => self.open_scheduled_view(),
             _ => {}
         }
@@ -213,7 +222,9 @@ impl App {
                 next[index].server_submission = Some(submission);
                 next[index].state = SendState::ServerScheduled;
                 next[index].try_server_schedule = false;
-                if !verified {
+                if receipt["provider"].as_str() == Some("graph") {
+                    StatusLine::error("Experimental Graph submission accepted; delivery time unverified")
+                } else if !verified {
                     StatusLine::error("Server accepted submission but delivery time is unverified; check Scheduled Email")
                 } else if !filed {
                     StatusLine::notify("Scheduled on server; Sent filing unconfirmed")

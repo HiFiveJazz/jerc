@@ -21,7 +21,8 @@ impl AccountState {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("offline outbox storage unavailable"))?;
         let mut next = self.outbox.clone();
-        let offline_id = self.capabilities.is_none().then(|| message.id.clone());
+        let offline_id = (self.capabilities.is_none() && message.remaining_delay().is_zero())
+            .then(|| message.id.clone());
         next.push(message);
         store.save(&next)?;
         if let Some(id) = offline_id {

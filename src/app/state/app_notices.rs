@@ -60,6 +60,11 @@ impl App {
             }
             let mut queued_sends = 0usize;
             for entry in &account.outbox {
+                // A future scheduled send (or undo-send delay) is waiting by
+                // design, not because synchronization failed.
+                if !entry.remaining_delay().is_zero() {
+                    continue;
+                }
                 let was_offline = account.offline_notice_sends.contains(&entry.id);
                 if !(was_offline || account.capabilities.is_none()) {
                     continue;

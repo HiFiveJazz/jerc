@@ -139,6 +139,9 @@ pub(super) fn run_status_worker(
                             cache.as_ref(),
                         )?
                     };
+                    if !cache_only {
+                        learn_projected_autocrypt(&mut *backend, &mailbox, &id, &raw, autocrypt.as_deref())?;
+                    }
                     crate::app::Composer::prepare_original_observed(
                         &summary,
                         id.clone(),

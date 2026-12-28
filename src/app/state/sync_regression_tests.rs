@@ -2924,3 +2924,30 @@ fn stale_worker_and_image_completions_do_not_request_frames() {
         })
     );
 }
+
+#[test]
+fn repeated_non_imap_seen_toggles_coalesce_while_write_is_in_flight() {
+    let (_root, mut app) = super::test_support::bulk_seen_fixture();
+    let account = app.account_mut().unwrap();
+    account.cache_identities.clear();
+    account.unverified_mailboxes.clear();
+    let id = account.messages[0].id.clone();
+    let mailbox = "INBOX".to_owned();
+    account.pending_seen.insert(id.clone(), 123);
+    account.pending_seen_counts.insert(123, (mailbox.clone(), id.clone(), true));
+    account.apply_seen_flag(&id, true);
+
+    for _ in 0..100 {
+        assert!(account.request_seen(id.clone(), false));
+        assert!(account.messages[0].unread());
+        assert_eq!(account.queued_seen.len(), 1);
+        assert!(account.request_seen(id.clone(), true));
+        assert!(!account.messages[0].unread());
+        assert!(account.queued_seen.is_empty());
+    }
+    assert!(account.request_seen(id.clone(), false));
+    assert!(!account.queued_seen[&(mailbox, id.clone())].seen);
+    account.overlay_deferred_seen();
+    assert!(account.messages[0].unread());
+    assert_eq!(account.pending_seen_counts.len(), 1);
+}

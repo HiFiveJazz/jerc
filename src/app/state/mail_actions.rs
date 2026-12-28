@@ -150,6 +150,7 @@ impl AccountState {
         self.invalidate_sync_checkpoint(source);
         self.queue_count_reconciliation(source);
         if let cache::DeferredMutationKind::Move { destination }
+        | cache::DeferredMutationKind::Spam { destination, .. }
         | cache::DeferredMutationKind::Archive { destination }
         | cache::DeferredMutationKind::Unarchive { destination } = &entry.kind
         {
@@ -192,6 +193,7 @@ impl AccountState {
                     .min(folder.total);
             }
             if let cache::DeferredMutationKind::Move { destination }
+            | cache::DeferredMutationKind::Spam { destination, .. }
             | cache::DeferredMutationKind::Archive { destination }
             | cache::DeferredMutationKind::Unarchive { destination } = &entry.kind
                 && self.count_baselines.contains_key(destination)
@@ -313,6 +315,12 @@ impl AccountState {
                     destination: destination.clone(),
                     ids: entry.ids.clone(),
                 },
+                cache::DeferredMutationKind::Spam { destination, junk } => ActionKind::ReportSpam {
+                    source: entry.mailbox.clone(),
+                    destination: destination.clone(),
+                    ids: entry.ids.clone(),
+                    junk: *junk,
+                },
                 cache::DeferredMutationKind::Archive { destination } => ActionKind::ArchiveMany {
                     source: entry.mailbox.clone(),
                     destination: destination.clone(),
@@ -366,6 +374,7 @@ impl AccountState {
             let destination = match &entry.kind {
                 cache::DeferredMutationKind::Delete => None,
                 cache::DeferredMutationKind::Move { destination }
+                | cache::DeferredMutationKind::Spam { destination, .. }
                 | cache::DeferredMutationKind::Archive { destination }
                 | cache::DeferredMutationKind::Unarchive { destination } => {
                     Some(destination.as_str())
@@ -720,7 +729,7 @@ impl App {
         self.start_mutation(source, ids, kind);
     }
 
-    /// Toggle spam by moving the selected message(s) to Junk, or back to Inbox.
+    /// Report spam/not spam and move the selected messages to the corresponding folder.
     /// Use discovered mailbox roles rather than guessing Gmail or Outlook paths.
     pub(super) fn toggle_spam_selected(&mut self) {
         let ids = self.selected_message_ids();
@@ -755,9 +764,7 @@ impl App {
             });
             return;
         };
-        // Move is the existing IMAP worker operation, which already updates
-        // the source list and invalidates the destination cache.
-        self.start_mutation(source, ids, MutationKind::Move { destination });
+        self.start_mutation(source, ids, MutationKind::Spam { destination, junk: !in_junk });
     }
 
     pub(super) fn archive_selected(&mut self) {
@@ -975,6 +982,10 @@ impl AccountState {
                 MutationKind::Move { destination } => cache::DeferredMutationKind::Move {
                     destination: destination.clone(),
                 },
+                MutationKind::Spam { destination, junk } => cache::DeferredMutationKind::Spam {
+                    destination: destination.clone(),
+                    junk: *junk,
+                },
                 MutationKind::Archive { destination } => cache::DeferredMutationKind::Archive {
                     destination: destination.clone(),
                 },
@@ -1020,6 +1031,16 @@ impl AccountState {
                     ids: ids.to_vec(),
                 },
                 "message(s) moved",
+                Some(destination.clone()),
+            ),
+            MutationKind::Spam { destination, junk } => (
+                ActionKind::ReportSpam {
+                    source: source.to_owned(),
+                    destination: destination.clone(),
+                    ids: ids.to_vec(),
+                    junk: *junk,
+                },
+                if *junk { "message(s) moved to Junk" } else { "message(s) moved to Inbox" },
                 Some(destination.clone()),
             ),
             MutationKind::Archive { destination } => (
@@ -1069,7 +1090,7 @@ impl AccountState {
                 adjustment.source = (old.0 - folder.total, old.1 - folder.unread);
             }
         }
-        if let MutationKind::Move { destination } | MutationKind::Archive { destination } = kind {
+        if let MutationKind::Move { destination } | MutationKind::Spam { destination, .. } | MutationKind::Archive { destination } = kind {
             self.queue_count_reconciliation(destination);
             // A label-based destination may already contain these messages.
             // Wait for the server rather than increasing its count twice.
@@ -1104,7 +1125,7 @@ impl AccountState {
         let account = self;
         if account.current_mailbox.as_deref() != Some(source) {
             account.invalidate_remote_folder(source);
-            if let MutationKind::Move { destination } | MutationKind::Archive { destination } = kind
+            if let MutationKind::Move { destination } | MutationKind::Spam { destination, .. } | MutationKind::Archive { destination } = kind
             {
                 account.invalidate_remote_folder(destination);
             }
@@ -1163,7 +1184,7 @@ impl AccountState {
             .min(account.messages.len().saturating_sub(1));
         account.normalize_search_selection();
 
-        if let MutationKind::Move { destination } | MutationKind::Archive { destination } = kind {
+        if let MutationKind::Move { destination } | MutationKind::Spam { destination, .. } | MutationKind::Archive { destination } = kind {
             // A destination cache cannot know the destination UIDs yet.
             if !account.unverified_mailboxes.contains(source) {
                 account.forget_cached_folder(destination);

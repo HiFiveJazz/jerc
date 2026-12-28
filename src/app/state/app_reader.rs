@@ -411,6 +411,12 @@ impl App {
 
     pub(super) fn toggle_remote_images(&mut self) {
         self.reader_images_enabled = !self.reader_images_enabled;
+        if self.reader_images_enabled
+            && let Some(account) = self.account_mut()
+            && account.selected_body().is_some_and(|body| body.html_source.is_some())
+        {
+            account.prefer_html = true;
+        }
         self.reader_image = None;
         self.reader_image_pending = None;
         self.reader_image_size_hint = None;

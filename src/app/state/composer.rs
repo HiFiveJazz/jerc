@@ -270,7 +270,7 @@ impl Composer {
         // Decrypt only on this explicit composition action. Keep the
         // original routing headers for recipient selection and attribution;
         // neither the outer From nor a signature is assumed authenticated.
-        let inner = crate::openpgp::decrypt_observed(&raw, autocrypt)?.map(|(inner, _)| inner);
+        let inner = crate::openpgp::decrypt_observed_for_reply(&raw, autocrypt)?.map(|(inner, _)| inner);
         let encrypted = inner.is_some();
         match intent {
             ComposeIntent::Forward => {

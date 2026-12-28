@@ -43,7 +43,13 @@ impl App {
 
     #[must_use]
     pub fn inbox_poll_interval(&self) -> Duration {
-        self.inbox_poll_interval
+        if self.inbox_poll_interval == Duration::from_secs(20)
+            && self.accounts.iter().any(|account| account.graph)
+        {
+            Duration::from_secs(5)
+        } else {
+            self.inbox_poll_interval
+        }
     }
 
     /// Audio-only mute, independent of the desktop notification toggle.

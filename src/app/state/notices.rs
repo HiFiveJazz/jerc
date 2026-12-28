@@ -163,6 +163,9 @@ impl App {
                     cache::DeferredMutationKind::Move { destination } => {
                         format!("Move to {destination}")
                     }
+                    cache::DeferredMutationKind::Spam { destination, junk } => {
+                        format!("Report {} and move to {destination}", if *junk { "junk" } else { "not junk" })
+                    }
                     cache::DeferredMutationKind::Archive { destination } => {
                         format!("Archive to {destination}")
                     }

@@ -79,6 +79,9 @@ impl App {
                     cache::DeferredMutationKind::Move { destination } => {
                         format!("Move to {destination}")
                     }
+                    cache::DeferredMutationKind::Spam { destination, junk } => {
+                        format!("Report {} and move to {destination}", if *junk { "junk" } else { "not junk" })
+                    }
                     cache::DeferredMutationKind::Archive { destination } => {
                         format!("Archive to {destination}")
                     }
@@ -191,6 +194,7 @@ impl App {
                     account.invalidate_remote_folder(&entry.mailbox);
                     account.unverified_mailboxes.insert(entry.mailbox.clone());
                     if let cache::DeferredMutationKind::Move { destination }
+                    | cache::DeferredMutationKind::Spam { destination, .. }
                     | cache::DeferredMutationKind::Archive { destination }
                     | cache::DeferredMutationKind::Unarchive { destination } = &entry.kind
                     {

@@ -98,6 +98,7 @@ impl App {
                             .and_then(|entry| match &entry.kind {
                                 cache::DeferredMutationKind::Delete => None,
                                 cache::DeferredMutationKind::Move { destination }
+                                | cache::DeferredMutationKind::Spam { destination, .. }
                                 | cache::DeferredMutationKind::Archive { destination }
                                 | cache::DeferredMutationKind::Unarchive { destination } => {
                                     Some(destination.clone())

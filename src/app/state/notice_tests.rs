@@ -222,6 +222,10 @@ fn offline_outbox_notice_clears_only_after_confirmed_send() {
     let id = entry.id.clone();
     app.accounts[0].offline_notice_sends.insert(id.clone());
     app.accounts[0].outbox.push(entry);
+    app.accounts[0].outbox[0].defer_until(Instant::now() + Duration::from_secs(3600));
+    assert!(!app.visible_warnings().iter().any(|line| line.contains("queued for sending")),
+        "future scheduled mail is not offline synchronization work");
+    app.accounts[0].outbox[0].not_before_ms = None;
     assert!(
         app.visible_warnings()
             .iter()

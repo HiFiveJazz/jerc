@@ -9,6 +9,7 @@ impl App {
         let pending_compose = self.pending_compose.as_ref().map(|pending| pending.account);
         let pending_draft = self.pending_draft.as_ref().map(|pending| pending.account);
         for (index, account) in self.accounts.iter_mut().enumerate() {
+            account.pump_queued_seen();
             let elapsed = account.sync_progress_at.map(|started| started.elapsed());
             let recovery_timeout = if account.connecting || account.mailboxes_loading {
                 FOREGROUND_RECOVERY_TIMEOUT

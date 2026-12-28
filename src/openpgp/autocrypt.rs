@@ -412,6 +412,67 @@ fn import_key(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// GnuPG's keyring survives deletion of Jerc's data directory. Recover only
+/// an unambiguous matching secret primary, never silently rotate an existing
+/// identity. The bracketed selector is GnuPG's exact mailbox match.
+fn secret_primary_fingerprints(records: &str) -> Result<Vec<String>> {
+    let mut primary = false;
+    let mut keys = Vec::new();
+    for line in records.lines() {
+        let mut fields = line.split(':');
+        match fields.next() {
+            Some("sec") => primary = true,
+            Some("ssb") | Some("pub") | Some("sub") => primary = false,
+            Some("fpr") if primary => {
+                let key = fields.nth(8).context("missing GnuPG primary fingerprint")?;
+                keys.push(fingerprint(key)?);
+                primary = false;
+            }
+            _ => {}
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(keys)
+}
+
+fn missing_secret_key(status: &str) -> bool {
+    // The low 16 bits of a gpg-error status number hold the error code.
+    status.lines().any(|line| line.strip_prefix("[GNUPG:] ERROR keylist.getkey ")
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_some_and(|code| code & 0xffff == 17))
+}
+
+fn recover_own_key(sender: &str) -> Result<Option<String>> {
+    let selector = format!("<{sender}>");
+    let listing = run_gpg(&["--with-colons", "--list-secret-keys", &selector], None)?;
+    if !listing.status.success() {
+        ensure!(missing_secret_key(&String::from_utf8_lossy(&listing.stderr))
+            && secret_primary_fingerprints(std::str::from_utf8(&listing.stdout)?)?.is_empty(),
+            "Autocrypt: cannot inspect GnuPG secret keys; check gpg-agent and keyring permissions");
+        // A public key without its private part is not permission to replace
+        // an identity. In particular, another Jerc account may have learned it.
+        let public = run_gpg(&["--with-colons", "--list-keys", &selector], None)?;
+        ensure!(!public.status.success()
+            && String::from_utf8_lossy(&public.stderr).lines().any(|line|
+                line.strip_prefix("[GNUPG:] ERROR keylist.getkey ")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .is_some_and(|code| code & 0xffff == 9)),
+            "Autocrypt: existing public key or unreadable keyring; restore your secret key before sending");
+        return Ok(None);
+    }
+    let keys = secret_primary_fingerprints(std::str::from_utf8(&listing.stdout)?)?;
+    ensure!(keys.len() == 1,
+        "Autocrypt: multiple or ambiguous secret keys for this address; set self_key to the intended full fingerprint");
+    let key = keys.into_iter().next().context("missing GnuPG secret key")?;
+    let uid_matches = std::str::from_utf8(&listing.stdout)?.lines().any(|line| {
+        line.starts_with("uid:") && line.split(':').nth(9) == Some(selector.as_str())
+    });
+    ensure!(uid_matches,
+        "Autocrypt: existing key does not have Jerc's exact mailbox UID; set self_key explicitly");
+    Ok(Some(key))
+}
+
 fn generate_key(sender: &str) -> Result<String> {
     let uid = format!("<{sender}>");
     let output = run_gpg(
@@ -428,7 +489,7 @@ fn generate_key(sender: &str) -> Result<String> {
         ],
         None,
     )?;
-    ensure!(output.status.success(), "Autocrypt key generation failed");
+    ensure!(output.status.success(), "Autocrypt key generation failed; check gpg-agent, permissions and existing keys for this address");
     let key = String::from_utf8_lossy(&output.stderr)
         .lines()
         .find_map(|line| line.strip_prefix("[GNUPG:] KEY_CREATED P "))
@@ -472,12 +533,18 @@ fn export_key(key: &str) -> Result<Vec<u8>> {
         "Autocrypt key is unusable"
     );
     let secret = run_gpg(&["--with-colons", "--list-secret-keys", key], None)?;
+    let secret_records = std::str::from_utf8(&secret.stdout)?;
     ensure!(
         secret.status.success()
-            && String::from_utf8_lossy(&secret.stdout)
-                .lines()
-                .any(|l| l.starts_with("sec:")),
-        "Autocrypt requires the sender's secret key"
+            && secret_records.lines().any(|l| l.starts_with("sec:"))
+            && secret_records.lines().any(|line| {
+                let fields: Vec<_> = line.split(':').collect();
+                fields.first() == Some(&"ssb")
+                    && fields.get(11).is_some_and(|value| value.contains('e'))
+                    && !fields.get(1).is_some_and(|value| matches!(*value, "r" | "e" | "d" | "i"))
+                    && fields.get(14).is_some_and(|value| !value.is_empty() && *value != "#")
+            }),
+        "Autocrypt requires the sender's secret primary and encryption subkey"
     );
     Ok(output.stdout)
 }
@@ -512,13 +579,14 @@ pub(crate) fn prepare(
     let own = match plan.own {
         Some(key) => key,
         None => {
-            let key = generate_key(&sender)?;
-            state.own = Some(key.clone());
-            write_state(&path, &state)?;
-            key
+            match recover_own_key(&sender)? {
+                Some(key) => key,
+                None => generate_key(&sender)?,
+            }
         }
     };
-    let keydata = export_key(&own)?;
+    let keydata = export_key(&own)
+        .context("Autocrypt: sender key unusable; restore its secret encryption subkey or configure a compatible self_key")?;
     if state.own.as_ref() != Some(&own) {
         state.own = Some(own.clone());
         write_state(&path, &state)?;

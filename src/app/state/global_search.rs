@@ -24,6 +24,7 @@ pub(crate) struct GlobalView {
     pending_delete: Option<Vec<GlobalHit>>,
     pending_g: bool,
     count: Option<usize>,
+    preview_hit: Option<GlobalHit>,
     origin_account: usize,
     origin_mailbox: Option<String>,
 }
@@ -38,6 +39,7 @@ impl App {
         self.global_view = Some(GlobalView {
             inbox_only, query: String::new(), selected: 0, rows: Vec::new(),
             editing: !inbox_only, scroll: 0, height: 1, smooth_target: None, pending_g: false, count: None, visual_anchor: None, marked: HashSet::new(), pending_delete: None,
+            preview_hit: None,
             origin_account: self.account_index,
             origin_mailbox: self.account().and_then(|account| account.current_mailbox.clone()),
         });
@@ -87,6 +89,7 @@ impl App {
         sort_hits(&mut rows);
         rows.truncate(1000);
         view.rows = rows;
+        view.preview_hit = None;
         view.visual_anchor = None;
         view.marked.clear();
         view.selected = view.selected.min(view.rows.len().saturating_sub(1));
@@ -105,6 +108,10 @@ impl App {
             account.persist_current_navigation();
             account.mailbox_index = index;
             Self::activate_selected_mailbox(account, false);
+        }
+        if self.preview_split && let Some(account) = self.account_mut() {
+            account.request_selected_body();
+            Self::mark_cached_selected_seen(account);
         }
         self.status = StatusLine::context("ready");
     }
@@ -223,6 +230,11 @@ impl App {
                     view.pending_delete = Some(hits);
                 }
             }
+            KeyCode::Char('p') => {
+                view.preview_hit = None;
+                self.handle_command(Command::TogglePreviewSplit);
+            }
+            KeyCode::Char('b') => self.handle_command(Command::ToggleSidebar),
             KeyCode::Char('/') => view.editing = true,
             KeyCode::Up | KeyCode::Char('k') => view.selected = bounded_index(view.selected, view.rows.len(), -amount),
             KeyCode::Down | KeyCode::Char('j') => view.selected = bounded_index(view.selected, view.rows.len(), amount),
@@ -248,7 +260,9 @@ impl App {
     // Seen paths. Check a fresh generation and row membership before each
     // submission; no synthetic or cross-mailbox UIDs can reach the worker.
     fn global_mutate(&mut self, hits: Vec<GlobalHit>, delete: bool) {
-        let seen = hits.iter().any(|hit| hit.summary.unread());
+        let seen = hits.iter().any(|hit| self.accounts.get(hit.account)
+            .and_then(|account| account.cached_folder_summary(&hit.mailbox, &hit.summary.id))
+            .unwrap_or(&hit.summary).unread());
         let mut groups = std::collections::BTreeMap::<(usize, String), Vec<GlobalHit>>::new();
         for hit in hits {
             groups.entry((hit.account, hit.mailbox.clone())).or_default().push(hit);
@@ -299,29 +313,33 @@ impl App {
             else { StatusLine::error(format!("Queued {accepted}; skipped {skipped} stale or busy message(s)")) };
     }
 
-    fn open_global_hit(&mut self, hit: GlobalHit) {
-        let Some(account) = self.accounts.get(hit.account) else { return; };
+    /// Resolve a unified/search row into the real account and folder used
+    /// by the ordinary reader. Browsing cached hits does not refresh a folder
+    /// on each cursor movement.
+    fn focus_global_hit(&mut self, hit: &GlobalHit, refresh: bool) -> bool {
+        let Some(account) = self.accounts.get(hit.account) else { return false; };
         let Some(folder) = account.mailboxes.iter().position(|folder| folder.name == hit.mailbox) else {
             self.status = StatusLine::error("Mailbox changed; refresh global search");
-            return;
+            return false;
         };
         self.select_account(hit.account);
-        self.close_message();
-        let Some(account) = self.account_mut() else { return; };
+        let Some(account) = self.account_mut() else { return false; };
         if account.current_mailbox.as_deref() != Some(hit.mailbox.as_str()) || account.native_view.is_some() {
             account.save_current_cache();
             account.persist_current_navigation();
             account.mailbox_index = folder;
-            Self::activate_selected_mailbox(account, false);
+            if refresh || !account.restore_cached_mailbox(&hit.mailbox) {
+                Self::activate_selected_mailbox(account, false);
+            }
         }
         let generation = account.cache_identities.get(&hit.mailbox).map(CacheIdentity::generation);
         if generation != hit.generation {
             self.status = StatusLine::error("Mailbox identity changed; refresh global search");
-            return;
+            return false;
         }
         let Some(index) = account.messages.iter().position(|message| message.id == hit.summary.id) else {
             self.status = StatusLine::error("Result no longer loaded; refresh global search");
-            return;
+            return false;
         };
         // Expand the relevant conversation without changing the user's
         // threading preference. Never open a different representative.
@@ -334,10 +352,57 @@ impl App {
         }
         account.keep_message_cursor_visible();
         if account.selected_message().is_some_and(|message| message.id == hit.summary.id) {
-            self.open_selection();
+            true
         } else {
             self.status = StatusLine::error("Result no longer available");
+            false
         }
+    }
+
+    fn open_global_hit(&mut self, hit: GlobalHit) {
+        self.close_message();
+        if self.focus_global_hit(&hit, true) {
+            self.open_selection();
+        }
+    }
+
+    /// Called by the shared browser layout only while its split is visible.
+    /// A selection change issues one ordinary reader request. Repainting,
+    /// including an error repaint, never repeats the request.
+    pub(crate) fn prepare_global_preview(&mut self) -> bool {
+        let Some(view) = self.global_view.as_ref() else { return false; };
+        let Some(hit) = view.rows.get(view.selected).cloned() else { return false; };
+        let same_target = view.preview_hit.as_ref().is_some_and(|previous|
+            previous.account == hit.account && previous.mailbox == hit.mailbox
+                && previous.generation == hit.generation && previous.summary.id == hit.summary.id);
+        let resolved = self.account_index == hit.account && self.account().is_some_and(|account|
+            account.current_mailbox.as_ref() == Some(&hit.mailbox)
+                && account.cache_identities.get(&hit.mailbox).map(CacheIdentity::generation) == hit.generation
+                && account.selected_message().is_some_and(|message| message.id == hit.summary.id));
+        if same_target {
+            return resolved;
+        }
+        if view.smooth_target.is_some() {
+            return false;
+        }
+        if let Some(view) = self.global_view.as_mut() {
+            view.preview_hit = Some(hit.clone());
+        }
+        let status = self.status.clone();
+        if !self.focus_global_hit(&hit, false) {
+            return false;
+        }
+        self.status = status;
+        self.reader_navigation = ReaderNavigation::default();
+        self.reader_image = None;
+        self.reader_image_pending = None;
+        self.reader_image_size_hint = None;
+        if let Some(account) = self.account_mut() {
+            account.preview_scroll = 0;
+            account.request_selected_body();
+            Self::mark_cached_selected_seen(account);
+        }
+        true
     }
 }
 

@@ -37,7 +37,8 @@ impl App {
                 account.bodies.insert(id.clone(), body);
                 account.trim_preview_bodies();
 
-                if (self.message_open || self.preview_split)
+                if event.account == self.account_index
+                    && (self.message_open || self.preview_split)
                     && account
                         .selected_message()
                         .is_some_and(|message| message.id == id && message.unread())

@@ -40,6 +40,18 @@ fn decide(config: &OpenPgpConfig, state: &State, recipients: &[&str]) -> Result<
 }
 
 #[test]
+fn secret_listing_only_recovers_primary_fingerprints() {
+    let first = "A".repeat(40);
+    let second = "B".repeat(40);
+    let sub = "C".repeat(40);
+    let listing = format!("sec:\nfpr:::::::::{first}:\nuid:\nssb:\nfpr:::::::::{sub}:\nsec:\nfpr:::::::::{second}:\n");
+    assert_eq!(secret_primary_fingerprints(&listing).unwrap(), vec![first, second]);
+    assert!(missing_secret_key("[GNUPG:] ERROR keylist.getkey 17"));
+    assert!(!missing_secret_key("[GNUPG:] ERROR keylist.getkey 9"));
+    assert!(!missing_secret_key("[GNUPG:] ERROR keylist.getkey 33554509"));
+}
+
+#[test]
 fn first_contact_is_plaintext_then_mutual_exchange_encrypts() {
     let mut state = State::default();
     assert!(!decide(&config(), &state, &[BOB]).unwrap().encrypted());
@@ -207,6 +219,15 @@ fn real_autocrypt_exchange() {
                 assert!(super::super::decrypt(&wire).unwrap().is_none());
                 fs::write(root.join("alice.eml"), wire).unwrap();
             }
+            "alice-recover" => {
+                let path = state_path(ALICE).unwrap();
+                let key = read_state(&path).unwrap().own.unwrap();
+                fs::remove_file(&path).unwrap();
+                let (raw, envelope) = message(ALICE, BOB);
+                let wire = prepare(&raw, &envelope, &config).unwrap();
+                assert!(super::super::decrypt(&wire).unwrap().is_none());
+                assert_eq!(read_state(&path).unwrap().own.as_deref(), Some(key.as_str()));
+            }
             "bob-reply" => {
                 observe(BOB, &fs::read(root.join("alice.eml")).unwrap()).unwrap();
                 let (raw, envelope) = message(BOB, ALICE);
@@ -321,6 +342,7 @@ fn real_autocrypt_exchange() {
     }
     for (stage, who) in [
         ("alice-first", "alice"),
+        ("alice-recover", "alice"),
         ("bob-reply", "bob"),
         ("alice-reply", "alice"),
         ("carol-first", "carol"),

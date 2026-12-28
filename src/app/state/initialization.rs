@@ -56,7 +56,8 @@ impl App {
                     .collect();
                 let offline_notice_sends = outbox
                     .iter()
-                    .filter(|entry| entry.state == crate::outgoing::outbox::SendState::Queued)
+                    .filter(|entry| entry.state == crate::outgoing::outbox::SendState::Queued
+                        && entry.remaining_delay().is_zero())
                     .map(|entry| entry.id.clone())
                     .collect();
                 let cache_identities = snapshot
@@ -163,6 +164,7 @@ impl App {
                     flag_store,
                     deferred_flags,
                     pending_seen_counts: HashMap::new(),
+                    queued_seen: HashMap::new(),
                     count_baselines: HashMap::new(),
                     mutation_count_adjustments: HashMap::new(),
                     deferred_seen,
@@ -183,6 +185,8 @@ impl App {
                     inbox_notifications: InboxNotifications::default(),
                     pending_inbox_refresh: false,
                     jmap,
+                    graph: kind == Some(crate::backend::BackendKind::Graph),
+                    last_periodic_poll: None,
                     pending_account_refresh: false,
                     push_list_inflight: false,
                     pending_mutation_labels: HashMap::new(),
@@ -205,6 +209,10 @@ impl App {
                     foreground_generation: worker.foreground_generation(),
                     worker,
                 };
+                if account.graph {
+                    account.mailboxes.sort_by_key(|mailbox|
+                        crate::backend::mailbox_sort_key(&mailbox.name, &mailbox.role));
+                }
                 if let Some(index) = account
                     .mailboxes
                     .iter()
@@ -284,7 +292,7 @@ impl App {
                 .unwrap_or_else(crate::config::default_config_path),
             setup_reload_requested: false,
             setup_sender: None,
-            inbox_poll_interval: Duration::from_secs(config.ui.inbox_poll_seconds.clamp(10, 3600)),
+            inbox_poll_interval: Duration::from_secs(config.ui.inbox_poll_seconds.clamp(5, 3600)),
             new_mail_sound_enabled: config.ui.new_mail_sound_enabled,
             new_mail_notifications_enabled: config.ui.new_mail_notifications,
             notification_icon_style: config.ui.notification_icon_style,

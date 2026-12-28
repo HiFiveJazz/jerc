@@ -359,9 +359,28 @@ pub(crate) fn decrypt_observed(
     raw: &[u8],
     identity: Option<&str>,
 ) -> Result<Option<(Vec<u8>, Signature)>> {
+    decrypt_observed_inner(raw, identity, false)
+}
+
+/// Reply/forward must not silently proceed after failing to learn an advertised
+/// key. Reading ordinary messages remains independent of learning.
+pub(crate) fn decrypt_observed_for_reply(
+    raw: &[u8],
+    identity: Option<&str>,
+) -> Result<Option<(Vec<u8>, Signature)>> {
+    decrypt_observed_inner(raw, identity, true)
+}
+
+fn decrypt_observed_inner(
+    raw: &[u8],
+    identity: Option<&str>,
+    strict_observation: bool,
+) -> Result<Option<(Vec<u8>, Signature)>> {
     if let Some(identity) = identity {
-        // Learning failure must never make ordinary mail unreadable.
-        let _ = autocrypt::observe(identity, raw);
+        let observed = autocrypt::observe(identity, raw);
+        if strict_observation {
+            observed.context("Autocrypt could not learn the sender's key; check GnuPG and the peer store before replying")?;
+        }
     }
     let mut result = decrypt_detailed(raw, &mut gpg())?;
     if let (Some(identity), Some((inner, signature))) = (identity, &mut result) {

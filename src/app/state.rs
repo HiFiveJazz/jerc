@@ -954,6 +954,12 @@ impl LocalSearchIndex {
     }
 }
 
+#[derive(Clone)]
+struct QueuedSeen {
+    identity: Option<CacheIdentity>,
+    seen: bool,
+}
+
 pub struct AccountState {
     pub(super) send_delay: Duration,
     pub(super) mailbox_placements: Vec<(String, String, bool)>,
@@ -1023,6 +1029,7 @@ pub struct AccountState {
     deferred_flags: Vec<cache::FlagIntent>,
     // Non-journaled Seen writes survive navigation for count reconciliation.
     pending_seen_counts: HashMap<u64, (String, MessageId, bool)>,
+    queued_seen: HashMap<(String, MessageId), QueuedSeen>,
     // Only dirty folders need a separate server snapshot. The mailbox fields
     // contain the optimistic display counts until the next accepted STATUS.
     count_baselines: HashMap<String, (usize, usize)>,
@@ -1055,6 +1062,8 @@ pub struct AccountState {
     inbox_notifications: InboxNotifications,
     pending_inbox_refresh: bool,
     jmap: bool,
+    graph: bool,
+    last_periodic_poll: Option<Instant>,
     pending_account_refresh: bool,
     push_list_inflight: bool,
     pending_mutation_labels: HashMap<u64, &'static str>,
@@ -1112,6 +1121,7 @@ struct WarningNotice {
 enum MutationKind {
     Delete,
     Move { destination: String },
+    Spam { destination: String, junk: bool },
     Archive { destination: String },
 }
 

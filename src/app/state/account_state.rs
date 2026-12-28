@@ -78,7 +78,9 @@ impl AccountState {
             }
         }
         for entry in &self.outbox {
-            if entry.state == crate::outgoing::outbox::SendState::Queued {
+            if entry.state == crate::outgoing::outbox::SendState::Queued
+                && entry.remaining_delay().is_zero()
+            {
                 self.offline_notice_sends.insert(entry.id.clone());
             }
         }
@@ -944,27 +946,42 @@ impl AccountState {
             // Maildir, JMAP and IMAP without persistent caching keep the
             // immediate-worker path. Never send an unverified UID.
             if validity.is_none() && verified {
-                if !self.pending_seen.contains_key(&id)
-                    && !self
-                        .pending_seen_counts
-                        .values()
-                        .any(|(name, pending, _)| name == &mailbox && pending == &id)
+                let key = (mailbox.clone(), id.clone());
+                let pending = self.pending_seen_counts.values()
+                    .find(|(name, message, _)| name == &mailbox && message == &id)
+                    .map(|(_, _, seen)| *seen);
+                if pending == Some(seen) {
+                    // The newest intent agrees with the in-flight request.
+                    self.queued_seen.remove(&key);
+                } else if pending.is_none()
                     && let Ok(request_id) = self.worker.post(ActionKind::SetSeen {
                         mailbox: mailbox.clone(),
                         id: id.clone(),
                         seen,
                     })
                 {
+                    self.queued_seen.remove(&key);
                     self.pending_seen.insert(id.clone(), request_id);
                     self.pending_seen_counts
                         .insert(request_id, (mailbox.clone(), id.clone(), seen));
-                    if positions.is_some() {
-                        self.apply_seen_flag_at(&id, seen, position);
-                    } else {
-                        self.apply_seen_flag(&id, seen);
-                    }
                 } else {
-                    failed.push(id);
+                    // A second toggle is not an error. Keep just the latest
+                    // preference per message, including under queue pressure.
+                    if !self.queued_seen.contains_key(&key)
+                        && self.queued_seen.len() >= cache::MAX_DEFERRED_SEEN
+                    {
+                        failed.push(id);
+                        continue;
+                    }
+                    self.queued_seen.insert(key, QueuedSeen {
+                        identity: self.cache_identities.get(&mailbox).map(CacheIdentity::generation),
+                        seen,
+                    });
+                }
+                if positions.is_some() {
+                    self.apply_seen_flag_at(&id, seen, position);
+                } else {
+                    self.apply_seen_flag(&id, seen);
                 }
                 continue;
             }
@@ -1039,6 +1056,9 @@ impl AccountState {
                     .filter(|(name, _, _)| name == &mailbox)
                     .map(|(_, id, seen)| (id.clone(), *seen)),
             )
+            .chain(self.queued_seen.iter().filter(|((name, _), entry)|
+                name == &mailbox && entry.identity == self.cache_identities.get(name).map(CacheIdentity::generation))
+                .map(|((_, id), entry)| (id.clone(), entry.seen)))
             .collect::<Vec<_>>();
         if updates.len() >= 8 {
             let selected: HashSet<_> = updates.iter().map(|(id, _)| id).collect();
@@ -1057,6 +1077,49 @@ impl AccountState {
             for (id, seen) in updates {
                 self.overlay_seen_flag(&id, seen);
             }
+        }
+    }
+
+    /// Flush the newest in-memory read preference only after the earlier
+    /// write has completed and the physical mailbox generation still matches.
+    pub(super) fn pump_queued_seen(&mut self) {
+        if self.capabilities.is_none() {
+            return;
+        }
+        let ready = self.queued_seen.iter().map(|(key, entry)| (key.clone(), entry.clone()))
+            .collect::<Vec<_>>();
+        for ((mailbox, id), entry) in ready {
+            let key = (mailbox.clone(), id.clone());
+            if self.cache_identities.get(&mailbox).map(CacheIdentity::generation) != entry.identity {
+                self.queued_seen.remove(&key);
+                continue;
+            }
+            if self.unverified_mailboxes.contains(&mailbox)
+                || self.pending_seen_counts.values().any(|(name, pending, _)|
+                    name == &mailbox && pending == &id)
+            {
+                continue;
+            }
+            let Some(message) = self.cached_folder_summary(&mailbox, &id) else {
+                // The row vanished (e.g. after a move). Never act on a
+                // recycled or absent identifier.
+                self.queued_seen.remove(&key);
+                continue;
+            };
+            if entry.identity.as_ref().is_some_and(|identity| !identity.accepts(&message.id)) {
+                self.queued_seen.remove(&key);
+                continue;
+            }
+            let Ok(request_id) = self.worker.post(ActionKind::SetSeen {
+                mailbox: mailbox.clone(),
+                id: id.clone(),
+                seen: entry.seen,
+            }) else { break; };
+            self.queued_seen.remove(&key);
+            if self.current_mailbox.as_ref() == Some(&mailbox) {
+                self.pending_seen.insert(id.clone(), request_id);
+            }
+            self.pending_seen_counts.insert(request_id, (mailbox, id, entry.seen));
         }
     }
 

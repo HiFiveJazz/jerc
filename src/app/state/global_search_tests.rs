@@ -118,3 +118,28 @@ fn aggregate_mail_rows_match_normal_attachment_dot_and_gutter_styles() {
         app.close_global_view();
     }
 }
+
+#[test]
+fn global_and_unified_use_the_selected_physical_message_for_preview() {
+    let (_root, mut app) = super::super::test_support::bulk_seen_fixture();
+    app.preview_split = false;
+    for unified in [true, false] {
+        app.open_global_view(unified);
+        if !unified {
+            app.handle_global_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.preview_split);
+        assert!(app.prepare_global_preview());
+        let hit = &app.global_view.as_ref().unwrap().rows[0];
+        assert_eq!(app.account().unwrap().selected_message().unwrap().id, hit.summary.id);
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(app.prepare_global_preview());
+        let hit = &app.global_view.as_ref().unwrap().rows[1];
+        assert_eq!(app.account().unwrap().selected_message().unwrap().id, hit.summary.id);
+        app.handle_global_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(!app.preview_split);
+        app.handle_global_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.global_view.is_none());
+    }
+}

@@ -500,6 +500,9 @@ impl App {
                 self.count_prefix = None;
                 self.preview_split = !self.preview_split;
                 let preview_split_enabled = self.preview_split;
+                if self.global_view.is_some() {
+                    return;
+                }
                 if let Some(account) = self.account_mut() {
                     account.last_prefetch_window = None;
                     if preview_split_enabled {

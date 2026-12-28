@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::DateTime;
 use serde_json::{Value, json};
@@ -15,11 +15,11 @@ use url::Url;
 
 use super::{
     BackendError, ErrorKind, InboxCheck, InboxCheckpoint, MailBackend, MailboxEdit,
-    MailboxView, MoveUndo, NativeSendReceipt, RemoteAttachment,
+    MailboxView, MoveUndo, NativeSendReceipt, RemoteAttachment, mailbox_sort_key,
 };
 use crate::{
     config::AccountConfig,
-    mail::{MAX_BODY_MESSAGE_BYTES, MAX_RAW_MESSAGE_BYTES, parse_body_compact},
+    mail::{MAX_BODY_MESSAGE_BYTES, MAX_RAW_MESSAGE_BYTES, compact_message_body, parse_body_compact},
     model::{CacheIdentity, Capabilities, FlagColor, Mailbox, MailboxRole, MessageBody,
         MessageFlags, MessageHeaders, MessageId, MessagePage, MessageSummary, OutgoingMessage},
     oauth::OAuthSettings,
@@ -76,6 +76,7 @@ pub struct GraphBackend {
     expected_address: String,
     expected_login: String,
     default_from: String,
+    inbox_filter_supported: bool,
     account_id: Option<String>,
     // Shared only by this account's foreground and background worker.
     folders: Arc<Mutex<HashMap<String, Folder>>>,
@@ -104,6 +105,7 @@ impl GraphBackend {
             expected_address: email.to_owned(),
             expected_login: account.imap_username.as_deref().unwrap_or(email).to_owned(),
             default_from: crate::outgoing::sender_from_account(account),
+            inbox_filter_supported: true,
             account_id: None,
             folders: Arc::default(),
             cursors: VecDeque::new(),
@@ -118,6 +120,7 @@ impl GraphBackend {
             expected_address: self.expected_address.clone(),
             expected_login: self.expected_login.clone(),
             default_from: self.default_from.clone(),
+            inbox_filter_supported: self.inbox_filter_supported,
             account_id: None,
             folders: Arc::clone(&self.folders),
             cursors: VecDeque::new(),
@@ -127,13 +130,19 @@ impl GraphBackend {
 
     fn request(&self, method: &str, url: &str, body: Option<(&str, &[u8])>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.request_with_prefer(method, url, body, "IdType=\"ImmutableId\"")
+    }
+
+    fn request_with_prefer(&self, method: &str, url: &str, body: Option<(&str, &[u8])>,
+        prefer: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         approved_url(url)?;
         let token = self.oauth.access_token()?;
         let authorization = format!("Bearer {token}");
         let response = match method {
             "GET" => self.agent.get(url)
                 .header("Authorization", authorization.as_str())
-                .header("Prefer", "IdType=\"ImmutableId\"").call(),
+                .header("Prefer", prefer).call(),
             "DELETE" => self.agent.delete(url)
                 .header("Authorization", authorization.as_str())
                 .header("Prefer", "IdType=\"ImmutableId\"").call(),
@@ -254,6 +263,7 @@ impl GraphBackend {
         ensure!(folders.get("INBOX").is_some_and(|folder| folder.mailbox.role == MailboxRole::Inbox),
             "Graph did not return the Inbox");
         *self.folders.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = folders;
+        rows.sort_by_key(|folder| mailbox_sort_key(&folder.name, &folder.role));
         Ok(rows)
     }
 
@@ -380,14 +390,45 @@ impl GraphBackend {
     }
 
     fn membership(&self, id: &MessageId, folder: &str) -> Result<()> {
-        let value = self.get(&query(&endpoint(&["me", "messages", graph_id(id)?]), &[("$select", "parentFolderId")])?)?;
-        ensure!(value["parentFolderId"].as_str() == Some(folder), "Graph message moved; refresh first");
+        let value = self.get(&query(&endpoint(&["me", "messages", graph_id(id)?]), &[("$select", "id,parentFolderId")])?)?;
+        ensure!(value["id"].as_str() == Some(graph_id(id)?)
+            && value["parentFolderId"].as_str() == Some(folder), "Graph message moved; refresh first");
+        Ok(())
+    }
+
+    fn validate_memberships(&self, source: &str, ids: &[MessageId]) -> Result<()> {
+        ensure!(!ids.is_empty() && ids.iter().collect::<HashSet<_>>().len() == ids.len(),
+            "invalid or duplicate Graph selection");
+        if ids.len() == 1 {
+            return self.membership(&ids[0], source);
+        }
+        // Check every selected identity before changing any of them, without
+        // paying one HTTP round trip per message.
+        for chunk in ids.chunks(20) {
+            let requests = chunk.iter().enumerate().map(|(index, id)| {
+                let url = query(&endpoint(&["me", "messages", graph_id(id)?]),
+                    &[("$select", "id,parentFolderId")])?;
+                Ok(json!({"id": index.to_string(), "method": "GET",
+                    "url": url.strip_prefix(ORIGIN).ok_or_else(|| invalid("invalid Graph batch path"))?,
+                    "headers": {"Prefer": "IdType=\"ImmutableId\""}}))
+            }).collect::<Result<Vec<_>>>()?;
+            let responses = self.batch(requests)?;
+            for (index, id) in chunk.iter().enumerate() {
+                let response = responses.get(&index.to_string()).context("missing Graph membership response")?;
+                ensure!(response["status"].as_u64() == Some(200)
+                    && response["body"]["id"].as_str() == Some(graph_id(id)?)
+                    && response["body"]["parentFolderId"].as_str() == Some(source),
+                    "Graph selection changed or membership unavailable; refresh first");
+            }
+        }
         Ok(())
     }
 
     fn move_id(&self, source: &str, destination: &str, id: &MessageId) -> Result<()> {
-        self.membership(id, source)?;
-        let url = endpoint(&["me", "messages", graph_id(id)?, "move"]);
+        // Graph documents the folder-scoped move endpoint. It provides a
+        // source-membership guard on the write itself, avoiding a redundant
+        // GET and a time-of-check/time-of-use gap.
+        let url = endpoint(&["me", "mailFolders", source, "messages", graph_id(id)?, "move"]);
         let result = Self::read_json(self.write_json("POST", &url, &json!({"destinationId": destination}))?)?;
         ensure!(result["id"].as_str() == Some(graph_id(id)?) && result["parentFolderId"].as_str() == Some(destination),
             "Graph move could not be verified; refresh before retrying");
@@ -396,7 +437,9 @@ impl GraphBackend {
 
     fn move_ids(&self, source: &str, destination: &str, ids: &[MessageId]) -> Result<()> {
         // Validate the entire selection before the first irreversible mutation.
-        for id in ids { self.membership(id, source)?; }
+        if ids.len() > 1 {
+            self.validate_memberships(source, ids)?;
+        }
         for (index, id) in ids.iter().enumerate() {
             if let Err(error) = self.move_id(source, destination, id) {
                 if index == 0 { return Err(error); }
@@ -413,6 +456,32 @@ impl GraphBackend {
         ensure!(!leaf.trim().is_empty() && !leaf.chars().any(char::is_control), "invalid Graph mailbox name");
         let parent = parent.map(|name| self.folder(name).map(|folder| folder.id)).transpose()?;
         Ok((parent, leaf))
+    }
+}
+
+/// A provider's HTML projection is never used as proof of a signature.
+fn projected_body(value: &Value) -> Option<(Option<String>, Option<String>)> {
+    let headers = value["internetMessageHeaders"].as_array()?;
+    let root = headers.iter().find(|header| header["name"].as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Content-Type")))?;
+    let content_type = root["value"].as_str()?.to_ascii_lowercase();
+    let media_type = content_type.split(';').next()?.trim();
+    if !matches!(media_type, "text/plain" | "text/html" | "multipart/alternative"
+        | "multipart/mixed" | "multipart/related") {
+        return None;
+    }
+    let body = &value["body"];
+    let content = body["content"].as_str()?;
+    if content.contains("-----BEGIN PGP") || content_type.contains("application/pgp")
+        || content_type.contains("application/pkcs7") {
+        return None;
+    }
+    match body["contentType"].as_str()? {
+        kind if kind.eq_ignore_ascii_case("text") => Some((Some(content.to_owned()), None)),
+        kind if kind.eq_ignore_ascii_case("html") && media_type == "text/plain" =>
+            Some((Some(mail_parser::html_to_text(content)), None)),
+        kind if kind.eq_ignore_ascii_case("html") => Some((None, Some(content.to_owned()))),
+        _ => None,
     }
 }
 
@@ -448,12 +517,53 @@ impl MailBackend for GraphBackend {
 
     fn inbox_status(&mut self, name: &str, previous: Option<&InboxCheckpoint>) -> Result<((usize, usize), InboxCheck)> {
         let folder = self.folder(name)?;
-        let status = self.mailbox_status(name)?;
+        let status_url = query(&endpoint(&["me", "mailFolders", &folder.id]),
+            &[("$select", "totalItemCount,unreadItemCount")])?;
+        let recent_filter = if self.inbox_filter_supported {
+            inbox_watermark_filter(previous, self.account_id.as_deref().unwrap_or_default(), &folder.id)
+        } else { None };
+        let mut params = vec![("$select", "id,receivedDateTime"), ("$orderby", "receivedDateTime desc"), ("$top", "100")];
+        if let Some(filter) = recent_filter.as_deref() {
+            params.push(("$filter", filter));
+        }
+        let recent_url = query(&endpoint(&["me", "mailFolders", &folder.id, "messages"]), &params)?;
+        let path = |url: &str| url.strip_prefix(ORIGIN).map(str::to_owned)
+            .ok_or_else(|| invalid("invalid Graph batch path"));
+        let replies = self.batch(vec![
+            json!({"id": "counts", "method": "GET", "url": path(&status_url)?}),
+            json!({"id": "recent", "method": "GET", "url": path(&recent_url)?,
+                "headers": {"Prefer": "IdType=\"ImmutableId\""}}),
+        ])?;
+        let result = |key: &str| -> Result<&Value> {
+            let reply = replies.get(key).ok_or_else(|| invalid("missing Graph inbox batch response"))?;
+            match reply["status"].as_u64() {
+                Some(200) => Ok(&reply["body"]),
+                Some(status) => Err(BackendError::http("Graph inbox check", status as u16).into()),
+                None => Err(invalid("invalid Graph inbox batch response")),
+            }
+        };
+        let status = counts(result("counts")?)?;
+        if let Some(current) = self.folders.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&folder.mailbox.name)
+            && current.id == folder.id {
+            current.mailbox.total = status.0;
+            current.mailbox.unread = status.1;
+        }
         // A bounded recent watermark: changes to seen flags and deletions cannot
         // look like arrivals. Equal timestamps are compared by immutable ID.
-        let value = self.get(&query(&endpoint(&["me", "mailFolders", &folder.id, "messages"]),
-            &[("$select", "id,receivedDateTime"), ("$orderby", "receivedDateTime desc"), ("$top", "100")])?)?;
-        let rows = array(&value, "value")?;
+        let fallback;
+        let rows = if recent_filter.is_some() && replies.get("recent")
+            .is_some_and(|reply| reply["status"].as_u64() == Some(400))
+        {
+            // Some Exchange deployments may reject the filter/order pairing.
+            // Fall back once on a definite query rejection, not on throttling
+            // or ambiguous transport failures.
+            self.inbox_filter_supported = false;
+            params.pop();
+            fallback = self.get(&query(&endpoint(&["me", "mailFolders", &folder.id, "messages"]), &params)?)?;
+            array(&fallback, "value")?
+        } else {
+            array(result("recent")?, "value")?
+        };
         let checkpoint = graph_inbox_checkpoint(self.account_id.as_deref().unwrap_or_default(),
             &folder.id, rows, previous)?;
         Ok((status, checkpoint))
@@ -499,8 +609,10 @@ impl MailBackend for GraphBackend {
                     return Ok(None);
                 }
                 let content_type = required_str(row, "contentType")?.to_owned();
-                if matches!(content_type.as_str(), "application/pgp-encrypted" | "application/pgp-signature" |
-                    "application/pkcs7-mime" | "application/pkcs7-signature") {
+                if matches!(content_type.to_ascii_lowercase().split(';').next().unwrap_or_default().trim(),
+                    "application/pgp-encrypted" | "application/pgp-signature" |
+                    "application/pkcs7-mime" | "application/pkcs7-signature" |
+                    "application/x-pkcs7-mime" | "application/x-pkcs7-signature") {
                     return Ok(None);
                 }
                 let size = row["size"].as_u64().and_then(|size| usize::try_from(size).ok())
@@ -527,12 +639,44 @@ impl MailBackend for GraphBackend {
         ensure!(attachment.size as u64 <= MAX_EXPORT_BYTES, "Graph attachment exceeds size limit");
         let url = endpoint(&["me", "mailFolders", &folder.id, "messages", graph_id(&message)?, "attachments", &file, "$value"]);
         let mut response = self.request("GET", &url, None)?;
-        let written = io::copy(&mut response.body_mut().as_reader().take(attachment.size as u64 + 1), writer)?;
-        ensure!(written == attachment.size as u64, "Graph attachment size mismatch");
+        // Graph's metadata size is not necessarily the raw $value byte count.
+        // HTTP framing, not that estimate, establishes response completeness.
+        let expected = response.headers().get("content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|_| response.headers().get("content-encoding")
+                .is_none_or(|encoding| encoding == "identity"));
+        ensure!(expected.is_none_or(|size| size <= MAX_EXPORT_BYTES), "Graph attachment exceeds size limit");
+        let written = io::copy(&mut response.body_mut().as_reader().take(MAX_EXPORT_BYTES + 1), writer)?;
+        ensure!(written <= MAX_EXPORT_BYTES, "Graph attachment exceeds size limit");
+        ensure!(expected.is_none_or(|size| written == size), "incomplete Graph attachment response");
         Ok(())
     }
 
     fn fetch_body(&mut self, mailbox: &str, id: &MessageId) -> Result<MessageBody> {
+        // Fetch only textual content and headers. The raw MIME may include
+        // megabytes of base64 attachments unrelated to the displayed body.
+        let url = query(&self.message_url(mailbox, id)?,
+            &[("$select", "body,internetMessageHeaders,hasAttachments")])?;
+        let value = Self::read_json(self.request_with_prefer("GET", &url, None,
+            "IdType=\"ImmutableId\", outlook.body-content-type=\"html\", outlook.allow-unsafe-html")?)?;
+        if let Some((plain, html)) = projected_body(&value) {
+            ensure!(plain.as_ref().is_none_or(|body| body.len() <= MAX_BODY_MESSAGE_BYTES),
+                "Graph text body exceeds the reader limit; export the raw message instead");
+            let needs_attachments = value["hasAttachments"].as_bool().unwrap_or(true)
+                || html.as_deref().is_some_and(|html| html.to_ascii_lowercase().contains("cid:"));
+            let files = if needs_attachments {
+                self.list_native_attachments(mailbox, id)?
+            } else {
+                Some(Vec::new())
+            };
+            if let Some(files) = files {
+                return compact_message_body(id.clone(), plain, html,
+                    files.into_iter().map(|file| file.filename).collect());
+            }
+        }
+        // Signed/encrypted, unknown and embedded-message MIME still uses the
+        // existing exact parser and signature/decryption path.
         parse_body_compact(id.clone(), &self.raw(mailbox, id, MAX_BODY_MESSAGE_BYTES)?)
     }
 
@@ -540,8 +684,28 @@ impl MailBackend for GraphBackend {
         self.raw(mailbox, id, MAX_RAW_MESSAGE_BYTES)
     }
 
-    fn notification_raw(&mut self, mailbox: &str, id: &MessageId) -> Result<Vec<u8>> {
-        self.raw(mailbox, id, MAX_BODY_MESSAGE_BYTES)
+    fn fetch_autocrypt_headers(&mut self, mailbox: &str, id: &MessageId) -> Result<Option<String>> {
+        let url = query(&self.message_url(mailbox, id)?, &[("$select", "id,internetMessageHeaders")])?;
+        let value = self.get(&url)?;
+        ensure!(value["id"].as_str() == Some(graph_id(id)?), "Graph header identity mismatch");
+        Ok(autocrypt_observation(&value))
+    }
+
+    fn notification_preview(&mut self, mailbox: &str, id: &MessageId)
+        -> Option<Result<(String, String, String)>> {
+        Some((|| {
+            let url = query(&self.message_url(mailbox, id)?, &[("$select", "id,from,subject,bodyPreview")])?;
+            let value = self.get(&url)?;
+            ensure!(value["id"].as_str() == Some(graph_id(id)?), "Graph notification identity mismatch");
+            let from = &value["from"]["emailAddress"];
+            let sender = from["name"].as_str().filter(|name| !name.is_empty())
+                .or_else(|| from["address"].as_str()).unwrap_or_default();
+            Ok((sender.chars().filter(|c| !c.is_control()).take(200).collect(),
+                value["subject"].as_str().unwrap_or_default().chars()
+                    .filter(|c| !c.is_control()).take(400).collect(),
+                value["bodyPreview"].as_str().unwrap_or_default().chars()
+                    .filter(|c| !c.is_control()).take(400).collect()))
+        })())
     }
 
     fn export_raw_into(&mut self, mailbox: &str, id: &MessageId, writer: &mut dyn Write) -> Result<()> {
@@ -613,6 +777,44 @@ impl MailBackend for GraphBackend {
         self.move_ids(&a.id, &b.id, ids)
     }
 
+    fn report_spam_with_undo(&mut self, source: &str, destination: &str, ids: &[MessageId],
+        junk: bool) -> Result<Option<MoveUndo>> {
+        let a = self.folder(source)?;
+        let b = self.folder(destination)?;
+        ensure!(a.id != b.id && if junk {
+            a.mailbox.role != MailboxRole::Junk && b.mailbox.role == MailboxRole::Junk
+        } else {
+            a.mailbox.role == MailboxRole::Junk && b.mailbox.role == MailboxRole::Inbox
+        }, "Graph junk folder changed; refresh before reporting");
+        self.validate_memberships(&a.id, ids)?;
+        for (index, id) in ids.iter().enumerate() {
+            let result = (|| -> Result<()> {
+                let url = endpoint(&["me", "messages", graph_id(id)?, "reportMessage"]);
+                let response = self.write_json("POST", &url, &spam_report(junk))?;
+                ensure!(response.status().as_u16() == 200, "Graph report acknowledgement unexpected");
+                // The report is acknowledged. Leave placement to the ordinary
+                // folder-scoped move rather than requiring the report's
+                // response body to contain an immutable ID and destination.
+                // Never retry the report if a subsequent move fails.
+                drop(response);
+                match self.move_id(&a.id, &b.id, id) {
+                    Ok(()) => Ok(()),
+                    Err(_) if self.membership(id, &b.id).is_ok() => Ok(()),
+                    Err(error) => Err(BackendError::new(ErrorKind::PartialMutation,
+                        format!("Graph spam feedback accepted; move unconfirmed: {error:#}")).into()),
+                }
+            })();
+            if let Err(error) = result {
+                if index == 0 { return Err(error); }
+                return Err(BackendError::new(ErrorKind::PartialMutation,
+                    format!("Graph reported {index} messages; remaining result uncertain; refresh before retrying")).into());
+            }
+        }
+        Ok(Some(MoveUndo::Graph { account_id: self.account_id.clone().ok_or_else(|| invalid("missing Graph account identity"))?,
+            source: source.to_owned(), destination: destination.to_owned(), source_id: a.id,
+            destination_id: b.id, messages: ids.to_vec() }))
+    }
+
     fn archive_many_with_undo(&mut self, source: &str, destination: &str, ids: &[MessageId]) -> Result<Option<MoveUndo>> {
         self.move_many_with_undo(source, destination, ids)
     }
@@ -676,6 +878,15 @@ impl MailBackend for GraphBackend {
         Ok(())
     }
 
+    fn check_delayed(&mut self, _submission: &str, cancel: bool) -> Result<bool> {
+        if cancel {
+            bail!("Graph cannot confirm cancellation; inspect Outlook before retrying");
+        }
+        // An old experimental receipt must never become a local send.
+        Err(BackendError::new(ErrorKind::StaleState,
+            "Graph has no verified server scheduling; inspect Outlook before retrying").into())
+    }
+
     fn native_submission_label(&self) -> &'static str { "Graph" }
 
     fn submit_message(&mut self, message: &OutgoingMessage, sent_mailbox: Option<&str>,
@@ -693,6 +904,44 @@ impl MailBackend for GraphBackend {
         Ok(Some(NativeSendReceipt { sent_mailbox: sent.clone(),
             affected_mailboxes: sent.into_iter().collect(), sent_copy_saved: true, sent_copy_warning: None }))
     }
+}
+
+fn autocrypt_observation(value: &Value) -> Option<String> {
+    // Graph exposes these separately from its reconstructed MIME. Keep the
+    // original fields and duplicate count, never invent a From or Date.
+    let headers = value["internetMessageHeaders"].as_array()?;
+    let mut raw = String::new();
+    for item in headers {
+        let name = item["name"].as_str()?.to_ascii_lowercase();
+        if !matches!(name.as_str(), "from" | "date" | "content-type" | "autocrypt") {
+            continue;
+        }
+        let value = item["value"].as_str()?;
+        if value.contains('\0') || raw.len().saturating_add(value.len()) > 32 * 1024 {
+            return None;
+        }
+        let mut lines = value.trim_end_matches(['\r', '\n']).lines();
+        raw.push_str(&name);
+        raw.push_str(": ");
+        let first = lines.next()?;
+        if first.contains('\r') { return None; }
+        raw.push_str(first);
+        raw.push_str("\r\n");
+        for line in lines {
+            // Do not interpret embedded/injected header lines as fields.
+            if !line.starts_with([' ', '\t']) || line.contains('\r') {
+                return None;
+            }
+            raw.push_str(line);
+            raw.push_str("\r\n");
+        }
+    }
+    raw.push_str("\r\n");
+    crate::openpgp::autocrypt::header_observation(raw.as_bytes())
+}
+
+fn spam_report(junk: bool) -> Value {
+    json!({"IsMessageMoveRequested": false, "ReportAction": if junk { "junk" } else { "notJunk" }})
 }
 
 fn invalid(message: &str) -> anyhow::Error {
@@ -825,6 +1074,19 @@ fn apply_delta(rows: &mut HashMap<MessageId, MessageSummary>, changed: &mut Hash
         if rows.len() > limit { return Ok(false); }
     }
     Ok(true)
+}
+
+fn inbox_watermark_filter(previous: Option<&InboxCheckpoint>, account: &str, mailbox: &str) -> Option<String> {
+    let InboxCheckpoint::Graph { account: old_account, mailbox: old_folder, newest, .. } = previous? else {
+        return None;
+    };
+    if old_account != account || old_folder != mailbox {
+        return None;
+    }
+    let date = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*newest)?;
+    // Include the watermark timestamp, because multiple arrivals can have
+    // the same timestamp. The checkpoint deduplicates by immutable ID.
+    Some(format!("receivedDateTime ge {}", date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
 }
 
 fn graph_inbox_checkpoint(account: &str, mailbox: &str, rows: &[Value], previous: Option<&InboxCheckpoint>) -> Result<InboxCheck> {

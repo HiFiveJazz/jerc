@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Result, anyhow};
 
 use crate::config::AccountConfig;
-use crate::model::{Capabilities, Mailbox, MessageBody, MessageId, MessagePage, MessageSummary};
+use crate::model::{Capabilities, Mailbox, MailboxRole, MessageBody, MessageId, MessagePage, MessageSummary};
 
 pub use error::{BackendError, ErrorKind};
 pub(crate) use error::{classify, legacy_kind};
@@ -24,6 +24,19 @@ pub use imap::{ImapBackend, ImapSource};
 pub use jmap::{JmapBackend, JmapSource};
 pub use maildir::MaildirBackend;
 pub use pop3::{Pop3Backend, Pop3Source};
+
+pub(crate) fn mailbox_sort_key(name: &str, role: &MailboxRole) -> (u8, String) {
+    let weight = match role {
+        MailboxRole::Inbox => 0,
+        MailboxRole::Sent => 1,
+        MailboxRole::Drafts => 2,
+        MailboxRole::Archive => 3,
+        MailboxRole::Trash => 4,
+        MailboxRole::Junk => 5,
+        MailboxRole::Other => 6,
+    };
+    (weight, name.to_ascii_lowercase())
+}
 
 /// Server-confirmed identities needed to reverse a move. No body copies or
 /// Message-ID/header matching: duplicate Message-IDs are legal.
@@ -430,6 +443,12 @@ pub trait MailBackend: Send {
     ) -> Result<((usize, usize), InboxCheck)> {
         Ok((self.mailbox_status(name)?, InboxCheck::default()))
     }
+    /// Optional native metadata/body excerpt for a proven arrival. Backends
+    /// with no such projection retain their raw-MIME notification path.
+    fn notification_preview(&mut self, _mailbox: &str, _id: &MessageId)
+        -> Option<Result<(String, String, String)>> {
+        None
+    }
     /// Bounded raw MIME for a proven arrival. Implementations can stream to
     /// the smaller body limit instead of downloading a full export.
     fn notification_raw(&mut self, mailbox: &str, id: &MessageId) -> Result<Vec<u8>> {
@@ -473,6 +492,11 @@ pub trait MailBackend: Send {
         self.fetch_body(mailbox, id)
     }
     fn fetch_raw(&mut self, mailbox: &str, id: &MessageId) -> Result<Vec<u8>>;
+    /// Optional separately preserved internet headers for providers that
+    /// reconstruct MIME. Used only on explicit replies with no raw advertisement.
+    fn fetch_autocrypt_headers(&mut self, _mailbox: &str, _id: &MessageId) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Stream a raw .eml export directly into a private temporary file, rather
     /// than retaining an arbitrarily large message in the process heap.
     fn export_raw_into(
@@ -548,6 +572,15 @@ pub trait MailBackend: Send {
         self.move_many(source, destination, ids)?;
         Ok(None)
     }
+    /// Explicit classifier feedback, not an implicit side effect of moving
+    /// mail. The receipt reverses folder placement, not provider training.
+    /// Providers without feedback support retain the ordinary move.
+    fn report_spam_with_undo(
+        &mut self, source: &str, destination: &str, ids: &[MessageId], _junk: bool,
+    ) -> Result<Option<MoveUndo>> {
+        self.move_many_with_undo(source, destination, ids)
+    }
+
     fn archive_many_with_undo(
         &mut self,
         source: &str,

@@ -129,3 +129,83 @@ client_id = "example-public-client"
     account.outgoing = Some("smtp".into());
     assert!(account.normalize_shorthand().is_err());
 }
+
+#[test]
+fn graph_body_projection_keeps_remote_urls_but_never_projects_signed_mime() {
+    let mut message = json!({
+        "internetMessageHeaders": [{"name": "Content-Type", "value": "multipart/mixed; boundary=test"}],
+        "body": { "contentType": "html", "content": "<p>Hello<img src=\"https://example.invalid/remote.png\"></p>" },
+        "hasAttachments": true
+    });
+    let (plain, html) = projected_body(&message).unwrap();
+    assert!(plain.is_none());
+    assert!(html.as_deref().unwrap().contains("https://example.invalid/remote.png"));
+    let body = compact_message_body(MessageId("graph:large".into()), plain, html,
+        vec!["one.jpg".into(), "two.jpg".into(), "three.jpg".into()]).unwrap();
+    assert_eq!(body.attachment_count, 3);
+    assert!(body.display_text(false).contains("Hello"));
+
+    for content_type in [
+        "multipart/signed; protocol=application/pgp-signature",
+        "multipart/encrypted; protocol=application/pgp-encrypted",
+        "application/pkcs7-mime",
+    ] {
+        message["internetMessageHeaders"][0]["value"] = json!(content_type);
+        assert!(projected_body(&message).is_none());
+    }
+    message["internetMessageHeaders"][0]["value"] = json!("text/plain");
+    message["body"]["content"] = json!("-----BEGIN PGP MESSAGE-----");
+    assert!(projected_body(&message).is_none());
+}
+
+#[test]
+fn graph_uses_regular_mailbox_role_order() {
+    let mut folders = [
+        Mailbox::new("Archive", MailboxRole::Archive),
+        Mailbox::new("Conversation History", MailboxRole::Other),
+        Mailbox::new("Deleted Items", MailboxRole::Trash),
+        Mailbox::new("Drafts", MailboxRole::Drafts),
+        Mailbox::new("INBOX", MailboxRole::Inbox),
+        Mailbox::new("Testing", MailboxRole::Other),
+        Mailbox::new("Junk Email", MailboxRole::Junk),
+        Mailbox::new("Sent Items", MailboxRole::Sent),
+    ];
+    folders.sort_by_key(|folder| mailbox_sort_key(&folder.name, &folder.role));
+    assert_eq!(folders.map(|folder| folder.name),
+        ["INBOX", "Sent Items", "Drafts", "Archive", "Deleted Items",
+         "Junk Email", "Conversation History", "Testing"].map(str::to_owned));
+}
+
+#[test]
+fn graph_spam_feedback_only_reports_explicit_intent() {
+    assert_eq!(spam_report(true), json!({"IsMessageMoveRequested": false, "ReportAction": "junk"}));
+    assert_eq!(spam_report(false), json!({"IsMessageMoveRequested": false, "ReportAction": "notJunk"}));
+}
+
+#[test]
+fn graph_poll_filters_only_matching_watermark_and_includes_equal_timestamps() {
+    let first = graph_inbox_checkpoint("account", "inbox",
+        &[row("old", "2026-12-28T09:00:00Z", false)], None).unwrap();
+    let checkpoint = first.checkpoint.as_ref();
+    assert_eq!(inbox_watermark_filter(checkpoint, "account", "inbox").as_deref(),
+        Some("receivedDateTime ge 2026-12-28T09:00:00.000Z"));
+    assert!(inbox_watermark_filter(checkpoint, "different", "inbox").is_none());
+    assert!(inbox_watermark_filter(checkpoint, "account", "different").is_none());
+    assert!(inbox_watermark_filter(None, "account", "inbox").is_none());
+}
+
+#[test]
+fn graph_autocrypt_observes_preserved_headers_without_rewriting_mime() {
+    let mut message = json!({"internetMessageHeaders": [
+        {"name": "From", "value": "Bob <bob@example.org>"},
+        {"name": "Date", "value": "Mon, 28 Dec 2026 10:00:00 +0000"},
+        {"name": "Autocrypt", "value": "addr=bob@example.org; prefer-encrypt=mutual;\r\n keydata=YWJj"},
+        {"name": "Subject", "value": "private subject"}
+    ]});
+    let header = autocrypt_observation(&message).unwrap();
+    assert!(header.contains("from: Bob <bob@example.org>"));
+    assert!(header.contains("keydata=YWJj"));
+    assert!(!header.contains("private subject"));
+    message["internetMessageHeaders"][2]["value"] = json!("addr=bob@example.org;\r\nFrom: other@example.org");
+    assert!(autocrypt_observation(&message).is_none());
+}

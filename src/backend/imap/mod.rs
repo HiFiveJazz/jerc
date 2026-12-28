@@ -40,7 +40,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use url::Url;
 
-use crate::backend::{MailBackend, MailboxSyncHint, MailboxView, MoveUndo};
+use crate::backend::{MailBackend, MailboxSyncHint, MailboxView, MoveUndo, mailbox_sort_key};
 mod body;
 mod sync;
 mod threads;
@@ -631,16 +631,23 @@ impl ImapBackend {
                 sequence.clone(), summary_fetch_items(compact), options.clone(),
             )?;
             let fetched = complete_imap_output(fetched, "header FETCH")?;
-            fetched.values().map(|items| {
-                summary_from_fetch(items.as_ref(), backend.selected_uid_validity)
-                    .context("incomplete IMAP FETCH: missing required summary fields")
-            }).collect()
+            // Servers may issue unsolicited FLAGS updates during FETCH.
+            // They are not header rows. Ignore only flags/UID-only responses;
+            // the callers still validate the requested cardinality and
+            // UID identities before publishing a page.
+            fetched.values().filter(|items| !unsolicited_flag_update(items.as_ref()))
+                .map(|items| {
+                    summary_from_fetch(items.as_ref(), backend.selected_uid_validity)
+                        .with_context(|| summary_fetch_diagnostic(items.as_ref(), backend.selected_uid_validity))
+                }).collect()
         };
         let compact = self.compact_headers;
         let mut result = fetch(self, compact);
         if self.compact_headers && result.as_ref().is_err_and(|error| !connection_lost(error)) {
-            self.compact_headers = false;
             result = fetch(self, false);
+            if result.is_ok() {
+                self.compact_headers = false;
+            }
         }
         crate::perf::record(stage, None, started.elapsed(), result.is_ok());
         result
@@ -758,7 +765,16 @@ impl ImapBackend {
         self.page_checkpoint = None;
         if offset != 0 {
             let exists = self.mailbox_exists(name)?;
-            return self.fetch_full_page(name, exists, offset, limit);
+            let validity = self.selected_uid_validity;
+            return match self.fetch_full_page(name, exists, offset, limit) {
+                Err(error) if !connection_lost(&error) => {
+                    let selected = self.select(name)?;
+                    anyhow::ensure!(self.selected_uid_validity == validity,
+                        "mailbox UIDVALIDITY changed; refresh before paging");
+                    self.fetch_full_page(name, selected.exists.unwrap_or(0), offset, limit)
+                }
+                result => result,
+            };
         }
         self.enable_qresync()?;
         let verified = self.verified_hint(hint, limit);
@@ -818,7 +834,15 @@ impl ImapBackend {
             // Sequence numbers may have shifted while fetching flags.
             selected = self.select(name)?;
         }
-        let page = self.fetch_full_page(name, selected.exists.unwrap_or(0), offset, limit)?;
+        let page = match self.fetch_full_page(name, selected.exists.unwrap_or(0), offset, limit) {
+            Err(error) if !connection_lost(&error) => {
+                // Refresh SELECT once if a concurrent flag update/expunge
+                // interrupted the window. Never advance an incomplete page.
+                selected = self.select(name)?;
+                self.fetch_full_page(name, selected.exists.unwrap_or(0), offset, limit)?
+            }
+            result => result?,
+        };
         self.remember_page(&selected, &page);
         Ok(page)
     }
@@ -942,6 +966,34 @@ fn merge_uid_page(
     Some(messages)
 }
 
+fn unsolicited_flag_update(items: &[MessageDataItem<'_>]) -> bool {
+    // Unsolicited updates can also include CONDSTORE metadata. A
+    // response that carries any summary payload must still be validated.
+    items.iter().any(|item| matches!(item, MessageDataItem::Flags(_)))
+        && !items.iter().any(|item| matches!(item,
+            MessageDataItem::Rfc822Size(_) | MessageDataItem::Rfc822Header(_)
+            | MessageDataItem::BodyExt { .. } | MessageDataItem::BodyStructure(_)))
+}
+
+fn summary_fetch_diagnostic(items: &[MessageDataItem<'_>], validity: Option<u32>) -> String {
+    // Do not log sender-controlled header values, only missing field names.
+    let mut missing = Vec::new();
+    if validity.is_none_or(|value| value == 0) { missing.push("UIDVALIDITY"); }
+    if !items.iter().any(|item| matches!(item, MessageDataItem::Uid(_))) { missing.push("UID"); }
+    if !items.iter().any(|item| matches!(item, MessageDataItem::Flags(_))) { missing.push("FLAGS"); }
+    if !items.iter().any(|item| matches!(item, MessageDataItem::Rfc822Size(_))) { missing.push("RFC822.SIZE"); }
+    if !items.iter().any(|item| matches!(item,
+        MessageDataItem::Rfc822Header(_) | MessageDataItem::BodyExt {
+            section: Some(Section::HeaderFields(None, _) | Section::Header(None)),
+            origin: None, ..
+        })) { missing.push("header"); }
+    if missing.is_empty() {
+        "incomplete IMAP FETCH: headers unavailable or malformed".into()
+    } else {
+        format!("incomplete IMAP FETCH: missing {}", missing.join(", "))
+    }
+}
+
 fn summary_from_fetch(
     items: &[MessageDataItem<'_>],
     uid_validity: Option<u32>,
@@ -955,7 +1007,7 @@ fn summary_from_fetch(
             MessageDataItem::Flags(value) => flags = Some(flags_from_imap(value)),
             MessageDataItem::Rfc822Size(value) => size = Some(u64::from(*value)),
             MessageDataItem::BodyExt {
-                section: Some(Section::HeaderFields(None, _)),
+                section: Some(Section::HeaderFields(None, _) | Section::Header(None)),
                 origin: None,
                 data,
             } => headers = data.clone().into_option().map(Cow::into_owned),
@@ -2248,6 +2300,32 @@ impl MailBackend for ImapBackend {
         self.note_removed(source, ids.len());
         Ok(())
     }
+    fn report_spam_with_undo(
+        &mut self, source: &str, destination: &str, ids: &[MessageId], junk: bool,
+    ) -> Result<Option<MoveUndo>> {
+        if ids.is_empty() || source == destination {
+            return Ok(None);
+        }
+        if !gmail_host(&self.source.host) {
+            self.select(source)?;
+            self.check_many_uid_generations(ids)?;
+            let (desired, opposite) = if junk { ("$Junk", "$NotJunk") } else { ("$NotJunk", "$Junk") };
+            let sequence = Self::uid_sequence_many(ids)?;
+            for (kind, keyword) in [(StoreType::Add, desired), (StoreType::Remove, opposite)] {
+                let keyword = Flag::Keyword(keyword.try_into().context("invalid junk keyword")?);
+                let result = self.session()?.store(sequence.clone(), kind, vec![keyword], ImapMessageStoreOptions { uid: true });
+                // Keyword support varies. A rejected keyword must not stop
+                // the requested folder move. A lost connection must stop it.
+                if let Err(error) = result
+                    && error.is_connection_lost()
+                {
+                    return Err(error.into());
+                }
+            }
+        }
+        self.move_many_with_undo(source, destination, ids)
+    }
+
     fn move_many_with_undo(
         &mut self,
         source: &str,
@@ -2799,18 +2877,6 @@ fn role_for_name(name: &str) -> MailboxRole {
     }
 }
 
-fn mailbox_sort_key(name: &str, role: &MailboxRole) -> (u8, String) {
-    let weight = match role {
-        MailboxRole::Inbox => 0,
-        MailboxRole::Sent => 1,
-        MailboxRole::Drafts => 2,
-        MailboxRole::Archive => 3,
-        MailboxRole::Trash => 4,
-        MailboxRole::Junk => 5,
-        MailboxRole::Other => 6,
-    };
-    (weight, name.to_ascii_lowercase())
-}
 
 #[cfg(test)]
 mod tests;

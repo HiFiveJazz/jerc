@@ -319,17 +319,6 @@ fn draw_main(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
-    if app.global_view.is_some() && !app.message_open {
-        if app.sidebar_visible {
-            let width = super::mailbox_column_width(area.width, app.mailbox_width_percent);
-            let columns = Layout::horizontal([Constraint::Length(width), Constraint::Min(1)]).split(area);
-            draw_mailboxes(frame, app, columns[0]);
-            draw_global_messages(frame, app, columns[1]);
-        } else {
-            draw_global_messages(frame, app, area);
-        }
-        return;
-    }
     // A browser without a split previews the next fullscreen opening. The
     // split renderer overrides this hint with its exact pane width.
     app.remember_reader_html_width(usize::from(area.width).saturating_sub(5));
@@ -338,6 +327,7 @@ fn draw_main(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
+    let preview_ready = !app.preview_split || app.global_view.is_none() || app.prepare_global_preview();
     match (app.sidebar_visible, app.preview_split) {
         (true, false) => {
             let mailbox_width = super::mailbox_column_width(area.width, app.mailbox_width_percent);
@@ -346,9 +336,9 @@ fn draw_main(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .constraints([Constraint::Length(mailbox_width), Constraint::Min(1)])
                 .split(area);
             draw_mailboxes(frame, app, columns[0]);
-            draw_messages(frame, app, columns[1]);
+            draw_browser_messages(frame, app, columns[1]);
         }
-        (false, false) => draw_messages(frame, app, area),
+        (false, false) => draw_browser_messages(frame, app, area),
         (true, true) => {
             let mailbox_width = super::mailbox_column_width(area.width, app.mailbox_width_percent);
             let columns = Layout::default()
@@ -366,8 +356,8 @@ fn draw_main(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 ])
                 .split(columns[1]);
             draw_mailboxes(frame, app, columns[0]);
-            draw_messages(frame, app, right[0]);
-            draw_message(frame, app, right[1]);
+            draw_browser_messages(frame, app, right[0]);
+            draw_browser_preview(frame, app, right[1], preview_ready);
         }
         (false, true) => {
             let columns = Layout::default()
@@ -380,9 +370,27 @@ fn draw_main(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     )),
                 ])
                 .split(area);
-            draw_messages(frame, app, columns[0]);
-            draw_message(frame, app, columns[1]);
+            draw_browser_messages(frame, app, columns[0]);
+            draw_browser_preview(frame, app, columns[1], preview_ready);
         }
+    }
+}
+
+fn draw_browser_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if app.global_view.is_some() {
+        draw_global_messages(frame, app, area);
+    } else {
+        draw_messages(frame, app, area);
+    }
+}
+
+fn draw_browser_preview(frame: &mut Frame<'_>, app: &mut App, area: Rect, ready: bool) {
+    if ready {
+        draw_message(frame, app, area);
+    } else {
+        let theme = app.theme();
+        let block = Block::default().borders(Borders::LEFT).border_style(theme.border());
+        frame.render_widget(Paragraph::new("No message selected").style(theme.muted()).block(block), area);
     }
 }
 

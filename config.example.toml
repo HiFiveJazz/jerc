@@ -166,6 +166,8 @@ border_style = "square" # "square" (default) or "rounded"
 remote_images = false
 # Check Inbox counts in the background every 20 seconds. (IMAP IDLE can
 # replace polling in a future backend release.) Minimum 10 seconds.
+# Graph uses a 5-second default; other backends use 20 seconds (healthy IDLE
+# retains its longer safety poll). A non-default value applies to all.
 inbox_poll_seconds = 20
 # Optional immediate terminal bell at arrival, in addition to the desktop notice.
 # The terminal's own bell settings determine whether a sound plays.

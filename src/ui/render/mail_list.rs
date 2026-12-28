@@ -572,8 +572,9 @@ pub(super) fn draw_global_messages(frame: &mut Frame<'_>, app: &mut App, area: R
     }
     let row_at = |position: usize| {
         let hit = &view.rows[position];
-        let message = &hit.summary;
         let account = &app.accounts[hit.account];
+        let message = account.cached_folder_summary(&hit.mailbox, &hit.summary.id)
+            .unwrap_or(&hit.summary);
         MailRow {
             message,
             body: account.cached_folder_body(&hit.mailbox, &message.id),

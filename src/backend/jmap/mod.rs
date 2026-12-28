@@ -1110,6 +1110,65 @@ impl JmapBackend {
         let mailbox_id = self.mailbox_id(mailbox)?;
         self.import_message(&mailbox_id, raw, keywords).map(|_| ())
     }
+
+    fn move_with_feedback(
+        &mut self,
+        source: &str,
+        destination: &str,
+        ids: &[MessageId],
+        junk: Option<bool>,
+    ) -> Result<Option<MoveUndo>> {
+        if source == destination || ids.is_empty() {
+            return Ok(None);
+        }
+        let source_id = self.mailbox_id(source)?;
+        let account_id = self.session()?.account_id.clone();
+        let destination_id = self.mailbox_id(destination)?;
+        if source_id == destination_id {
+            return Ok(None);
+        }
+        ensure!(
+            self.session()?.account_id == account_id,
+            "JMAP account changed during move"
+        );
+        let ids = unique_message_ids(ids)?;
+        let max_set = self.session()?.max_set;
+        let add = format!("mailboxIds/{}", pointer_segment(&destination_id));
+        let remove = format!("mailboxIds/{}", pointer_segment(&source_id));
+        let mut messages = Vec::with_capacity(ids.len());
+        run_mutation_batches(&ids, max_set, |chunk| {
+            let (state, memberships) = self.memberships_for(chunk)?;
+            let mut updates = serde_json::Map::new();
+            for id in chunk {
+                let membership = memberships
+                    .get(&id.0)
+                    .ok_or_else(|| anyhow!("missing JMAP membership"))?;
+                ensure!(
+                    membership.contains(&source_id),
+                    "JMAP message no longer in source mailbox"
+                );
+                messages.push((id.clone(), membership.contains(&destination_id)));
+                let mut patch = json!({ (add.clone()): true, (remove.clone()): null });
+                if let Some(junk) = junk {
+                    let (desired, opposite) = if junk { ("keywords/$junk", "keywords/$notjunk") }
+                        else { ("keywords/$notjunk", "keywords/$junk") };
+                    patch[desired] = Value::Bool(true);
+                    patch[opposite] = Value::Null;
+                }
+                updates.insert(id.0.clone(), patch);
+            }
+            self.set_emails_at_state(Value::Object(updates), Vec::new(), Some(&state))
+        })?;
+        Ok(Some(MoveUndo::Jmap {
+            account_id,
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            source_id,
+            destination_id,
+            messages,
+            undone: false,
+        }))
+    }
 }
 
 impl MailBackend for JmapBackend {
@@ -1840,57 +1899,15 @@ impl MailBackend for JmapBackend {
     }
 
     fn move_many_with_undo(
-        &mut self,
-        source: &str,
-        destination: &str,
-        ids: &[MessageId],
+        &mut self, source: &str, destination: &str, ids: &[MessageId],
     ) -> Result<Option<MoveUndo>> {
-        if source == destination || ids.is_empty() {
-            return Ok(None);
-        }
-        let source_id = self.mailbox_id(source)?;
-        let account_id = self.session()?.account_id.clone();
-        let destination_id = self.mailbox_id(destination)?;
-        if source_id == destination_id {
-            return Ok(None);
-        }
-        ensure!(
-            self.session()?.account_id == account_id,
-            "JMAP account changed during move"
-        );
-        let ids = unique_message_ids(ids)?;
-        let max_set = self.session()?.max_set;
-        let add = format!("mailboxIds/{}", pointer_segment(&destination_id));
-        let remove = format!("mailboxIds/{}", pointer_segment(&source_id));
-        let mut messages = Vec::with_capacity(ids.len());
-        run_mutation_batches(&ids, max_set, |chunk| {
-            let (state, memberships) = self.memberships_for(chunk)?;
-            let mut updates = serde_json::Map::new();
-            for id in chunk {
-                let membership = memberships
-                    .get(&id.0)
-                    .ok_or_else(|| anyhow!("missing JMAP membership"))?;
-                ensure!(
-                    membership.contains(&source_id),
-                    "JMAP message no longer in source mailbox"
-                );
-                messages.push((id.clone(), membership.contains(&destination_id)));
-                updates.insert(
-                    id.0.clone(),
-                    json!({ (add.clone()): true, (remove.clone()): null }),
-                );
-            }
-            self.set_emails_at_state(Value::Object(updates), Vec::new(), Some(&state))
-        })?;
-        Ok(Some(MoveUndo::Jmap {
-            account_id,
-            source: source.to_owned(),
-            destination: destination.to_owned(),
-            source_id,
-            destination_id,
-            messages,
-            undone: false,
-        }))
+        self.move_with_feedback(source, destination, ids, None)
+    }
+
+    fn report_spam_with_undo(
+        &mut self, source: &str, destination: &str, ids: &[MessageId], junk: bool,
+    ) -> Result<Option<MoveUndo>> {
+        self.move_with_feedback(source, destination, ids, Some(junk))
     }
 
     fn undo_move(&mut self, receipt: &MoveUndo) -> Result<Option<MoveUndo>> {
