@@ -586,8 +586,8 @@ impl App {
                 let first_page = page.offset == 0;
                 let supplemental_compatible =
                     match (account.cache_identities.get(&name), identity.as_ref()) {
-                        (Some(CacheIdentity::Imap(old)), Some(CacheIdentity::Imap(new))) => {
-                            old == new
+                        (Some(old), Some(new)) if old.uid_validity().is_some() => {
+                            old.same_generation(new)
                         }
                         (
                             Some(CacheIdentity::Jmap {
@@ -773,7 +773,7 @@ impl App {
                     }
                     if same_folder
                         && !generation_changed
-                        && matches!(identity, Some(CacheIdentity::Imap(_)))
+                        && identity.as_ref().and_then(CacheIdentity::uid_validity).is_some()
                     {
                         let old_ids = account
                             .messages
@@ -841,7 +841,7 @@ impl App {
                     let selected_id = account.selected_message().map(|message| message.id.clone());
                     // Normal IMAP FETCH does not include the extension IDs
                     // learned by native threading. Keep those hints on promotion.
-                    if matches!(identity, Some(CacheIdentity::Imap(_))) {
+                    if identity.as_ref().and_then(CacheIdentity::uid_validity).is_some() {
                         let hints = account
                             .messages
                             .iter()

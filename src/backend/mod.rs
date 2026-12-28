@@ -382,6 +382,10 @@ pub trait MailBackend: Send {
     fn capabilities(&self) -> Capabilities;
     fn connect(&mut self) -> Result<()>;
     fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>>;
+    /// Watchers need only names/roles, not a full count snapshot.
+    fn list_mailboxes_without_counts(&mut self) -> Result<Vec<Mailbox>> {
+        self.list_mailboxes()
+    }
     /// Dedicated read-only IDLE connection. Never runs on the interactive
     /// session. Backends without push support retain the existing poll path.
     fn watch_mailbox(
@@ -389,6 +393,7 @@ pub trait MailBackend: Send {
         _name: &str,
         _cancel: &AtomicBool,
         _changed: &mut dyn FnMut(),
+        _healthy: &AtomicBool,
     ) -> Result<()> {
         Err(anyhow!("Push watching is not supported by this backend"))
     }

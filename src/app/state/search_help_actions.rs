@@ -292,12 +292,8 @@ impl App {
             && self.account().is_some_and(|a| {
                 a.capabilities.is_some()
                     && !a.connecting
-                    && a.current_mailbox.as_ref().is_some_and(|name| {
-                        matches!(
-                            a.cache_identities.get(name),
-                            Some(CacheIdentity::Imap(_) | CacheIdentity::Jmap { .. })
-                        )
-                    })
+                    && a.current_mailbox.as_ref()
+                        .is_some_and(|name| a.cache_identities.contains_key(name))
                     && !a.cached_mailbox_unverified()
             })
     }

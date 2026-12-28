@@ -514,7 +514,11 @@ impl App {
                 .then_some(account.current_mailbox.as_deref())
                 .flatten();
             for name in periodic_status_targets(&account.mailboxes, active) {
-                account.queue_status_refresh(name);
+                let inbox = account.mailboxes.iter().any(|mailbox|
+                    mailbox.name == name && mailbox.role == MailboxRole::Inbox);
+                if !inbox || account.worker.inbox_poll_due() {
+                    account.queue_status_refresh(name);
+                }
             }
             Self::pump_mailbox_status(account);
         }

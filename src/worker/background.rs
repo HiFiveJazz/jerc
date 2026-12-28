@@ -12,6 +12,7 @@ pub(super) fn run_status_worker(
     receiver: Receiver<Action>,
     priority_receiver: Receiver<Action>,
     runtime_tx: SyncSender<RuntimeEvent>,
+    push_health: Arc<AtomicBool>,
 ) {
     let mut connected = false;
     let mut pending = VecDeque::<Action>::new();
@@ -302,6 +303,8 @@ pub(super) fn run_status_worker(
                 }));
             }
             ActionKind::WatchMailboxChanged(name) => {
+                pending.retain(|action| !matches!(&action.kind,
+                    ActionKind::WatchMailboxChanged(other) if other == &name));
                 if runtime_tx
                     .try_send(RuntimeEvent::Worker(WorkerEvent {
                         account,
@@ -310,7 +313,8 @@ pub(super) fn run_status_worker(
                     }))
                     .is_err()
                 {
-                    // The periodic STATUS poll will reconcile this missed wake.
+                    // Resume fast polling if UI backpressure drops a wake.
+                    push_health.store(false, Ordering::Release);
                 }
             }
             ActionKind::InboxStatus { name, previous } => {

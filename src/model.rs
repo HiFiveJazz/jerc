@@ -16,6 +16,13 @@ impl fmt::Display for MessageId {
 #[serde(rename_all = "snake_case")]
 pub enum CacheIdentity {
     Imap(u32),
+    ImapSynced {
+        validity: u32,
+        modseq: u64,
+        exists: u32,
+        next: u32,
+        fingerprint: [u8; 32],
+    },
     Jmap {
         account_id: String,
         mailbox_id: String,
@@ -29,7 +36,7 @@ pub enum CacheIdentity {
 impl CacheIdentity {
     pub fn uid_validity(&self) -> Option<u32> {
         match self {
-            Self::Imap(value) => Some(*value),
+            Self::Imap(value) | Self::ImapSynced { validity: value, .. } => Some(*value),
             Self::Jmap { .. } => None,
         }
     }
@@ -41,8 +48,10 @@ impl CacheIdentity {
     }
 
     pub fn same_generation(&self, other: &Self) -> bool {
+        if let Some(validity) = self.uid_validity() {
+            return other.uid_validity() == Some(validity);
+        }
         match (self, other) {
-            (Self::Imap(a), Self::Imap(b)) => a == b,
             (
                 Self::Jmap {
                     account_id: a,
@@ -60,6 +69,9 @@ impl CacheIdentity {
     }
 
     pub fn invalidate_checkpoint(&mut self) {
+        if let Self::ImapSynced { validity, .. } = self {
+            *self = Self::Imap(*validity);
+        }
         if let Self::Jmap {
             email_state,
             query_state,
@@ -73,7 +85,7 @@ impl CacheIdentity {
 
     pub fn is_valid(&self) -> bool {
         match self {
-            Self::Imap(v) => *v != 0,
+            Self::Imap(v) | Self::ImapSynced { validity: v, .. } => *v != 0,
             Self::Jmap {
                 account_id,
                 mailbox_id,
@@ -84,7 +96,7 @@ impl CacheIdentity {
 
     pub fn accepts(&self, id: &MessageId) -> bool {
         match self {
-            Self::Imap(v) => *v != 0 && id.0.starts_with(&format!("imap-uid:{v}:")),
+            Self::Imap(v) | Self::ImapSynced { validity: v, .. } => *v != 0 && id.0.starts_with(&format!("imap-uid:{v}:")),
             Self::Jmap {
                 account_id,
                 mailbox_id,

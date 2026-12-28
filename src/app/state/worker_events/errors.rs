@@ -65,6 +65,11 @@ impl App {
                     // STATUS is best-effort and owns its own connection.
                     // Requeue the count refresh instead of tearing down an
                     // unrelated foreground page load, draft or SMTP send.
+                    if account.mailboxes.iter().any(|mailbox| {
+                        mailbox.name == request.name && mailbox.role == MailboxRole::Inbox
+                    }) {
+                        account.worker.retry_inbox_poll();
+                    }
                     if request.reason == StatusReason::Refresh {
                         self.status = StatusLine::temporary(
                             format!("{}: Inbox check failed ({error})", account.name),

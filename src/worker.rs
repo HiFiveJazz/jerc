@@ -582,6 +582,8 @@ pub struct WorkerHandle {
     join: Option<JoinHandle<()>>,
     status_join: Option<JoinHandle<()>>,
     idle_stop: Arc<AtomicBool>,
+    idle_healthy: Arc<AtomicBool>,
+    last_inbox_poll: Option<Instant>,
     idle_join: Option<JoinHandle<()>>,
     selected_idle: Option<Arc<SelectedIdleTarget>>,
     selected_idle_join: Option<JoinHandle<Box<dyn MailBackend>>>,

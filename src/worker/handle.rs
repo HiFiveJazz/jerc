@@ -4,6 +4,10 @@ use super::foreground::run_worker;
 use super::idle::{run_idle_worker, run_selected_idle_worker};
 use super::*;
 
+pub(super) fn inbox_poll_is_due(healthy: bool, last: Option<Instant>, now: Instant) -> bool {
+    !healthy || last.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(300))
+}
+
 impl WorkerHandle {
     pub fn spawn(
         account: usize,
@@ -67,14 +71,16 @@ impl WorkerHandle {
                 );
             })
             .expect("failed to spawn mail worker");
+        let idle_healthy = Arc::new(AtomicBool::new(false));
         let (status_sender, priority_sender, status_join) =
             if let Some(status_backend) = status_backend {
                 let (tx, rx) = sync_channel::<Action>(16);
                 let (priority_tx, priority_rx) = sync_channel::<Action>(8);
+                let push_health = Arc::clone(&idle_healthy);
                 let join = thread::Builder::new()
                     .name(format!("mail-status-{account}"))
                     .spawn(move || {
-                        run_status_worker(account, status_backend, rx, priority_rx, status_events)
+                        run_status_worker(account, status_backend, rx, priority_rx, status_events, push_health)
                     })
                     .expect("failed to spawn mailbox status worker");
                 (Some(tx), Some(priority_tx), Some(join))
@@ -84,10 +90,11 @@ impl WorkerHandle {
         let idle_stop = Arc::new(AtomicBool::new(false));
         let idle_join = idle_backend.map(|backend| {
             let stop = Arc::clone(&idle_stop);
+            let healthy = Arc::clone(&idle_healthy);
             let wake = status_sender.clone().unwrap_or_else(|| sender.clone());
             thread::Builder::new()
                 .name(format!("mail-idle-{account}"))
-                .spawn(move || run_idle_worker(backend, stop, wake))
+                .spawn(move || run_idle_worker(backend, stop, wake, healthy))
                 .expect("failed to spawn IMAP IDLE worker")
         });
         Self {
@@ -100,6 +107,8 @@ impl WorkerHandle {
             join: Some(join),
             status_join,
             idle_stop,
+            idle_healthy,
+            last_inbox_poll: None,
             idle_join,
             selected_idle: None,
             selected_idle_join: None,
@@ -111,6 +120,27 @@ impl WorkerHandle {
             retired_foregrounds: Vec::new(),
             last_foreground_recovery: None,
         }
+    }
+
+    /// Push is advisory: even a healthy watch gets a five-minute safety poll.
+    /// A failed or unsupported watcher immediately restores normal polling.
+    pub(crate) fn inbox_poll_due(&mut self) -> bool {
+        let now = Instant::now();
+        let due = inbox_poll_is_due(
+            self.idle_healthy.load(Ordering::Acquire),
+            self.last_inbox_poll,
+            now,
+        );
+        if due {
+            self.last_inbox_poll = Some(now);
+        }
+        due
+    }
+
+    /// A failed Inbox reconciliation must not suppress the next normal
+    /// polling tick just because the independent push connection is healthy.
+    pub(crate) fn retry_inbox_poll(&mut self) {
+        self.last_inbox_poll = None;
     }
 
     /// The displayed non-Inbox folder gets at most one extra IDLE watch.

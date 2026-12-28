@@ -54,6 +54,7 @@ impl MailBackend for WatchedBackend {
         name: &str,
         cancel: &std::sync::atomic::AtomicBool,
         changed: &mut dyn FnMut(),
+        _healthy: &std::sync::atomic::AtomicBool,
     ) -> anyhow::Result<()> {
         self.visited.send(name.to_owned()).unwrap();
         changed();
@@ -101,6 +102,7 @@ fn account_wide_watch_does_not_discover_or_select_an_inbox() {
             }),
             runner_stop,
             wake_tx,
+            std::sync::Arc::new(AtomicBool::new(false)),
         );
     });
     assert_eq!(visited_rx.recv_timeout(Duration::from_secs(1)).unwrap(), "");
@@ -1125,5 +1127,41 @@ fn selected_idle_thread_is_lazy_and_timeout_retires_unselected_target() {
         visited_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
         "Sent"
     );
+    worker.shutdown();
+}
+
+
+#[test]
+fn healthy_push_slows_only_redundant_inbox_polls() {
+    use super::handle::inbox_poll_is_due;
+    let now = std::time::Instant::now();
+    assert!(inbox_poll_is_due(true, None, now));
+    assert!(!inbox_poll_is_due(true, Some(now), now + Duration::from_secs(20)));
+    assert!(inbox_poll_is_due(true, Some(now), now + Duration::from_secs(300)));
+    assert!(inbox_poll_is_due(false, Some(now), now + Duration::from_secs(20)));
+}
+
+
+#[test]
+fn failed_inbox_poll_retries_at_next_tick_even_with_healthy_push() {
+    use std::sync::atomic::Ordering;
+
+    let (events_tx, _events_rx) = mpsc::sync_channel(8);
+    let mut worker = WorkerHandle::spawn(
+        0,
+        Box::new(TestBackend {
+            status_started: None,
+            status_release: None,
+        }),
+        None,
+        None,
+        events_tx,
+    );
+    worker.idle_healthy.store(true, Ordering::Release);
+    assert!(worker.inbox_poll_due());
+    assert!(!worker.inbox_poll_due());
+    worker.retry_inbox_poll();
+    assert!(worker.inbox_poll_due());
+    assert!(!worker.inbox_poll_due());
     worker.shutdown();
 }

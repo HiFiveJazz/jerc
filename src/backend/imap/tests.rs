@@ -422,3 +422,146 @@ fn colored_flag_keywords_decode_case_insensitively() {
     assert_eq!(flags.flag_color(), Some(FlagColor::Purple));
     assert!(flags.contains(MessageFlags::SEEN));
 }
+
+#[test]
+fn list_status_pairs_counts_by_mailbox_and_preserves_unknown_counts() {
+    use super::sync::decode_list_status;
+    use crate::model::MailboxRole;
+    let raw = vec![
+        b"* STATUS \"My Folder\" (MESSAGES 12 UNSEEN 3)\r\n".to_vec(),
+        b"* LIST () \"/\" \"My Folder\"\r\n".to_vec(),
+        b"* LIST (\\Noselect) \"/\" \"Parent\"\r\n".to_vec(),
+        b"* LIST () \"/\" INBOX\r\n".to_vec(),
+        b"* STATUS INBOX (MESSAGES 20 UNSEEN 4)\r\n".to_vec(),
+        b"* LIST () \"/\" \"Other\"\r\n".to_vec(),
+        b"jercThread OK completed\r\n".to_vec(),
+    ];
+    let folders = decode_list_status(&raw).unwrap();
+    assert_eq!(folders.len(), 3);
+    assert_eq!(folders[0].role, MailboxRole::Inbox);
+    assert_eq!((folders[0].total, folders[0].unread), (20, 4));
+    let named = folders.iter().find(|folder| folder.name == "My Folder").unwrap();
+    assert!(named.counts_known);
+    assert_eq!((named.total, named.unread), (12, 3));
+    assert!(!folders.iter().find(|folder| folder.name == "Other").unwrap().counts_known);
+    let mut invalid = raw;
+    invalid[0] = b"* STATUS \"My Folder\" (MESSAGES 2 UNSEEN 3)\r\n".to_vec();
+    assert!(decode_list_status(&invalid).is_err());
+}
+
+#[test]
+fn list_status_excludes_nonexistent_hierarchy_but_keeps_children() {
+    use super::sync::decode_list_status;
+    let raw = vec![
+        b"* LIST (\\NonExistent \\HasChildren) \"/\" \"Parent\"\r\n".to_vec(),
+        b"* LIST () \"/\" \"Parent/Child\"\r\n".to_vec(),
+        b"* STATUS \"Parent/Child\" (MESSAGES 8 UNSEEN 2)\r\n".to_vec(),
+        b"* LIST () \"/\" \"Unknown counts\"\r\n".to_vec(),
+        b"jercThread OK completed\r\n".to_vec(),
+    ];
+    let folders = decode_list_status(&raw).unwrap();
+    assert_eq!(folders.len(), 2);
+    let child = folders
+        .iter()
+        .find(|folder| folder.name == "Parent/Child")
+        .unwrap();
+    assert_eq!((child.total, child.unread), (8, 2));
+    assert!(child.counts_known);
+    assert!(
+        !folders
+            .iter()
+            .find(|folder| folder.name == "Unknown counts")
+            .unwrap()
+            .counts_known
+    );
+}
+
+#[test]
+fn imap_checkpoint_is_bound_to_uid_generation_flags_and_window() {
+    use super::{ImapBackend, MailboxSyncHint, sync::page_fingerprint};
+    use crate::model::{CacheIdentity, MessageFlags};
+    let source = ImapSource::parse("imaps://user%40example.com@mail.example.com").unwrap();
+    let backend = ImapBackend::new(source, None, 2);
+    let rows = vec![cached_summary(41, 8), cached_summary(41, 7)];
+    let fingerprint = page_fingerprint(41, 11, &rows).unwrap();
+    let mut hint = MailboxSyncHint {
+        identity: CacheIdentity::ImapSynced { validity: 41, modseq: 99, exists: 10, next: 11, fingerprint },
+        uid_next: Some(11),
+        messages: rows,
+    };
+    assert_eq!(hint.identity.generation(), CacheIdentity::Imap(41));
+    assert!(hint.identity.same_generation(&CacheIdentity::Imap(41)));
+    assert!(!hint.identity.same_generation(&CacheIdentity::Imap(42)));
+    let encoded = serde_json::to_vec(&hint.identity).unwrap();
+    assert_eq!(serde_json::from_slice::<CacheIdentity>(&encoded).unwrap(), hint.identity);
+    assert!(backend.verified_hint(Some(&hint), 2).is_some());
+    assert!(backend.verified_hint(Some(&hint), 3).is_none());
+    hint.messages.reverse();
+    assert!(backend.verified_hint(Some(&hint), 2).is_some());
+    hint.messages[0].flags.set(MessageFlags::SEEN, true);
+    assert!(backend.verified_hint(Some(&hint), 2).is_none());
+    assert!(page_fingerprint(42, 9, &hint.messages).is_none());
+}
+
+#[test]
+fn qresync_reuses_exact_cached_page_and_updates_flags() {
+    use super::{ImapBackend, MailboxSyncHint, sync::page_fingerprint};
+    use crate::model::{CacheIdentity, MessageFlags};
+    use io_imap::rfc3501::select::{ImapMailboxSelectData, ImapMailboxSelectFetch};
+    use io_imap::types::{fetch::MessageDataItem, flag::{Flag, FlagFetch}};
+    use std::num::NonZeroU32;
+
+    let source = ImapSource::parse("imaps://user%40example.com@mail.example.com").unwrap();
+    let mut backend = ImapBackend::new(source, None, 2);
+    let messages = vec![cached_summary(41, 8), cached_summary(41, 7)];
+    let hint = MailboxSyncHint {
+        identity: CacheIdentity::ImapSynced {
+            validity: 41, modseq: 99, exists: 10, next: 11,
+            fingerprint: page_fingerprint(41, 11, &messages).unwrap(),
+        },
+        uid_next: Some(11), messages,
+    };
+    let mut selected = ImapMailboxSelectData {
+        uid_validity: NonZeroU32::new(41),
+        uid_next: NonZeroU32::new(11),
+        exists: Some(10),
+        highest_mod_seq: Some(100),
+        changed: vec![ImapMailboxSelectFetch {
+            seq: NonZeroU32::new(9).unwrap(),
+            items: vec![
+                MessageDataItem::Uid(NonZeroU32::new(8).unwrap()),
+                MessageDataItem::Flags(vec![FlagFetch::Flag(Flag::Seen)]),
+            ].try_into().unwrap(),
+        }],
+        ..Default::default()
+    };
+    let sequence = "7,8".try_into().unwrap();
+    let page = backend.try_delta_page(&selected, &hint, sequence, true).unwrap().unwrap();
+    assert!(page.messages[0].flags.contains(MessageFlags::SEEN));
+    assert!(!page.messages[1].flags.contains(MessageFlags::SEEN));
+    assert!(page.has_more);
+    assert_eq!(page.next_offset, 2);
+    selected.uid_next = NonZeroU32::new(12);
+    assert!(backend.try_delta_page(&selected, &hint, "7,8".try_into().unwrap(), true).unwrap().is_none());
+    selected.uid_next = NonZeroU32::new(11);
+    selected.no_mod_seq = true;
+    assert!(backend.try_delta_page(&selected, &hint, "7,8".try_into().unwrap(), true).unwrap().is_none());
+}
+
+#[test]
+fn compact_summary_preserves_unicode_subject_and_attachment_header() {
+    use io_imap::codec::{ResponseCodec, decode::Decoder};
+    use io_imap::types::response::{Data, Response};
+    let headers = b"From: Test <sender@example.com>\r\nTo: recipient@example.com\r\nSubject: =?UTF-8?B?5pel5pys6Kqe?=\r\nContent-Disposition: attachment; filename=\"file.pdf\"\r\n\r\n";
+    let mut raw = format!("* 1 FETCH (UID 7 FLAGS () RFC822.SIZE 100 BODY[HEADER.FIELDS (FROM TO SUBJECT CONTENT-DISPOSITION)] {{{}}}\r\n", headers.len()).into_bytes();
+    raw.extend(headers);
+    raw.extend(b")\r\n");
+    let (_, response) = ResponseCodec::new().decode(&raw).unwrap();
+    let Response::Data(Data::Fetch { items, .. }) = response else {
+        panic!("expected FETCH");
+    };
+    let row = super::summary_from_fetch(items.as_ref(), Some(41)).unwrap();
+    assert_eq!(row.subject, "日本語");
+    assert_eq!(row.from_address, "sender@example.com");
+    assert!(row.has_attachment_hint);
+}

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -25,7 +25,10 @@ use io_imap::sasl::auth_xoauth2::ImapAuthXoauth2Options;
 use io_imap::send::ImapOutput;
 use io_imap::types::{
     body::{BodyStructure, SpecificFields},
-    fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
+    command::SelectParameter,
+    core::AString,
+    extensions::enable::CapabilityEnable,
+    fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section},
     flag::{Flag, FlagFetch, FlagNameAttribute, StoreType},
     mailbox::{ListMailbox, Mailbox as ImapMailbox},
     response::Capability,
@@ -39,13 +42,15 @@ use url::Url;
 
 use crate::backend::{MailBackend, MailboxSyncHint, MailboxView, MoveUndo};
 mod body;
+mod sync;
 mod threads;
+use self::sync::{decode_list_status, uid_flags, watch_large_mailbox};
 use self::threads as imap_threads;
 use crate::mail::{
     MAX_BODY_MESSAGE_BYTES, MAX_RAW_MESSAGE_BYTES, parse_body_compact, parse_summary,
 };
 use crate::model::{
-    Capabilities, Mailbox, MailboxRole, MessageBody, MessageFlags, MessageId, MessagePage,
+    CacheIdentity, Capabilities, Mailbox, MailboxRole, MessageBody, MessageFlags, MessageId, MessagePage,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(90);
@@ -71,6 +76,41 @@ fn complete_imap_output<T>(output: ImapOutput<T>, operation: &str) -> Result<T> 
     // servers can include untrusted content, and the TUI currently has no
     // dedicated sanitized alert surface.
     Ok(output.data)
+}
+
+fn connection_lost(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ImapClientError>()
+        .is_some_and(ImapClientError::is_connection_lost)
+}
+
+fn advertises(capabilities: &[Capability<'_>], token: &str) -> bool {
+    capabilities.iter().any(|capability| capability.to_string().eq_ignore_ascii_case(token))
+}
+
+fn summary_fetch_items(compact: bool) -> MacroOrMessageDataItemNames<'static> {
+    let fields = [
+        "From", "To", "Cc", "Bcc", "Subject", "Date", "Message-ID",
+        "In-Reply-To", "References", "Content-Disposition", "Content-Type",
+        "MIME-Version", "Autocrypt",
+    ].into_iter().map(|field| AString::try_from(field).expect("valid header field"))
+        .collect::<Vec<_>>().try_into().expect("nonempty header field list");
+    let header = if compact {
+        MessageDataItemName::BodyExt {
+            section: Some(Section::HeaderFields(None, fields)),
+            partial: None,
+            peek: true,
+        }
+    } else {
+        MessageDataItemName::Rfc822Header
+    };
+    vec![
+        MessageDataItemName::Uid,
+        MessageDataItemName::Flags,
+        MessageDataItemName::Rfc822Size,
+        header,
+        MessageDataItemName::BodyStructure,
+    ].into()
 }
 
 /// A previous IDLE watch can be resumed only for the identical mailbox.
@@ -375,7 +415,12 @@ pub struct ImapBackend {
     selected_exists: Option<u32>,
     selected_uid_validity: Option<u32>,
     selected_uid_next: Option<u32>,
-    // Discovered lazily: ordinary mailbox opening needs no extra round trip.
+    server_capabilities: Vec<Capability<'static>>,
+    qresync_enabled: Option<bool>,
+    compact_headers: bool,
+    condstore_enabled: bool,
+    page_checkpoint: Option<CacheIdentity>,
+    // Derived from the authenticated capability list.
     thread_capabilities: Option<(bool, bool)>,
     thread_snapshot: Option<ImapThreadSnapshot>,
     // Kept only by the dedicated IDLE backend between reconnect attempts.
@@ -421,6 +466,11 @@ impl ImapBackend {
             selected_exists: None,
             selected_uid_validity: None,
             selected_uid_next: None,
+            server_capabilities: Vec::new(),
+            qresync_enabled: None,
+            compact_headers: true,
+            condstore_enabled: false,
+            page_checkpoint: None,
             thread_capabilities: None,
             thread_snapshot: None,
             idle_checkpoint: None,
@@ -433,24 +483,60 @@ impl ImapBackend {
             .ok_or_else(|| anyhow!("IMAP account is not connected"))
     }
 
+    /// ENABLE is session-scoped and must precede SELECT. Keep this lazy so
+    /// the dedicated watcher can negotiate QRESYNC itself.
+    fn enable_qresync(&mut self) -> Result<()> {
+        if self.qresync_enabled.is_some() {
+            return Ok(());
+        }
+        self.qresync_enabled = Some(false);
+        if self.server_capabilities.contains(&Capability::QResync) {
+            let token: CapabilityEnable<'static> = "QRESYNC".try_into()
+                .expect("valid QRESYNC enable token");
+            let requested = vec![token.clone()].try_into().expect("nonempty ENABLE");
+            match self.session()?.enable(requested) {
+                Ok(enabled) => self.qresync_enabled = Some(enabled.is_some_and(|enabled| enabled.contains(&token))),
+                Err(error) if error.is_connection_lost() => return Err(error.into()),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     fn select(&mut self, mailbox: &str) -> Result<io_imap::rfc3501::select::ImapMailboxSelectData> {
+        self.enable_qresync()?;
+        let options = if self.condstore_enabled {
+            ImapMailboxSelectOptions { parameters: vec![SelectParameter::CondStore] }
+        } else {
+            ImapMailboxSelectOptions::default()
+        };
+        match self.select_with_options(mailbox, options) {
+            Err(error) if self.condstore_enabled && !connection_lost(&error) => {
+                self.condstore_enabled = false;
+                self.select_with_options(mailbox, ImapMailboxSelectOptions::default())
+            }
+            result => result,
+        }
+    }
+
+    fn select_with_options(
+        &mut self,
+        mailbox: &str,
+        options: ImapMailboxSelectOptions,
+    ) -> Result<io_imap::rfc3501::select::ImapMailboxSelectData> {
         let mailbox_name = mailbox_from_name(mailbox)?;
+        self.selected_mailbox = None;
+        self.selected_exists = None;
+        self.selected_uid_validity = None;
+        self.selected_uid_next = None;
+        self.page_checkpoint = None;
         let started = Instant::now();
-        let selected_result = self
-            .session()?
-            .select(mailbox_name, ImapMailboxSelectOptions::default())
+        let selected_result = self.session()?.select(mailbox_name, options)
             .with_context(|| format!("selecting IMAP mailbox {mailbox:?}"));
-        crate::perf::record(
-            "imap_select",
-            None,
-            started.elapsed(),
-            selected_result.is_ok(),
-        );
-        // io-imap 0.11 returns both command data and ancillary responses.
-        // Keep the existing selection state based on the typed command data.
+        crate::perf::record("imap_select", None, started.elapsed(), selected_result.is_ok());
         let selected = complete_imap_output(selected_result?, "SELECT")?;
         self.selected_mailbox = Some(mailbox.to_owned());
-        self.selected_exists = Some(selected.exists.unwrap_or(0));
+        self.selected_exists = selected.exists;
         self.selected_uid_validity = selected.uid_validity.map(|uid| uid.get());
         self.selected_uid_next = selected.uid_next.map(|uid| uid.get());
         Ok(selected)
@@ -533,9 +619,36 @@ impl ImapBackend {
             .context("building IMAP UID sequence set")
     }
 
+    fn fetch_summary_rows(
+        &mut self,
+        sequence: SequenceSet,
+        options: ImapMessageFetchOptions,
+        stage: &'static str,
+    ) -> Result<Vec<crate::model::MessageSummary>> {
+        let started = Instant::now();
+        let fetch = |backend: &mut Self, compact| -> Result<Vec<_>> {
+            let fetched = backend.session()?.fetch(
+                sequence.clone(), summary_fetch_items(compact), options.clone(),
+            )?;
+            let fetched = complete_imap_output(fetched, "header FETCH")?;
+            fetched.values().map(|items| {
+                summary_from_fetch(items.as_ref(), backend.selected_uid_validity)
+                    .context("incomplete IMAP FETCH: missing required summary fields")
+            }).collect()
+        };
+        let compact = self.compact_headers;
+        let mut result = fetch(self, compact);
+        if self.compact_headers && result.as_ref().is_err_and(|error| !connection_lost(error)) {
+            self.compact_headers = false;
+            result = fetch(self, false);
+        }
+        crate::perf::record(stage, None, started.elapsed(), result.is_ok());
+        result
+    }
+
     /// Reuse immutable headers and BODYSTRUCTURE only for server-confirmed
     /// UIDs. A first FLAGS-only FETCH identifies the actual current page;
-    /// only unknown UIDs need an RFC822.HEADER / BODYSTRUCTURE FETCH.
+    /// only unknown UIDs need a header / BODYSTRUCTURE FETCH.
     /// Incomplete results (e.g. EXPUNGE races) trigger the full fallback.
     fn try_incremental_page(
         &mut self,
@@ -578,15 +691,7 @@ impl ImapBackend {
         let mut seen = HashSet::new();
         let mut current = Vec::with_capacity(fetched.len());
         for items in fetched.values() {
-            let (mut uid, mut flags) = (None, None);
-            for item in items.as_ref() {
-                match item {
-                    MessageDataItem::Uid(value) => uid = Some(value.get()),
-                    MessageDataItem::Flags(value) => flags = Some(flags_from_imap(value.as_ref())),
-                    _ => {}
-                }
-            }
-            let (Some(uid), Some(flags)) = (uid, flags) else {
+            let Some((uid, flags)) = uid_flags(items.as_ref()) else {
                 return Ok(None);
             };
             if !seen.insert(uid) {
@@ -614,32 +719,15 @@ impl ImapBackend {
                 .as_str()
                 .try_into()
                 .context("building UID FETCH for uncached headers")?;
-            let items: MacroOrMessageDataItemNames<'static> = vec![
-                MessageDataItemName::Uid,
-                MessageDataItemName::Flags,
-                MessageDataItemName::Rfc822Size,
-                MessageDataItemName::Rfc822Header,
-                MessageDataItemName::BodyStructure,
-            ]
-            .into();
-            let opts = ImapMessageFetchOptions {
-                uid: true,
-                ..Default::default()
-            };
-            let started = Instant::now();
-            let fetched = self.session()?.fetch(sequence, items, opts);
-            crate::perf::record(
+            let fetched = self.fetch_summary_rows(
+                sequence,
+                ImapMessageFetchOptions { uid: true, ..Default::default() },
                 "imap_fetch_new_headers",
-                None,
-                started.elapsed(),
-                fetched.is_ok(),
-            );
-            let fetched = complete_imap_output(fetched?, "FETCH")?;
-            for data in fetched.values() {
-                if let Some(summary) = summary_from_fetch(data.as_ref(), self.selected_uid_validity)
-                    && let Ok((_, uid)) = Self::decode_uid(&summary.id)
-                {
-                    new_summaries.insert(uid, summary);
+            )?;
+            for summary in fetched {
+                let uid = Self::uid_from_id(&summary.id)?;
+                if new_summaries.insert(uid, summary).is_some() {
+                    return Ok(None);
                 }
             }
             if new_summaries.len() != missing.len() {
@@ -667,42 +755,72 @@ impl ImapBackend {
         hint: Option<&MailboxSyncHint>,
     ) -> Result<MessagePage> {
         self.thread_snapshot = None;
-        // Always re-SELECT the first page so a manual refresh sees new arrivals.
-        // Later pages can reuse the selected mailbox's EXISTS count without an
-        // extra round trip.
-        let exists = if offset == 0 {
-            self.select(name)?.exists.unwrap_or(0)
+        self.page_checkpoint = None;
+        if offset != 0 {
+            let exists = self.mailbox_exists(name)?;
+            return self.fetch_full_page(name, exists, offset, limit);
+        }
+        self.enable_qresync()?;
+        let verified = self.verified_hint(hint, limit);
+        let mut qresync = false;
+        let mut selected = if self.qresync_enabled == Some(true)
+            && let Some((cached, sequence)) = &verified
+            && let CacheIdentity::ImapSynced { validity, modseq, .. } = &cached.identity
+            && let (Some(uid_validity), Some(mod_sequence_value)) =
+                (NonZeroU32::new(*validity), NonZeroU64::new(*modseq))
+        {
+            let options = ImapMailboxSelectOptions { parameters: vec![SelectParameter::QResync {
+                uid_validity, mod_sequence_value, known_uids: Some(sequence.clone()), seq_match_data: None,
+            }] };
+            match self.select_with_options(name, options) {
+                Ok(selected) => { qresync = true; selected }
+                Err(error) if connection_lost(&error) => return Err(error),
+                Err(_) => { self.qresync_enabled = Some(false); self.select(name)? }
+            }
         } else {
-            self.mailbox_exists(name)?
+            self.select(name)?
         };
-        if offset == 0
-            && exists > 0
+        let exists = selected.exists.unwrap_or(0);
+        if let Some((cached, sequence)) = verified {
+            let started = Instant::now();
+            let delta = self.try_delta_page(&selected, cached, sequence, qresync);
+            crate::perf::record(if qresync { "imap_qresync_reuse" } else { "imap_condstore_reuse" },
+                None, started.elapsed(), matches!(&delta, Ok(Some(_))));
+            match delta {
+                Ok(Some(page)) => {
+                    self.remember_page(&selected, &page);
+                    return Ok(page);
+                }
+                Err(error) if connection_lost(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        if exists > 0
             && let Some(hint) = hint
             && !hint.messages.is_empty()
             && hint.identity.uid_validity().is_some()
             && self.selected_uid_validity == hint.identity.uid_validity()
-            && self
-                .selected_uid_next
-                .zip(hint.uid_next)
+            && self.selected_uid_next.zip(hint.uid_next)
                 .is_none_or(|(server, previous)| server >= previous)
         {
             let started = Instant::now();
             let candidate = self.try_incremental_page(exists, limit, hint);
-            crate::perf::record(
-                "imap_incremental_reuse",
-                None,
-                started.elapsed(),
-                matches!(&candidate, Ok(Some(_))),
-            );
-            if let Ok(Some(page)) = candidate {
-                return Ok(page);
+            crate::perf::record("imap_incremental_reuse", None, started.elapsed(),
+                matches!(&candidate, Ok(Some(_))));
+            match candidate {
+                Ok(Some(page)) => {
+                    self.remember_page(&selected, &page);
+                    return Ok(page);
+                }
+                Err(error) if connection_lost(&error) => return Err(error),
+                _ => {}
             }
-            // Sequence numbers may have shifted while we were fetching
-            // flags. A new SELECT makes the full-fetch fallback safe.
-            let exists = self.select(name)?.exists.unwrap_or(0);
-            return self.fetch_full_page(name, exists, offset, limit);
+            // Sequence numbers may have shifted while fetching flags.
+            selected = self.select(name)?;
         }
-        self.fetch_full_page(name, exists, offset, limit)
+        let page = self.fetch_full_page(name, selected.exists.unwrap_or(0), offset, limit)?;
+        self.remember_page(&selected, &page);
+        Ok(page)
     }
 
     fn fetch_full_page(
@@ -743,44 +861,22 @@ impl ImapBackend {
             .as_str()
             .try_into()
             .context("building IMAP fetch range")?;
-        let items: MacroOrMessageDataItemNames<'static> = vec![
-            MessageDataItemName::Uid,
-            MessageDataItemName::Flags,
-            MessageDataItemName::Rfc822Size,
-            MessageDataItemName::Rfc822Header,
-            // BODYSTRUCTURE is metadata only: no MIME body downloaded and no
-            // \Seen flag mutation. This makes attachment chips immediate.
-            MessageDataItemName::BodyStructure,
-        ]
-        .into();
-        let started = Instant::now();
-        let fetched_result = self
-            .session()?
-            .fetch(sequence, items, ImapMessageFetchOptions::default())
-            .with_context(|| format!("fetching headers from {name:?}"));
-        crate::perf::record(
+        let mut messages = self.fetch_summary_rows(
+            sequence,
+            ImapMessageFetchOptions::default(),
             "imap_fetch_headers",
-            None,
-            started.elapsed(),
-            fetched_result.is_ok(),
-        );
-        let fetched = complete_imap_output(fetched_result?, "header FETCH")?;
-
+        ).with_context(|| format!("fetching headers from {name:?}"))?;
         let requested = usize::try_from(end - start + 1).unwrap_or(usize::MAX);
-        if fetched.len() != requested {
+        if messages.len() != requested {
             bail!(
                 "incomplete IMAP header FETCH: expected {requested} messages, received {}; refresh to retry",
-                fetched.len()
+                messages.len()
             );
         }
-        let mut messages = fetched
-            .values()
-            .map(|items| {
-                summary_from_fetch(items.as_ref(), self.selected_uid_validity).ok_or_else(|| {
-                    anyhow!("incomplete IMAP FETCH: missing required summary fields")
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            messages.iter().map(|row| &row.id).collect::<HashSet<_>>().len() == requested,
+            "duplicate IMAP page UIDs"
+        );
         messages.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
         let consumed =
             usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(usize::MAX);
@@ -850,14 +946,19 @@ fn summary_from_fetch(
     items: &[MessageDataItem<'_>],
     uid_validity: Option<u32>,
 ) -> Option<crate::model::MessageSummary> {
-    let (mut uid, mut flags, mut size) = (None, MessageFlags::empty(), 0u64);
+    let (mut uid, mut flags, mut size) = (None, None, None);
     let mut headers = None;
     let mut attachment_hints = Vec::new();
     for item in items {
         match item {
             MessageDataItem::Uid(value) => uid = Some(value.get()),
-            MessageDataItem::Flags(value) => flags = flags_from_imap(value),
-            MessageDataItem::Rfc822Size(value) => size = u64::from(*value),
+            MessageDataItem::Flags(value) => flags = Some(flags_from_imap(value)),
+            MessageDataItem::Rfc822Size(value) => size = Some(u64::from(*value)),
+            MessageDataItem::BodyExt {
+                section: Some(Section::HeaderFields(None, _)),
+                origin: None,
+                data,
+            } => headers = data.clone().into_option().map(Cow::into_owned),
             MessageDataItem::Rfc822Header(value) => {
                 headers = value.clone().into_option().map(Cow::into_owned)
             }
@@ -870,7 +971,7 @@ fn summary_from_fetch(
     let (uid, headers) = (uid?, headers?);
     let validity = uid_validity.filter(|validity| *validity != 0)?;
     let id = MessageId(format!("imap-uid:{validity}:{uid}"));
-    let mut summary = parse_summary(id, &headers, size, flags).ok()?;
+    let mut summary = parse_summary(id, &headers, size?, flags?).ok()?;
     // BODYSTRUCTURE provides no decoded bytes. Prefer named .ics over an
     // additional unnamed calendar alternative in the summary, and let the
     // full MIME parser decide by byte comparison when the email is opened.
@@ -1162,31 +1263,15 @@ impl ImapBackend {
                 .as_str()
                 .try_into()
                 .context("building IMAP conversation UID set")?;
-            let items: MacroOrMessageDataItemNames<'static> = vec![
-                MessageDataItemName::Uid,
-                MessageDataItemName::Flags,
-                MessageDataItemName::Rfc822Size,
-                MessageDataItemName::Rfc822Header,
-                MessageDataItemName::BodyStructure,
-            ]
-            .into();
-            let fetched = complete_imap_output(
-                self.session()?.fetch(
-                    sequence,
-                    items,
-                    ImapMessageFetchOptions {
-                        uid: true,
-                        ..Default::default()
-                    },
-                )?,
-                "conversation header FETCH",
+            let fetched = self.fetch_summary_rows(
+                sequence,
+                ImapMessageFetchOptions { uid: true, ..Default::default() },
+                "imap_fetch_thread_headers",
             )?;
             let expected: HashMap<_, _> =
                 window.iter().map(|(uid, thread)| (*uid, thread)).collect();
             let mut seen = HashSet::new();
-            for items in fetched.values() {
-                let mut message = summary_from_fetch(items.as_ref(), Some(validity))
-                    .context("incomplete IMAP conversation header")?;
+            for mut message in fetched {
                 let uid = Self::uid_from_id(&message.id)?;
                 let thread = expected
                     .get(&uid)
@@ -1253,24 +1338,41 @@ impl ImapBackend {
         if include_uids {
             requested.extend([StatusDataItemName::UidNext, StatusDataItemName::UidValidity]);
         }
-        let items_result = self
-            .session()?
-            .status(mailbox, Cow::Owned(requested))
-            .with_context(|| format!("reading status for {name:?}"));
-        crate::perf::record("imap_status", None, started.elapsed(), items_result.is_ok());
-        let items = complete_imap_output(items_result?, "STATUS")?;
-        let (mut total, mut unread) = (None, None);
-        let (mut validity, mut next) = (None, None);
-        for item in items {
-            match item {
-                StatusDataItem::Messages(value) => total = Some(value as usize),
-                StatusDataItem::Unseen(value) => unread = Some(value as usize),
-                StatusDataItem::UidNext(value) => next = Some(value.get()),
-                StatusDataItem::UidValidity(value) => validity = Some(value.get()),
-                _ => {}
+        let result = (|| -> Result<MailboxStatusWithUids> {
+            let output = self
+                .session()?
+                .status(mailbox, Cow::Owned(requested))
+                .with_context(|| format!("reading status for {name:?}"))?;
+            let items = complete_imap_output(output, "STATUS")?;
+            let (mut total, mut unread) = (None, None);
+            let (mut validity, mut next) = (None, None);
+            for item in items {
+                match item {
+                    StatusDataItem::Messages(value) => total = Some(value as usize),
+                    StatusDataItem::Unseen(value) => unread = Some(value as usize),
+                    StatusDataItem::UidNext(value) => next = Some(value.get()),
+                    StatusDataItem::UidValidity(value) => validity = Some(value.get()),
+                    _ => {}
+                }
             }
+            Ok((validate_status_counts(total, unread)?, validity, next))
+        })();
+        crate::perf::record("imap_status", None, started.elapsed(), result.is_ok());
+        if let Err(error) = &result {
+            // Fixed, content-free diagnostics distinguish a failed Inbox
+            // checkpoint from a count-only request and a lost connection.
+            let stage = match (
+                include_uids,
+                crate::backend::classify(error).is_connection_failure(),
+            ) {
+                (true, true) => "imap_status_inbox_connection_error",
+                (true, false) => "imap_status_inbox_other_error",
+                (false, true) => "imap_status_count_connection_error",
+                (false, false) => "imap_status_count_other_error",
+            };
+            crate::perf::record(stage, None, Duration::ZERO, false);
         }
-        Ok((validate_status_counts(total, unread)?, validity, next))
+        result
     }
 }
 
@@ -1333,6 +1435,11 @@ impl MailBackend for ImapBackend {
         self.selected_exists = None;
         self.selected_uid_validity = None;
         self.selected_uid_next = None;
+        self.server_capabilities.clear();
+        self.qresync_enabled = None;
+        self.compact_headers = true;
+        self.condstore_enabled = false;
+        self.page_checkpoint = None;
         self.thread_capabilities = None;
         self.thread_snapshot = None;
         let started = Instant::now();
@@ -1366,8 +1473,8 @@ impl MailBackend for ImapBackend {
 
         crate::perf::record("imap_auth_begin", None, Duration::ZERO, true);
         let started = Instant::now();
-        let auth_result = (|| -> Result<()> {
-            match self.source.auth {
+        let auth_result = (|| -> Result<Vec<Capability<'static>>> {
+            let capabilities = match self.source.auth {
                 ImapAuth::Password | ImapAuth::Login => {
                     let sasl_started = Instant::now();
                     let result = client
@@ -1383,7 +1490,7 @@ impl MailBackend for ImapBackend {
                         sasl_started.elapsed(),
                         result.is_ok(),
                     );
-                    result?;
+                    result?
                 }
                 ImapAuth::OAuthBearer => {
                     let access_token = self.source.access_token(&credential)?;
@@ -1403,7 +1510,7 @@ impl MailBackend for ImapBackend {
                         sasl_started.elapsed(),
                         result.is_ok(),
                     );
-                    result?;
+                    result?
                 }
                 ImapAuth::XOAuth2 => {
                     let access_token = self.source.access_token(&credential)?;
@@ -1421,13 +1528,38 @@ impl MailBackend for ImapBackend {
                         sasl_started.elapsed(),
                         result.is_ok(),
                     );
-                    result?;
+                    result?
                 }
-            }
-            Ok(())
+            };
+            Ok(capabilities)
         })();
         crate::perf::record("imap_auth", None, started.elapsed(), auth_result.is_ok());
-        auth_result?;
+        let mut capabilities = auth_result?;
+        if capabilities.is_empty() {
+            match client.capability() {
+                Ok(advertised) => capabilities = advertised,
+                Err(error) if error.is_connection_lost() => return Err(error.into()),
+                Err(_) => {} // Ordinary IMAP remains usable without optional extensions.
+            }
+        }
+        for (token, label) in [
+            ("IDLE", "imap_cap_idle"),
+            ("CONDSTORE", "imap_cap_condstore"),
+            ("QRESYNC", "imap_cap_qresync"),
+            ("LIST-STATUS", "imap_cap_list_status"),
+            ("COMPRESS=DEFLATE", "imap_cap_compress"),
+            ("UTF8=ACCEPT", "imap_cap_utf8"),
+        ] {
+            crate::perf::record(label, None, Duration::ZERO, advertises(&capabilities, token));
+        }
+        self.condstore_enabled = capabilities.contains(&Capability::CondStore)
+            || capabilities.contains(&Capability::QResync);
+        self.thread_capabilities = (!capabilities.is_empty()).then(|| (
+            advertises(&capabilities, "THREAD=REFERENCES"),
+            advertises(&capabilities, "X-GM-EXT-1"),
+        ));
+        self.server_capabilities = capabilities;
+
 
         self.session = Some(client);
         Ok(())
@@ -1438,23 +1570,30 @@ impl MailBackend for ImapBackend {
         name: &str,
         cancel: &AtomicBool,
         changed: &mut dyn FnMut(),
+        healthy: &AtomicBool,
     ) -> Result<()> {
-        // io-imap retains a UID+FLAGS shadow for the whole folder. Cap it,
-        // and use ordinary STATUS polling for unusually large mailboxes.
+        // io-imap's full watcher retains a UID+FLAGS shadow. Large folders
+        // use the event-only IDLE coroutine instead of allocating that map.
         let (total, _) = self.mailbox_status(name)?;
-        if total > MAX_IDLE_SHADOW_MESSAGES || cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
             self.idle_checkpoint = None;
             return Ok(());
         }
         let mailbox = mailbox_from_name(name)?;
-        let mut session = self
+        let session = self
             .session
             .take()
             .ok_or_else(|| anyhow!("IMAP not connected"))?;
-        let capability = session.capability().context("reading IMAP capabilities")?;
+        let capability = self.server_capabilities.clone();
         if !capability.contains(&Capability::Idle) {
             self.idle_checkpoint = None;
             return Ok(());
+        }
+        if total > MAX_IDLE_SHADOW_MESSAGES {
+            self.idle_checkpoint = None;
+            let result = watch_large_mailbox(session, mailbox, cancel, changed, healthy);
+            healthy.store(false, Ordering::Release);
+            return result;
         }
         let resume_from = take_idle_checkpoint(&mut self.idle_checkpoint, name);
         let started_with_checkpoint = resume_from.is_some();
@@ -1504,6 +1643,7 @@ impl MailBackend for ImapBackend {
             }
         }
 
+        healthy.store(true, Ordering::Release);
         // Initial watch baseline doesn't produce change events. Ask the
         // regular worker to reconcile once, ensuring the gap between its
         // last STATUS and this new watch isn't silently missed.
@@ -1522,6 +1662,7 @@ impl MailBackend for ImapBackend {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        healthy.store(false, Ordering::Release);
         // Always join the worker and recover its shadow, including after a
         // broken socket. Never resume after UIDVALIDITY changed.
         let invalid_generation = error.as_ref().is_some_and(|failure| {
@@ -1558,7 +1699,7 @@ impl MailBackend for ImapBackend {
                 "IMAP mailbox editing requires a nonempty ASCII/modified UTF-7 name");
             Ok(format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
         }
-        let folders = self.list_mailboxes()?;
+        let folders = self.list_mailboxes_without_counts()?;
         if let Some(source) = edit.source() {
             anyhow::ensure!(folders.iter().any(|folder|
                 folder.name == source && folder.role == MailboxRole::Other),
@@ -1584,6 +1725,24 @@ impl MailBackend for ImapBackend {
     }
 
     fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>> {
+        if advertises(&self.server_capabilities, "LIST-STATUS") {
+            let started = Instant::now();
+            let result = self.thread_raw(r#"LIST "" "*" RETURN (STATUS (MESSAGES UNSEEN))"#);
+            let result = result.and_then(|raw| decode_list_status(&raw));
+            crate::perf::record("imap_list_status", None, started.elapsed(), result.is_ok());
+            match result {
+                Ok(mailboxes) => return Ok(mailboxes),
+                Err(error) if connection_lost(&error) => return Err(error),
+                Err(_) => {
+                    // Don't retry a misadvertised extension every refresh.
+                    self.server_capabilities.retain(|cap| !cap.to_string().eq_ignore_ascii_case("LIST-STATUS"));
+                }
+            }
+        }
+        self.list_mailboxes_without_counts()
+    }
+
+    fn list_mailboxes_without_counts(&mut self) -> Result<Vec<Mailbox>> {
         let reference: ImapMailbox<'static> = ""
             .to_owned()
             .try_into()
@@ -1600,11 +1759,7 @@ impl MailBackend for ImapBackend {
 
         let mut selectable: Vec<(String, MailboxRole)> = names
             .into_iter()
-            .filter(|(_, _, attrs)| {
-                !attrs
-                    .iter()
-                    .any(|attr| matches!(attr, FlagNameAttribute::Noselect))
-            })
+            .filter(|(_, _, attrs)| mailbox_is_selectable(attrs))
             .map(|(mailbox, _, attrs)| {
                 let mailbox_name = mailbox_to_name(&mailbox);
                 let role =
@@ -1624,6 +1779,11 @@ impl MailBackend for ImapBackend {
                 counts_known: false,
             })
             .collect())
+    }
+
+    fn mailbox_cache_identity(&self, name: &str) -> Option<CacheIdentity> {
+        let validity = self.mailbox_uid_validity(name)?;
+        Some(self.page_checkpoint.clone().unwrap_or(CacheIdentity::Imap(validity)))
     }
 
     fn mailbox_uid_validity(&self, name: &str) -> Option<u32> {
@@ -2102,7 +2262,7 @@ impl MailBackend for ImapBackend {
         self.check_many_uid_generations(ids)?;
         let source_validity = self.selected_uid_validity;
         let gmail_special = if gmail_host(&self.source.host) {
-            self.list_mailboxes()?.iter().any(|m| {
+            self.list_mailboxes_without_counts()?.iter().any(|m| {
                 (m.name == source || m.name == destination)
                     && (m.name.to_ascii_lowercase().starts_with("[gmail]/")
                         || m.name.to_ascii_lowercase().starts_with("[googlemail]/"))
@@ -2595,6 +2755,15 @@ fn flags_from_imap(flags: &[FlagFetch<'_>]) -> MessageFlags {
         }
     }
     out
+}
+
+/// LIST-EXTENDED can return hierarchy placeholders tagged NonExistent
+/// without also emitting NoSelect (RFC 5258, section 3.4).
+fn mailbox_is_selectable(attributes: &[FlagNameAttribute<'_>]) -> bool {
+    !attributes.iter().any(|attribute| {
+        matches!(attribute, FlagNameAttribute::Noselect)
+            || attribute.to_string().eq_ignore_ascii_case("\\NonExistent")
+    })
 }
 
 fn role_from_attributes(attributes: &[FlagNameAttribute<'_>]) -> Option<MailboxRole> {

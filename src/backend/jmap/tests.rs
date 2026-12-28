@@ -1225,3 +1225,22 @@ fn colored_flag_patch_only_touches_registered_keywords() {
     email["keywords"] = json!({"$mailflagbit1": true});
     assert_eq!(summary_from_email(&email).unwrap().flags.flag_color(), None);
 }
+
+#[test]
+fn independent_read_batch_keeps_method_errors_local_and_validates_accounts() {
+    let counts = json!({"accountId":"account","list":[{"id":"inbox","totalEmails":5,"unreadEmails":2}]});
+    let response = json!({"methodResponses":[
+        ["Mailbox/get", counts, "a"],
+        ["error", {"type":"cannotCalculateChanges"}, "b"]
+    ]});
+    let (first, second) = extract_read_pair(response, "account", "Mailbox/get", "Email/queryChanges").unwrap();
+    assert_eq!(parse_mailbox_counts(first, "inbox").unwrap(), (5, 2));
+    assert!(changes_unavailable(&second.unwrap_err()));
+
+    let wrong = json!({"methodResponses":[
+        ["Mailbox/get", counts, "a"],
+        ["Email/queryChanges", {"accountId":"other"}, "b"]
+    ]});
+    let (_, second) = extract_read_pair(wrong, "account", "Mailbox/get", "Email/queryChanges").unwrap();
+    assert!(second.is_err());
+}

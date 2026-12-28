@@ -41,6 +41,10 @@ const JMAP_CORE: &str = "urn:ietf:params:jmap:core";
 const JMAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 const JMAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(45);
+// SSE asks for a 30-second heartbeat. Allow two missed heartbeats, while
+// retaining a finite session budget even against a trickle of partial lines.
+const SSE_READ_TIMEOUT: Duration = Duration::from_secs(75);
+const SSE_SESSION_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 const MAX_JSON_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_EXPORT_MESSAGE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_PAGE: usize = 100;
@@ -197,6 +201,12 @@ struct JmapSession {
     max_concurrent_requests: usize,
     max_concurrent_uploads: usize,
     state: Option<String>,
+}
+
+struct QueryPageResult {
+    query: Value,
+    details: Option<Value>,
+    changes: Option<Result<Value>>,
 }
 
 #[derive(Clone)]
@@ -553,6 +563,30 @@ impl JmapBackend {
         Ok(response)
     }
 
+    /// Batch independent, read-only mail methods when the session permits it.
+    /// A method error remains local to that method (e.g. an expired query state).
+    fn call_read_pair(
+        &mut self,
+        first: (&str, Value),
+        second: (&str, Value),
+    ) -> Result<(Value, Result<Value>)> {
+        let (first_name, mut first_args) = first;
+        let (second_name, mut second_args) = second;
+        let session = self.session()?;
+        let account = session.account_id.clone();
+        first_args["accountId"] = json!(account);
+        second_args["accountId"] = json!(account);
+        let request = json!({"using": [JMAP_CORE, JMAP_MAIL], "methodCalls": [
+            [first_name, first_args, "a"],
+            [second_name, second_args, "b"]
+        ]});
+        if session.max_calls < 2 || serde_json::to_vec(&request)?.len() > session.max_request {
+            return Ok((self.call(first_name, first_args)?, self.call(second_name, second_args)));
+        }
+        let reply = self.send_request(&request)?;
+        extract_read_pair(reply, &account, first_name, second_name)
+    }
+
     fn send_request(&self, request: &Value) -> Result<Value> {
         let session = self.session()?;
         ensure!(
@@ -795,7 +829,8 @@ impl JmapBackend {
         mailbox: &str,
         args: Value,
         batch: bool,
-    ) -> Result<(Value, Option<Value>)> {
+        changes_args: Option<&Value>,
+    ) -> Result<QueryPageResult> {
         let limit = args["limit"].as_u64().unwrap_or(MAX_PAGE as u64) as usize;
         let first = args["position"].as_u64() == Some(0);
         if first
@@ -805,20 +840,25 @@ impl JmapBackend {
                 .filter(|old| old.limit == limit)
                 .cloned()
         {
-            let response = self.call(
-                "Email/queryChanges",
-                json!({
-                    "filter": args["filter"], "sort": args["sort"], "sinceQueryState": old.state,
-                    "maxChanges": MAX_CHANGES, "calculateTotal": true,
-                }),
-            );
+            let delta_args = json!({
+                "filter": args["filter"], "sort": args["sort"], "sinceQueryState": old.state,
+                "maxChanges": MAX_CHANGES, "calculateTotal": true,
+            });
+            let response = if let Some(changes) = changes_args {
+                self.call_read_pair(
+                    ("Email/queryChanges", delta_args),
+                    ("Email/changes", changes.clone()),
+                ).map(|(query, changes)| (query, Some(changes)))
+            } else {
+                self.call("Email/queryChanges", delta_args).map(|query| (query, None))
+            };
             match response {
-                Ok(response) => {
+                Ok((response, changes)) => {
                     if let Some(next) = apply_query_changes(&old, &response) {
                         let query = json!({"ids": next.ids, "total": next.total,
                         "queryState": next.state, "canCalculateChanges": true});
                         self.queries.insert(mailbox.to_owned(), next);
-                        return Ok((query, None));
+                        return Ok(QueryPageResult { query, details: None, changes });
                     }
                 }
                 Err(error) if changes_unavailable(&error) => {}
@@ -826,7 +866,15 @@ impl JmapBackend {
             }
             self.queries.remove(mailbox);
         }
-        let (query, details) = if batch {
+        let mut changes = None;
+        let (query, details) = if let Some(changes_args) = changes_args {
+            let (query, delta) = self.call_read_pair(
+                ("Email/query", args),
+                ("Email/changes", changes_args.clone()),
+            )?;
+            changes = Some(delta);
+            (query, None)
+        } else if batch {
             match self.query_and_get(args.clone())? {
                 Some(pair) => pair,
                 None => (self.call("Email/query", args)?, None),
@@ -843,7 +891,7 @@ impl JmapBackend {
                 self.queries.insert(mailbox.to_owned(), snapshot);
             }
         }
-        Ok((query, details))
+        Ok(QueryPageResult { query, details, changes })
     }
 
     fn message_blob(&mut self, id: &MessageId) -> Result<String> {
@@ -1204,11 +1252,11 @@ impl MailBackend for JmapBackend {
         _name: &str,
         cancel: &AtomicBool,
         changed: &mut dyn FnMut(),
+        healthy: &AtomicBool,
     ) -> Result<()> {
         let mut last_event_id = None::<String>;
         let mut last_endpoint = None::<(String, String)>;
         let mut last_states = PushStates::default();
-        let mut reconnected = false;
         while !cancel.load(Ordering::Acquire) {
             self.connect()?;
             let session = self.session()?;
@@ -1229,7 +1277,14 @@ impl MailBackend for JmapBackend {
                 .agent
                 .get(&url)
                 .header("Authorization", authorization.as_str())
-                .header("Accept", "text/event-stream");
+                .header("Accept", "text/event-stream")
+                .header("Accept-Encoding", "identity")
+                .config()
+                .timeout_global(Some(SSE_SESSION_TIMEOUT))
+                .timeout_connect(Some(HTTP_TIMEOUT))
+                .timeout_recv_response(Some(HTTP_TIMEOUT))
+                .timeout_per_read(Some(SSE_READ_TIMEOUT))
+                .build();
             if let Some(id) = &last_event_id {
                 request = request.header("Last-Event-ID", id.as_str());
             }
@@ -1252,12 +1307,10 @@ impl MailBackend for JmapBackend {
                         .starts_with("text/event-stream")),
                 "JMAP endpoint did not return an event stream"
             );
+            healthy.store(true, Ordering::Release);
             // A disconnected stream can miss events (SSE replay is not
             // guaranteed). Reconcile once after reconnecting successfully.
-            if reconnected {
-                changed();
-            }
-            reconnected = true;
+            changed();
             let mut reader = BufReader::new(response.body_mut().as_reader());
             let mut frame = SseFrame::default();
             loop {
@@ -1288,6 +1341,7 @@ impl MailBackend for JmapBackend {
                     // Last-Event-ID is still sent on timeout or disconnect.
                 }
             }
+            healthy.store(false, Ordering::Release);
             // Do not spin against servers/proxies closing idle SSE streams.
             for _ in 0..10 {
                 if cancel.load(Ordering::Acquire) {
@@ -1305,18 +1359,7 @@ impl MailBackend for JmapBackend {
             "Mailbox/get",
             json!({"ids": [id], "properties": ["id", "totalEmails", "unreadEmails"]}),
         )?;
-        let response: GetResponse<MailboxCountsWire> =
-            decode_response(response, "Mailbox/get counts")?;
-        ensure!(
-            response.not_found.is_empty() && response.list.len() == 1,
-            "JMAP mailbox no longer exists or returned ambiguous counts"
-        );
-        let mailbox = &response.list[0];
-        ensure!(
-            mailbox.id == id && mailbox.unread_emails <= mailbox.total_emails,
-            "JMAP mailbox count response does not match the requested mailbox"
-        );
-        Ok((mailbox.total_emails, mailbox.unread_emails))
+        parse_mailbox_counts(response, &id)
     }
 
     fn inbox_status(
@@ -1325,10 +1368,11 @@ impl MailBackend for JmapBackend {
         previous: Option<&super::InboxCheckpoint>,
     ) -> Result<((usize, usize), super::InboxCheck)> {
         use super::{InboxCheck, InboxCheckpoint};
-        let counts = self.mailbox_status(name)?;
         let mailbox = self.mailbox_id(name)?;
         let account = self.session()?.account_id.clone();
         let args = email_query_arguments(&mailbox, 0, 1);
+        let counts_args = json!({"ids": [mailbox], "properties": ["id", "totalEmails", "unreadEmails"]});
+        let mut counts = None;
         if let Some(InboxCheckpoint::Jmap {
             account: old_account,
             mailbox: old_mailbox,
@@ -1337,17 +1381,20 @@ impl MailBackend for JmapBackend {
             && *old_account == account
             && *old_mailbox == mailbox
         {
-            match self.call(
-                "Email/queryChanges",
-                json!({
+            let (response, delta) = self.call_read_pair(
+                ("Mailbox/get", counts_args.clone()),
+                ("Email/queryChanges", json!({
                     "filter": args["filter"], "sort": args["sort"],
                     "sinceQueryState": state, "maxChanges": MAX_CHANGES,
-                }),
-            ) {
+                })),
+            )?;
+            let mailbox_counts = parse_mailbox_counts(response, &mailbox)?;
+            counts = Some(mailbox_counts);
+            match delta {
                 Ok(response) => {
                     if let Some((next, count, candidate)) = inbox_query_delta(state, &response) {
                         return Ok((
-                            counts,
+                            mailbox_counts,
                             InboxCheck {
                                 checkpoint: Some(InboxCheckpoint::Jmap {
                                     account,
@@ -1366,7 +1413,15 @@ impl MailBackend for JmapBackend {
         }
         // Establish a baseline with one ID, not all messages in the Inbox.
         // Unsupported/expired query states are silently rebaselined.
-        let query = self.call("Email/query", args)?;
+        let (counts, query) = if let Some(counts) = counts {
+            (counts, self.call("Email/query", args)?)
+        } else {
+            let (response, query) = self.call_read_pair(
+                ("Mailbox/get", counts_args),
+                ("Email/query", args),
+            )?;
+            (parse_mailbox_counts(response, &mailbox)?, query?)
+        };
         let checkpoint = query["queryState"]
             .as_str()
             .filter(|state| !state.is_empty())
@@ -1469,6 +1524,13 @@ impl MailBackend for JmapBackend {
             );
         }
         let mut prefetched = None;
+        let mut prefetched_changes = None;
+        let changes_args = hint.as_ref().and_then(|hint| {
+            if can_reuse && let CacheIdentity::Jmap { email_state: Some(state), .. } = &hint.identity {
+                return Some(json!({"sinceState": state, "maxChanges": 512}));
+            }
+            None
+        });
         let result = load_cached_email_page(
             &account_id,
             &mailbox_id,
@@ -1478,12 +1540,19 @@ impl MailBackend for JmapBackend {
             hint.as_ref(),
             |method, args| {
                 if method == "Email/query" {
-                    let (query, details) = self.query_page(&mailbox_id, args, !can_reuse)?;
+                    let QueryPageResult { query, details, changes } =
+                        self.query_page(&mailbox_id, args, !can_reuse, changes_args.as_ref())?;
+                    prefetched_changes = changes;
                     if let Some(details) = details {
                         self.remember_response_blobs(&query["ids"], &details);
                         prefetched = Some((query["ids"].clone(), details));
                     }
                     return Ok(query);
+                }
+                if method == "Email/changes"
+                    && let Some(changes) = prefetched_changes.take()
+                {
+                    return changes;
                 }
                 if method == "Email/get"
                     && let Some((ids, details)) = prefetched.take()
@@ -2019,6 +2088,21 @@ struct MailboxCountsWire {
     id: String,
     total_emails: usize,
     unread_emails: usize,
+}
+
+fn parse_mailbox_counts(response: Value, id: &str) -> Result<(usize, usize)> {
+    let response: GetResponse<MailboxCountsWire> =
+        decode_response(response, "Mailbox/get counts")?;
+    ensure!(
+        response.not_found.is_empty() && response.list.len() == 1,
+        "JMAP mailbox no longer exists or returned ambiguous counts"
+    );
+    let mailbox = &response.list[0];
+    ensure!(
+        mailbox.id == id && mailbox.unread_emails <= mailbox.total_emails,
+        "JMAP mailbox count response does not match the requested mailbox"
+    );
+    Ok((mailbox.total_emails, mailbox.unread_emails))
 }
 
 fn method_request(name: &str, params: Value) -> Value {
@@ -2665,6 +2749,25 @@ fn run_mutation_batches(
         total.rejected += report.rejected;
     }
     total.finish()
+}
+
+fn extract_read_pair(
+    reply: Value,
+    account: &str,
+    first_name: &str,
+    second_name: &str,
+) -> Result<(Value, Result<Value>)> {
+    let envelope: MethodResponseEnvelope = decode_response(reply, "methodResponses")?;
+    ensure!(envelope.method_responses.len() == 2, "JMAP read batch response count mismatch");
+    let mut responses = envelope.method_responses.into_iter();
+    let first = extract_correlated(responses.next().unwrap(), first_name, "a")?;
+    validate_account(&first, account)?;
+    let second = extract_correlated(responses.next().unwrap(), second_name, "b")
+        .and_then(|response| {
+            validate_account(&response, account)?;
+            Ok(response)
+        });
+    Ok((first, second))
 }
 
 fn extract_method_response(reply: Value, expected: &str) -> Result<Value> {

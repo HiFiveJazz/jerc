@@ -290,7 +290,7 @@ impl AccountState {
             .as_ref()
             .and_then(|cached| cached.identity.as_ref())
             .is_some_and(|old| match (old, identity.as_ref()) {
-                (CacheIdentity::Imap(a), Some(CacheIdentity::Imap(b))) => a == b,
+                (a, Some(b)) if a.uid_validity().is_some() => a.same_generation(b),
                 (
                     CacheIdentity::Jmap {
                         email_state: Some(a),
