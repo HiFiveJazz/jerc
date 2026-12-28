@@ -145,6 +145,7 @@ pub(super) fn run_worker(
             }
             ActionKind::ArchiveMany { .. } | ActionKind::UnarchiveMany { .. } => "worker_archive",
             ActionKind::Send { .. } => "worker_send",
+            ActionKind::ScheduleSend { .. } | ActionKind::CheckSchedule { .. } => "worker_schedule",
             ActionKind::SaveDraft { .. } => "worker_save_draft",
             ActionKind::Shutdown => "worker_shutdown",
         };
@@ -434,6 +435,12 @@ pub(super) fn run_worker(
                     },
                 )
             }
+            ActionKind::ScheduleSend { message, sent_mailbox, copy_to, due_ms } =>
+                Ok(WorkerEventKind::ScheduleSubmitted(backend.submit_delayed(&message, sent_mailbox.as_deref(), copy_to.as_deref(), due_ms)
+                    .map_err(WorkerError::from_error))),
+            ActionKind::CheckSchedule { submission, cancel } =>
+                Ok(WorkerEventKind::ScheduleChecked { cancel, result: backend.check_delayed(&submission, cancel)
+                    .map_err(WorkerError::from_error) }),
             ActionKind::Send {
                 message,
                 sent_mailbox,

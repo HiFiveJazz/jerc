@@ -435,11 +435,13 @@ fn background_scheduler_yields_to_status_after_four_bodies() {
     let mut pending = VecDeque::from([
         Action::new(ActionKind::MailboxStatus("INBOX".into())),
         Action::new(ActionKind::PrefetchBodies {
+            autocrypt: None,
             html_width: None,
             mailbox: "A".into(),
             ids: vec![],
         }),
         Action::new(ActionKind::PrefetchBodies {
+            autocrypt: None,
             html_width: None,
             mailbox: "B".into(),
             ids: vec![],
@@ -451,6 +453,7 @@ fn background_scheduler_yields_to_status_after_four_bodies() {
     assert!(matches!(&pending[0].kind, ActionKind::MailboxStatus(_)));
 
     pending.push_back(Action::new(ActionKind::PrefetchBodies {
+        autocrypt: None,
         html_width: None,
         mailbox: "C".into(),
         ids: vec![],
@@ -466,6 +469,7 @@ fn selected_message_beats_status_and_obsolete_body_requests() {
     let mut pending = VecDeque::from([
         Action::new(ActionKind::MailboxStatus("INBOX".into())),
         Action::new(ActionKind::PrefetchBodies {
+            autocrypt: None,
             html_width: None,
             mailbox: "INBOX".into(),
             ids: vec![],
@@ -737,6 +741,7 @@ fn background_prefetch_delivers_body_without_changing_read_state() {
     let id = MessageId("imap-uid:9:123".into());
     let requested = worker
         .post(ActionKind::PrefetchBodies {
+            autocrypt: None,
             html_width: None,
             mailbox: "INBOX".into(),
             ids: vec![(id.clone(), 0)],
@@ -810,6 +815,7 @@ fn attachment_preempts_prefetch_and_survives_status_queue_compaction() {
     let mut pending = VecDeque::from([
         Action::new(ActionKind::MailboxStatus("INBOX".into())),
         Action::new(ActionKind::PrefetchBodies {
+            autocrypt: None,
             html_width: None,
             mailbox: "INBOX".into(),
             ids: vec![],
@@ -821,6 +827,7 @@ fn attachment_preempts_prefetch_and_survives_status_queue_compaction() {
             cache: None,
         }),
         Action::new(ActionKind::PrefetchBodies {
+            autocrypt: None,
             html_width: None,
             mailbox: "Sent".into(),
             ids: vec![],
@@ -938,6 +945,7 @@ fn slow_background_prefetch_never_blocks_interactive_open() {
     let mut worker = WorkerHandle::spawn(0, foreground, Some(background), None, tx);
     worker
         .post(ActionKind::PrefetchBodies {
+            autocrypt: None,
             html_width: None,
             mailbox: "INBOX".into(),
             ids: vec![(MessageId("imap-uid:1:1".into()), 0)],

@@ -45,13 +45,9 @@ impl App {
             return !self.notices.help && self.notices.detail_navigation.active();
         }
         if let Some(view) = &self.scheduled_view { return view.smooth_target.is_some(); }
-        if let Some(view) = &self.global_view && !self.message_open && !self.help_visible {
+        if let Some(view) = &self.global_view && !self.message_open && !self.help_visible && self.confirmation.is_none() {
             return view.smooth_target.is_some();
         }
-        if !self.message_open && self.composer.is_none()
-            && self.account().is_some_and(|account| account.live_search_due.is_some()
-                && account.live_search_request.is_none() && account.page_inflight.is_none())
-        { return true; }
         if let Some(dialog) = &self.patch_dialog {
             return dialog.busy()
                 || self
@@ -122,13 +118,10 @@ impl App {
             view.selected = next;
             return;
         }
-        if let Some(view) = &mut self.global_view && !self.message_open && !self.help_visible {
+        if let Some(view) = &mut self.global_view && !self.message_open && !self.help_visible && self.confirmation.is_none() {
             let (next, _) = crate::app::navigation::smooth_step(view.selected, &mut view.smooth_target, view.rows.len());
             view.selected = next;
             return;
-        }
-        if !self.message_open && self.composer.is_none() {
-            self.pump_live_search();
         }
         if self.patch_dialog.is_some() {
             self.advance_patch_dialog();

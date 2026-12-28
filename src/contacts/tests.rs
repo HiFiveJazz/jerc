@@ -398,6 +398,6 @@ fn smooth_scroll_honors_boundaries() {
         modal.advance(200);
     }
     assert_eq!(modal.selected, 25);
-    assert_eq!(modal.scroll, 16);
+    assert_eq!(modal.scroll, 19);
     assert!(modal.smooth_target.is_none());
 }

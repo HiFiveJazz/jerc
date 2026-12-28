@@ -401,7 +401,13 @@ pub(super) fn draw_contacts(frame: &mut Frame<'_>, app: &mut App) {
             Span::raw(format!("{number:>number_width$} ")),
             Span::styled(
                 icon,
-                selection_check_style(&theme, selection_style, is_visual, is_marked, active),
+                if is_visual || is_marked {
+                    selection_check_style(&theme, selection_style, is_visual, is_marked, active)
+                } else if contact.favorite {
+                    Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)
+                } else if contact.saved {
+                    Style::default().fg(Color::Green)
+                } else { theme.text() },
             ),
             Span::raw(truncate_display_width(label, max_label)),
         ]);
@@ -482,15 +488,16 @@ pub(super) fn draw_contacts(frame: &mut Frame<'_>, app: &mut App) {
         count_rect,
     );
     if modal.help {
-        let matches = ranked_help_matches(CONTACT_HELP_ENTRIES, &modal.help_query);
+        let entries = if modal.edit.is_some() { crate::app::CONTACT_EDITOR_HELP } else { CONTACT_HELP_ENTRIES };
+        let matches = ranked_help_matches(entries, &modal.help_query);
         draw_help_palette_with_keys(
             frame,
             &theme,
             if app.keymap_capture { " Press new key · Esc cancels " } else { " Contacts keybindings " },
-            CONTACT_HELP_ENTRIES,
+            entries,
             &modal.help_query,
             &matches,
-            (modal.help_selected, modal.help_scroll, Some((&app.keymap, "contacts"))),
+            (modal.help_selected, modal.help_scroll, modal.edit.is_none().then_some((&app.keymap, "contacts"))),
         );
         return;
     }
@@ -512,7 +519,7 @@ pub(super) fn draw_contacts(frame: &mut Frame<'_>, app: &mut App) {
         return;
     }
     if let Some(edit) = &modal.edit {
-        let edit_area = centered_rect(frame.area(), 74, 35);
+        let edit_area = centered_fixed_rect(frame.area(), 54, 5);
         frame.render_widget(Clear, edit_area);
         frame.render_widget(
             Block::default()
@@ -528,8 +535,8 @@ pub(super) fn draw_contacts(frame: &mut Frame<'_>, app: &mut App) {
             edit_area,
         );
         let width = edit_area.width.saturating_sub(4);
-        let name_y = edit_area.y.saturating_add(2);
-        let email_y = name_y.saturating_add(2);
+        let name_y = edit_area.y.saturating_add(1);
+        let email_y = name_y.saturating_add(1);
         for (is_email, value, y, label) in [
             (false, edit.name.as_str(), name_y, "Name"),
             (true, edit.email.as_str(), email_y, "Email"),
@@ -565,20 +572,6 @@ pub(super) fn draw_contacts(frame: &mut Frame<'_>, app: &mut App) {
                     frame.set_cursor_position((edit_area.x + 2 + offset as u16, y));
                 }
             }
-        }
-        if edit_area.height > 8 {
-            frame.render_widget(
-                Paragraph::new(
-                    "Tab switch · Esc Normal/cancel · i Insert · v Visual · Enter next/save",
-                )
-                .style(theme.muted()),
-                Rect::new(
-                    edit_area.x + 2,
-                    edit_area.bottom().saturating_sub(2),
-                    width,
-                    1,
-                ),
-            );
         }
     }
 }

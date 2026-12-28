@@ -24,10 +24,6 @@ impl App {
     }
 
     pub(super) fn handle_search_key(&mut self, key: KeyEvent) {
-        if self.account().is_some_and(|a| a.native_search_editing) {
-            self.handle_native_search_key(key);
-            return;
-        }
         let mut cleared = false;
         let status = {
             let Some(account) = self.account_mut() else {
@@ -108,8 +104,14 @@ impl App {
     /// Backspace edits a highlighted shortcut only with an empty query.
     /// Ctrl-e works even when the search field contains text.
     pub(super) fn maybe_edit_keymap(&mut self, key: KeyEvent) -> bool {
-        let (context, entries, selected, query_empty) = if let Some(modal) = &self.contacts_modal {
-            if !modal.help { self.keymap_capture = false; return false; }
+        let (context, entries, selected, query_empty) = if let Some(dialog) = &self.schedule_input {
+            if !dialog.help { self.keymap_capture = false; return false; }
+            (dialog.stage.keymap_context(), dialog.help_entries(), dialog.help_selected, dialog.help_query.is_empty())
+        } else if let Some(view) = &self.scheduled_view {
+            if !view.help { self.keymap_capture = false; return false; }
+            ("scheduled", SCHEDULED_HELP, view.help_selected, view.help_query.is_empty())
+        } else if let Some(modal) = &self.contacts_modal {
+            if !modal.help || modal.edit.is_some() { self.keymap_capture = false; return false; }
             ("contacts", CONTACT_HELP_ENTRIES, modal.help_selected, modal.help_query.is_empty())
         } else if let Some(composer) = &self.composer {
             if !composer.help_visible { self.keymap_capture = false; return false; }
@@ -285,104 +287,6 @@ impl App {
 }
 
 impl App {
-    fn native_view_available(&mut self) -> bool {
-        if self.message_open {
-            return false;
-        }
-        if self.account().is_some_and(|a| {
-            a.capabilities.is_some_and(|c| c.server_search)
-                && !a.connecting
-                && a.current_mailbox
-                    .as_ref()
-                    .is_some_and(|name| a.cache_identities.contains_key(name))
-                && !a.cached_mailbox_unverified()
-        }) {
-            true
-        } else {
-            self.status = StatusLine::info(
-                "Server search requires a connected IMAP or JMAP mailbox; using cached search when available",
-            );
-            false
-        }
-    }
-
-    pub(super) fn begin_native_search(&mut self) {
-        if self.message_open { return; }
-        let native = self.native_view_available();
-        self.begin_search();
-        if native && let Some(account) = self.account_mut() {
-            account.native_search_editing = true;
-            if !account.search_query.trim().is_empty() {
-                account.live_search_due = Some(Instant::now() + Duration::from_millis(250));
-            }
-        }
-    }
-
-    fn handle_native_search_key(&mut self, key: KeyEvent) {
-        let Some(account) = self.account_mut() else { return; };
-        if key.code == KeyCode::Enter {
-            account.search_editing = false;
-            if account.live_search_due.is_some() {
-                account.live_search_due = Some(Instant::now());
-            }
-            return;
-        }
-        if key.code == KeyCode::Esc {
-            if account.native_view.is_some() { account.restore_thread_fallback(); }
-            account.search_query.clear();
-            account.search_editing = false;
-            account.native_search_editing = false;
-            account.live_search_due = None;
-            account.normalize_search_selection();
-            self.status = StatusLine::context("filter cleared");
-            return;
-        }
-        let mut query = account.search_query.clone();
-        match key.code {
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => query.clear(),
-            KeyCode::Backspace => { query.pop(); }
-            KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && query.len() + ch.len_utf8() <= 4096 => query.push(ch),
-            _ => return,
-        }
-        // Restore the canonical cache before filtering a different term.
-        // A remote page for an earlier query never becomes the next query's cache.
-        if account.native_view.is_some() {
-            account.restore_thread_fallback();
-        }
-        account.search_query = query;
-        account.search_editing = true;
-        account.native_search_editing = true;
-        account.normalize_search_selection();
-        account.live_search_due = (!account.search_query.trim().is_empty() && account.capabilities.is_some_and(|caps| caps.server_search))
-            .then(|| Instant::now() + Duration::from_millis(250));
-        self.status = StatusLine::context(format!("/{} • {} cached matches", account.search_query,
-            account.visible_message_indices().len()));
-    }
-
-    /// At most one outstanding native query per account. Keystrokes only
-    /// change the debounce deadline; the local cache remains interactive.
-    pub(super) fn pump_live_search(&mut self) {
-        let Some(account) = self.account_mut() else { return; };
-        if account.live_search_due.is_none_or(|due| due > Instant::now())
-            || account.live_search_request.is_some() || account.page_inflight.is_some()
-        { return; }
-        account.live_search_due = None;
-        if !account.native_search_editing || !account.capabilities.is_some_and(|caps| caps.server_search)
-            || account.cached_mailbox_unverified() || account.connecting { return; }
-        let Some(name) = account.current_mailbox.clone() else { return; };
-        let query = account.search_query.trim().to_owned();
-        if query.is_empty() { return; }
-        let cached_ids = account.canonical_messages().iter().take(cache::MAX_MESSAGES_PER_FOLDER)
-            .map(|message| message.id.clone()).collect();
-        if let Ok(request) = account.worker.post(ActionKind::QueryMailbox {
-            name: name.clone(), view: crate::backend::MailboxView::Search(query.clone()),
-            cached_ids, offset: 0, limit: account.page_size,
-        }) {
-            account.live_search_request = Some((request, name, query));
-        }
-    }
-
     fn thread_server_available(&self) -> bool {
         !self.message_open
             && self.account().is_some_and(|a| {
@@ -554,8 +458,6 @@ impl App {
                 account.local_thread_view = None;
                 account.search_query.clear();
                 account.search_editing = false;
-                account.native_search_editing = false;
-                account.live_search_due = None;
                 account.normalize_search_selection();
             } else {
                 Self::activate_selected_mailbox(account, preview_split);

@@ -410,6 +410,7 @@ impl MailBackend for Pop3Backend {
             server_search: false,
             server_sort: false,
             server_thread: false,
+            max_delayed_send: 0,
         }
     }
 

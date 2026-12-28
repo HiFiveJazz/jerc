@@ -519,12 +519,7 @@ impl ContactsModal {
     pub fn ensure_visible(&mut self, length: usize) {
         self.selected = self.selected.min(length.saturating_sub(1));
         let height = self.view_height.max(1);
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        }
-        if self.selected >= self.scroll.saturating_add(height) {
-            self.scroll = self.selected.saturating_sub(height.saturating_sub(1));
-        }
+        self.scroll = crate::app::navigation::reveal_row(self.scroll, self.selected, height, length.saturating_sub(height), 0);
     }
     pub fn smooth(&mut self, length: usize, offset: isize) {
         let base = self.smooth_target.unwrap_or(self.selected);
@@ -536,7 +531,8 @@ impl ContactsModal {
             crate::app::navigation::smooth_step(self.selected, &mut self.smooth_target, length);
         if moved {
             self.selected = next;
-            self.ensure_visible(length);
+            let height = self.view_height.max(1);
+            self.scroll = crate::app::navigation::reveal_row(self.scroll, self.selected, height, length.saturating_sub(height), 3);
         }
     }
 }
@@ -678,3 +674,20 @@ impl ContactEdit {
 
 #[cfg(test)]
 mod tests;
+
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+
+    #[test]
+    fn smooth_contacts_keep_three_rows_of_context() {
+        let mut modal = ContactsModal { view_height: 12, ..Default::default() };
+        modal.smooth(100, 25);
+        while modal.smooth_target.is_some() { modal.advance(100); }
+        assert_eq!(modal.selected - modal.scroll, 8);
+        modal.smooth(100, -12);
+        while modal.smooth_target.is_some() { modal.advance(100); }
+        assert_eq!(modal.selected - modal.scroll, 3);
+    }
+}

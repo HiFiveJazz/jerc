@@ -5,6 +5,10 @@ use super::*;
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         if self.scheduled_view.is_some() {
+            if self.maybe_edit_keymap(key) { return; }
+            let key = if self.scheduled_view.as_ref().is_some_and(|view| !view.help && !view.confirm) {
+                self.keymap.translate("scheduled", key)
+            } else { key };
             self.handle_scheduled_key(key);
             return;
         }
@@ -30,6 +34,10 @@ impl App {
             return;
         }
         if self.schedule_input.is_some() {
+            if self.maybe_edit_keymap(key) { return; }
+            let key = if let Some(dialog) = &self.schedule_input && !dialog.help {
+                self.keymap.translate(dialog.stage.keymap_context(), key)
+            } else { key };
             self.handle_schedule_key(key);
             return;
         }
@@ -344,7 +352,7 @@ impl App {
                     self.status = StatusLine::info("message still sending");
                 } else if self.detached_send.is_some() {
                     self.status =
-                        StatusLine::error("Recover your unsent email with Ctrl+n before quitting");
+                        StatusLine::error("Recover your unsent mail with Ctrl+n before quitting");
                 } else if self.accounts.iter().any(|account| {
                     !account.pending_mutation_labels.is_empty()
                         || account.has_blocking_quit_writes()
@@ -474,7 +482,7 @@ impl App {
             }
             Command::Search => {
                 self.count_prefix = None;
-                self.begin_native_search();
+                self.begin_search();
             }
             Command::GlobalSearch => self.open_global_view(false),
             Command::ToggleThreads => self.toggle_native_threads(),

@@ -824,148 +824,11 @@ fn unsupported_smtp_authentication_is_rejected() {
     assert!(wizard.preview_account().is_err());
 }
 #[test]
-fn f5_tests_review_settings_not_identity_discovery() {
-    let mut wizard = fivejazz_password_wizard();
-    assert_eq!(
-        wizard.key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
-        WizardAction::TestConfiguration
-    );
-    wizard.step = SetupStep::Identity;
-    assert_eq!(
-        wizard.key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
-        WizardAction::Discover
-    );
-}
-
-#[test]
-fn connection_test_freezes_edits_and_save_until_finished() {
-    let mut wizard = fivejazz_password_wizard();
-    let original = wizard.fields[SMTP_HOST].clone();
-    let id = wizard.begin_connection_test();
-    wizard.selected = SMTP_HOST;
-    assert_eq!(
-        wizard.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
-        WizardAction::Nothing
-    );
-    assert_eq!(wizard.fields[SMTP_HOST], original);
-    assert_eq!(
-        wizard.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
-        WizardAction::Nothing
-    );
-    wizard.finish_connection_test(
-        id,
-        probe::ProbeReport {
-            imap: Ok(()),
-            smtp: Ok(()),
-        },
-    );
-    assert!(!wizard.testing);
-    assert!(!wizard.error);
-    assert!(wizard.last_test_result.as_ref().unwrap().passed());
-}
-
-#[test]
-fn stale_test_results_are_discarded_after_cancel_and_new_request() {
-    let mut wizard = fivejazz_password_wizard();
-    let first = wizard.begin_connection_test();
-    wizard.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!wizard.testing);
-    let second = wizard.begin_connection_test();
-    assert_ne!(first, second);
-    wizard.finish_connection_test(
-        first,
-        probe::ProbeReport {
-            imap: Ok(()),
-            smtp: Ok(()),
-        },
-    );
-    assert!(wizard.testing);
-    assert!(wizard.last_test_result.is_none());
-    wizard.finish_connection_test(
-        second,
-        probe::ProbeReport {
-            imap: Ok(()),
-            smtp: Err("test failure".into()),
-        },
-    );
-    assert!(wizard.error);
-    assert!(wizard.message.contains("SMTP ✗"));
-}
-
-#[test]
-fn closed_wizards_cannot_receive_results_from_old_instances() {
-    let mut old = fivejazz_password_wizard();
-    let old_request = old.begin_connection_test();
-    let mut reopened = fivejazz_password_wizard();
-    let new_request = reopened.begin_connection_test();
-    assert_ne!(old_request, new_request);
-    reopened.finish_connection_test(
-        old_request,
-        probe::ProbeReport {
-            imap: Ok(()),
-            smtp: Ok(()),
-        },
-    );
-    assert!(reopened.testing);
-    assert!(reopened.last_test_result.is_none());
-}
-
-#[test]
-fn completed_test_does_not_overwrite_saved_wizard() {
-    let mut wizard = fivejazz_password_wizard();
-    let id = wizard.begin_connection_test();
-    wizard.saved = true;
-    wizard.finish_connection_test(
-        id,
-        probe::ProbeReport {
-            imap: Ok(()),
-            smtp: Err("rejected".into()),
-        },
-    );
-    assert!(!wizard.error);
-    assert!(wizard.last_test_result.is_none());
-}
-
-#[test]
-fn editing_the_password_clears_a_previous_success() {
-    let mut wizard = fivejazz_password_wizard();
-    let id = wizard.begin_connection_test();
-    wizard.finish_connection_test(
-        id,
-        probe::ProbeReport {
-            imap: Ok(()),
-            smtp: Ok(()),
-        },
-    );
-    wizard.selected = PASSWORD;
-    wizard.key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
-    assert!(wizard.last_test_result.is_none());
-}
-
-#[test]
-fn changing_any_server_setting_invalidates_earlier_pass() {
-    let mut wizard = fivejazz_password_wizard();
-    let id = wizard.begin_connection_test();
-    wizard.finish_connection_test(
-        id,
-        probe::ProbeReport {
-            imap: Ok(()),
-            smtp: Ok(()),
-        },
-    );
-    wizard.selected = SMTP_SECURITY;
-    wizard.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    assert!(wizard.last_test_result.is_none());
-    assert_eq!(wizard.fields[SMTP_SECURITY], "STARTTLS");
-}
-
-#[test]
 fn test_does_not_write_password_to_config() {
     let wizard = fivejazz_password_wizard();
     let _account = wizard.preview_account().unwrap();
     // Preview/test has no persistence side effects. Save remains separate.
     assert!(!wizard.saved);
-    assert!(wizard.last_test_result.is_none());
 }
 
 #[test]
@@ -1123,10 +986,10 @@ fn fivejazz_oauth_wizard_uses_public_client_without_password_or_client_id() {
     let oauth = account.oauth.unwrap();
     assert_eq!(oauth.provider, "open");
     assert_eq!(oauth.issuer.as_deref(), Some("https://mail.fivejazz.com"));
-    assert_eq!(oauth.callback_host.as_deref(), Some("127.0.0.1"));
-    assert_eq!(oauth.callback_path.as_deref(), Some("/oauth/callback"));
+    assert!(oauth.callback_host.is_none());
+    assert!(oauth.callback_path.is_none());
     assert!(oauth.client_id.is_none());
-    assert_eq!(oauth.flow.as_deref(), Some("browser"));
+    assert!(oauth.flow.is_none());
     assert!(!wizard.validate().unwrap().contains("password ="));
 }
 
@@ -1191,4 +1054,19 @@ fn open_oauth_advanced_fields_are_present_when_selected() {
     assert!(fields.contains(&OAUTH_SCOPE));
     wizard.fields[AUTH_METHOD] = "Normal password".into();
     assert!(!wizard.visible_fields().contains(&OAUTH_ISSUER));
+}
+
+#[test]
+fn narrow_wizard_stacks_fields_and_ctrl_w_clears_the_value() {
+    let mut wizard = SetupWizard::new(false);
+    assert_eq!(wizard.display_rows_for_width(32), vec![
+        SetupDisplayRow::FieldLabel(NAME), SetupDisplayRow::Field(NAME),
+        SetupDisplayRow::FieldLabel(EMAIL), SetupDisplayRow::Field(EMAIL),
+    ]);
+    assert_eq!(wizard.header_rows_for_width(32), 0);
+    assert_eq!(wizard.popup_size(32, 10), (32, 10));
+    wizard.selected = NAME;
+    wizard.fields[NAME] = "Personal account".into();
+    wizard.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert!(wizard.fields[NAME].is_empty());
 }

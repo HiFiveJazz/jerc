@@ -19,9 +19,18 @@ impl App {
         self.should_quit = true;
     }
 
+    /// A durable delayed send remains a reason to retain the detached
+    /// session, including while disconnected or not yet due.
+    #[cfg(any(unix, test))]
+    pub(crate) fn has_scheduled_background_work(&self) -> bool {
+        self.accounts.iter().any(|account| account.outbox.iter().any(|entry|
+            entry.state == SendState::Queued && entry.not_before_ms.is_some()))
+    }
+
     #[cfg(any(unix, test))]
     pub(crate) fn has_background_mail_work(&self) -> bool {
-        self.pending_send.is_some()
+        self.has_scheduled_background_work()
+            || self.pending_send.is_some()
             || self.mail_undo_deadline().is_some()
             || self.accounts.iter().any(|account| {
                 account.worker.has_unacknowledged_writes()
@@ -62,10 +71,11 @@ impl App {
             if account.outbox.iter().any(|entry| {
                 entry.state == SendState::Queued
                     && entry.not_before_ms.is_some()
-                    && entry.remaining_delay().is_zero()
+                    && (entry.remaining_delay().is_zero() || entry.try_server_schedule)
             }) {
                 account.pump_outbox();
             }
+            account.reconcile_due_server_schedules(false);
         }
     }
 
@@ -83,9 +93,8 @@ impl App {
             })
             // A full queue or clock change must not create a UI busy loop.
             .map(|entry| {
-                now + entry
-                    .remaining_delay()
-                    .clamp(Duration::from_millis(100), Duration::from_secs(10))
+                now + if entry.try_server_schedule { Duration::from_millis(100) } else { entry.remaining_delay()
+                    .clamp(Duration::from_millis(100), Duration::from_secs(10)) }
             })
             .min()
     }

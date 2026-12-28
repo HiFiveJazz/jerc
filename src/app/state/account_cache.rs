@@ -2,6 +2,15 @@
 use super::*;
 
 impl AccountState {
+    /// Never use a body from a different folder: IMAP UIDs are folder scoped.
+    pub(crate) fn cached_folder_body(&self, mailbox: &str, id: &MessageId) -> Option<&MessageBody> {
+        if self.current_mailbox.as_deref() == Some(mailbox) && self.native_view.is_none() {
+            self.bodies.get(id)
+        } else {
+            self.mailbox_cache.get(mailbox)?.bodies.get(id)
+        }
+    }
+
     /// Keep only a few inactive mailboxes warm. The active mailbox has its
     /// own independently bounded body cache, and disk holds the rest.
     pub(super) fn remember_mailbox(&mut self, name: String, mut cached: CachedMailbox) {
@@ -446,7 +455,6 @@ impl AccountState {
         self.pending_seen.clear();
         self.search_query.clear();
         self.search_editing = false;
-        self.native_search_editing = false;
         self.native_view = None;
         self.local_thread_view = None;
         self.reset_inline_threads();

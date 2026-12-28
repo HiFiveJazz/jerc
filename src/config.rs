@@ -38,11 +38,12 @@ pub struct Config {
 pub struct GlobalConfig {
     pub send_delay_seconds: u64,
     pub military_time: bool,
+    pub mailbox_icons: bool,
 }
 
 impl Default for GlobalConfig {
     fn default() -> Self {
-        Self { send_delay_seconds: 5, military_time: false }
+        Self { send_delay_seconds: 5, military_time: false, mailbox_icons: false }
     }
 }
 
@@ -159,7 +160,7 @@ pub struct AccountConfig {
     pub outgoing_cred_cmd: Option<String>,
     /// Per-account sent-copy policy. "" or "none" disables
     /// APPEND; a comma-separated folder list forces copies to those folders.
-    /// When absent, preserve legacy automatic behavior (Gmail server copy,
+    /// When absent, use automatic behavior (Gmail server copy,
     /// otherwise use the first advertised Sent folder).
     #[serde(default)]
     pub copy_to: Option<String>,
@@ -613,16 +614,16 @@ enum MailPreset {
 
 impl MailPreset {
     fn for_account(account: &AccountConfig, email: &str) -> Option<Self> {
+        Self::for_provider(email, account.oauth.as_ref().map(|oauth| oauth.provider.as_str()))
+    }
+
+    fn for_provider(email: &str, provider: Option<&str>) -> Option<Self> {
         let domain = email.rsplit_once('@')?.1.to_ascii_lowercase();
         let microsoft_consumer = matches!(
             domain.as_str(),
             "outlook.com" | "hotmail.com" | "live.com" | "msn.com"
         );
-        match account
-            .oauth
-            .as_ref()
-            .map(|oauth| oauth.provider.to_ascii_lowercase())
-        {
+        match provider.map(str::to_ascii_lowercase) {
             Some(provider) if provider == "google" => Some(Self::Google),
             Some(provider) if provider == "microsoft" => Some(if microsoft_consumer {
                 Self::OutlookCom
@@ -655,6 +656,12 @@ impl MailPreset {
     const fn smtp_starttls(self) -> bool {
         !matches!(self, Self::Google)
     }
+}
+
+/// Same preset resolution as the config loader; wizard uses this to avoid
+/// writing settings whose effective values are already known.
+pub(crate) fn preset_mail_hosts(email: &str, provider: &str) -> Option<(&'static str, &'static str)> {
+    MailPreset::for_provider(email, Some(provider)).map(|preset| (preset.imap_host(), preset.smtp_host()))
 }
 
 impl AccountConfig {

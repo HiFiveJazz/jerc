@@ -37,7 +37,7 @@ pub(super) fn draw_attachments(frame: &mut Frame<'_>, app: &mut App) {
         Rect::new(
             list_area.x,
             list_area.y,
-            list_area.width,
+            list_area.width.saturating_sub(1),
             list_area.height.min(1),
         ),
     );

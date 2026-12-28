@@ -125,3 +125,55 @@ fn failed_durable_send_checkpoint_keeps_foreground_and_draft() {
     assert!(app.detached_send.is_some());
     assert!(app.send_grace_deadline().is_some());
 }
+
+#[test]
+fn future_scheduled_email_keeps_background_session_alive_offline() {
+    let (_root, mut app) = fixture();
+    let message = super::super::compose_util::outgoing_from_composer(&composer(), &app.accounts[0].from).unwrap();
+    let mut queued = QueuedSend::new(message, None, None, None).unwrap();
+    queued.defer_until(Instant::now() + Duration::from_secs(3600));
+    app.accounts[0].outbox.push(queued);
+    app.accounts[0].capabilities = None;
+    assert!(app.has_scheduled_background_work());
+    assert!(app.has_background_mail_work());
+}
+
+#[test]
+fn native_schedule_ack_is_never_replayed_as_a_local_send() {
+    let (_root, mut app) = fixture();
+    let message = super::super::compose_util::outgoing_from_composer(&composer(), &app.accounts[0].from).unwrap();
+    let mut queued = QueuedSend::new(message, None, None, None).unwrap();
+    queued.defer_until(Instant::now() + Duration::from_secs(3600));
+    queued.try_server_schedule = true;
+    queued.state = SendState::NeedsReview;
+    app.accounts[0].inflight_outbox.insert(101, queued.id.clone());
+    app.accounts[0].outbox.push(queued);
+    app.handle_worker_event(WorkerEvent { account: 0, request_id: 101,
+        kind: WorkerEventKind::ScheduleSubmitted(Ok(Some(
+            r#"{"accountId":"a","id":"s","verified":true,"filed":true}"#.into()))) });
+    let entry = &app.accounts[0].outbox[0];
+    assert_eq!(entry.state, SendState::ServerScheduled);
+    assert!(entry.server_submission.is_some());
+    assert!(!entry.try_server_schedule);
+    assert!(!app.has_scheduled_background_work());
+}
+
+#[test]
+fn unsupported_schedule_falls_back_without_sending_early() {
+    let (_root, mut app) = fixture();
+    let message = super::super::compose_util::outgoing_from_composer(&composer(), &app.accounts[0].from).unwrap();
+    let mut queued = QueuedSend::new(message, None, None, None).unwrap();
+    queued.defer_until(Instant::now() + Duration::from_secs(3600));
+    queued.try_server_schedule = true;
+    queued.state = SendState::NeedsReview;
+    app.accounts[0].inflight_outbox.insert(103, queued.id.clone());
+    app.accounts[0].outbox.push(queued);
+    app.handle_worker_event(WorkerEvent { account: 0, request_id: 103,
+        kind: WorkerEventKind::ScheduleSubmitted(Ok(None)) });
+    assert_eq!(app.accounts[0].outbox[0].state, SendState::Queued);
+    assert!(!app.accounts[0].outbox[0].try_server_schedule);
+    assert!(app.has_scheduled_background_work());
+    app.accounts[0].capabilities = Some(Capabilities::MAILDIR);
+    app.accounts[0].pump_outbox();
+    assert!(app.accounts[0].inflight_outbox.is_empty());
+}

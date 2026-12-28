@@ -43,6 +43,44 @@ pub(super) fn centered_fixed_rect(area: Rect, width: u16, height: u16) -> Rect {
         area.y + area.height.saturating_sub(height) / 2, width, height)
 }
 
+/// Compact shortcut legend. On small terminals omit complete leading groups
+/// instead of clipping the final (usually Escape) navigation action.
+pub(super) fn shortcut_footer<'a>(
+    theme: &Theme,
+    width: u16,
+    shortcuts: &[(&'a str, &'a str)],
+) -> Line<'a> {
+    let item_width = |(key, action): &(&str, &str)| {
+        UnicodeWidthStr::width(*key) + 1 + UnicodeWidthStr::width(*action)
+    };
+    let mut needed = shortcuts.iter().map(item_width).sum::<usize>()
+        + shortcuts.len().saturating_sub(1) * 2;
+    let mut first = 0;
+    while needed > usize::from(width) && first + 1 < shortcuts.len() {
+        needed -= item_width(&shortcuts[first]) + 2;
+        first += 1;
+    }
+    if needed > usize::from(width) {
+        return shortcuts.last().map_or_else(Line::default, |&(key, _)| {
+            if UnicodeWidthStr::width(key) <= usize::from(width) {
+                Line::styled(key, theme.accent())
+            } else {
+                Line::default()
+            }
+        });
+    }
+    let mut spans = Vec::new();
+    for (position, &(key, action)) in shortcuts[first..].iter().enumerate() {
+        if position > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(key, theme.accent()));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(action, theme.muted()));
+    }
+    Line::from(spans)
+}
+
 /// A slice of filtered indices with its current selection kept visible.
 /// Both the help palette and theme selector use this instead of rebuilding a
 /// temporary vector of rows every frame.
@@ -84,16 +122,19 @@ pub(super) fn centered_list_window(
     start..start.saturating_add(height).min(len)
 }
 
+pub(super) fn mailbox_display_name(name: &str) -> &str {
+    // Keep protocol paths intact in state; strip only for presentation.
+    name.strip_prefix("[Gmail]/")
+        .or_else(|| name.strip_prefix("[Google Mail]/"))
+        .unwrap_or(name)
+}
+
 pub(super) fn mailbox_row_text(name: &str, count: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
 
-    // Gmail's namespace is a protocol path, not a useful display label.
-    let name = name
-        .strip_prefix("[Gmail]/")
-        .or_else(|| name.strip_prefix("[Google Mail]/"))
-        .unwrap_or(name);
+    let name = mailbox_display_name(name);
     let count_width = count.chars().count();
     if count.is_empty() {
         let name = truncate_chars(name, width);

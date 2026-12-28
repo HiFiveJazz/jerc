@@ -161,17 +161,20 @@ pub(super) fn draw_help_palette_with_keys(
         let mut state = TableState::default().with_selected(selected);
         frame.render_stateful_widget(table, chunks[1], &mut state);
     }
+    let mut shortcuts = vec![("↑↓", "navigate"), ("type", "filter")];
+    if keymap.is_some() {
+        // Backspace captures a new binding only while the filter is empty.
+        // Ctrl-e remains available while typing a search.
+        let edit = if query.is_empty() && chunks[2].width >= 55 {
+            "Backspace/Ctrl-e"
+        } else {
+            "Ctrl-e"
+        };
+        shortcuts.push((edit, "rebind"));
+    }
+    shortcuts.push(("Esc", "close"));
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" ↑↓", theme.accent()),
-            Span::styled(" navigate   ", theme.muted()),
-            Span::styled("type", theme.accent()),
-            Span::styled(" filter   ", theme.muted()),
-            Span::styled(if keymap.is_some() { "Ctrl-e" } else { "Backspace" }, theme.accent()),
-            Span::styled(if keymap.is_some() { " rebind   " } else { " edit   " }, theme.muted()),
-            Span::styled("Esc/?", theme.accent()),
-            Span::styled(" close", theme.muted()),
-        ])),
+        Paragraph::new(shortcut_footer(theme, chunks[2].width, &shortcuts)),
         chunks[2],
     );
 }

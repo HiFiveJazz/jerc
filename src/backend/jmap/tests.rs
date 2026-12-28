@@ -247,6 +247,12 @@ fn rejects_cross_origin_session_endpoints() {
     assert!(!parse_session(&session, &source()).unwrap().submission);
     session["accounts"]["a1"]["accountCapabilities"][JMAP_SUBMISSION] = json!({});
     assert!(parse_session(&session, &source()).unwrap().submission);
+    assert_eq!(parse_session(&session, &source()).unwrap().max_delayed_send, 0);
+    session["accounts"]["a1"]["accountCapabilities"][JMAP_SUBMISSION] =
+        json!({"maxDelayedSend": 86400, "submissionExtensions": {"FUTURERELEASE": []}});
+    assert_eq!(parse_session(&session, &source()).unwrap().max_delayed_send, 86400);
+    session["accounts"]["a1"]["accountCapabilities"][JMAP_SUBMISSION]["submissionExtensions"] = json!({});
+    assert_eq!(parse_session(&session, &source()).unwrap().max_delayed_send, 0);
     session["accounts"]["a1"]["isReadOnly"] = json!(true);
     assert!(!parse_session(&session, &source()).unwrap().submission);
 }

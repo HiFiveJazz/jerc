@@ -168,8 +168,13 @@ fn tls_connection_closed_before_imap_greeting_fails_without_oauth() {
     ))
     .unwrap();
     let mut backend = ImapBackend::new(source, None, 10);
+    backend.selected_mailbox = Some("INBOX".to_owned());
+    backend.selected_uid_validity = Some(42);
     let started = Instant::now();
     let err = backend.connect().expect_err("closed TLS peer must fail");
+    assert!(backend.session.is_none());
+    assert!(backend.selected_mailbox.is_none());
+    assert!(backend.selected_uid_validity.is_none());
     assert!(err.to_string().contains("connecting to IMAP server"));
     assert!(started.elapsed() < Duration::from_secs(5));
     server.join().unwrap();

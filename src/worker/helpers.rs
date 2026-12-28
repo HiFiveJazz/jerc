@@ -61,8 +61,8 @@ pub(super) fn fetch_compose_raw(
     raw
 }
 
-/// Use the normal fast body path first; only an explicitly selected encrypted
-/// body causes a raw fetch and GnuPG operation. Never persist the plaintext.
+/// Use the fast body path first. Encrypted bodies may be decrypted by the
+/// bounded background preview worker; decrypted plaintext remains memory-only.
 pub(super) fn fetch_selected_body(
     backend: &mut dyn MailBackend,
     mailbox: &str,

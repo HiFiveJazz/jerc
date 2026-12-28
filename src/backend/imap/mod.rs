@@ -236,13 +236,6 @@ impl ImapSource {
         })
     }
 
-    /// Supply an in-memory credential for a one-shot setup probe. This never
-    /// changes the saved account or inserts passwords into a URI or log.
-    pub(crate) fn with_probe_password(mut self, password: &str) -> Self {
-        self.secret = Some(password.to_owned());
-        self
-    }
-
     /// The `imap+starttls` schemes require the STARTTLS upgrade before any
     /// authentication. No plain `imap://` credential scheme is accepted.
     pub fn requires_starttls(&self) -> bool {
@@ -1331,6 +1324,17 @@ impl MailBackend for ImapBackend {
     }
 
     fn connect(&mut self) -> Result<()> {
+        // Retire the old TCP/TLS connection before dialing a replacement.
+        // A failed login must never leave a stale selected UID generation
+        // available to queued operations. Keep the dedicated IDLE checkpoint,
+        // which watch_mailbox separately validates against the selected folder.
+        self.session = None;
+        self.selected_mailbox = None;
+        self.selected_exists = None;
+        self.selected_uid_validity = None;
+        self.selected_uid_next = None;
+        self.thread_capabilities = None;
+        self.thread_snapshot = None;
         let started = Instant::now();
         let credential_result = self.source.credential(self.credential_command.as_deref());
         crate::perf::record(
@@ -1425,13 +1429,7 @@ impl MailBackend for ImapBackend {
         crate::perf::record("imap_auth", None, started.elapsed(), auth_result.is_ok());
         auth_result?;
 
-        self.thread_capabilities = None;
-        self.thread_snapshot = None;
         self.session = Some(client);
-        self.selected_mailbox = None;
-        self.selected_exists = None;
-        self.selected_uid_validity = None;
-        self.selected_uid_next = None;
         Ok(())
     }
 

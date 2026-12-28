@@ -4,9 +4,7 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub mod probe;
 
-static NEXT_TEST_REQUEST: AtomicU64 = AtomicU64::new(1);
 static NEXT_OAUTH_REQUEST: AtomicU64 = AtomicU64::new(1);
 use std::io::Write;
 use std::path::Path;
@@ -78,6 +76,7 @@ pub enum SetupStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupDisplayRow {
     Field(usize),
+    FieldLabel(usize),
     BoxTop(&'static str),
     BoxBottom,
 }
@@ -89,7 +88,6 @@ pub enum WizardAction {
     Discover,
     Save,
     SaveOffline,
-    TestConfiguration,
 }
 
 pub struct SetupWizard {
@@ -104,6 +102,8 @@ pub struct SetupWizard {
     pub discovering: bool,
     pub authenticating: bool,
     pub saved: bool,
+    /// Runtime has installed the saved account while confirmation stays open.
+    pub(crate) account_loaded: bool,
     pub authenticated: bool,
     pub login_failed: bool,
     pub oauth_request_id: u64,
@@ -113,9 +113,6 @@ pub struct SetupWizard {
     pub source: Option<String>,
     pub first_run: bool,
     pub mixed_auth: bool,
-    pub testing: bool,
-    pub test_request: u64,
-    pub last_test_result: Option<probe::ProbeReport>,
     /// Optional JMAP host advertised during discovery (never credentials).
     jmap_hint: Option<String>,
     fallback_imap: Option<(String, u16)>,
@@ -143,6 +140,7 @@ impl SetupWizard {
             discovering: false,
             authenticating: false,
             saved: false,
+            account_loaded: false,
             authenticated: false,
             login_failed: false,
             oauth_request_id: 0,
@@ -151,9 +149,6 @@ impl SetupWizard {
             source: None,
             first_run,
             mixed_auth: false,
-            testing: false,
-            test_request: 0,
-            last_test_result: None,
             jmap_hint: None,
             fallback_imap: None,
         }
@@ -309,8 +304,22 @@ impl SetupWizard {
         rows
     }
 
+    /// The same responsive rows are used by drawing and mouse hit-testing.
+    pub fn display_rows_for_width(&self, width: u16) -> Vec<SetupDisplayRow> {
+        let rows = self.display_rows();
+        if width >= 48 { return rows; }
+        rows.into_iter().flat_map(|row| match row {
+            SetupDisplayRow::Field(index) => vec![SetupDisplayRow::FieldLabel(index), row],
+            _ => vec![row],
+        }).collect()
+    }
+
     /// Keep mouse hit-testing aligned with the review heading. Discovery
     /// provenance is not rendered as an extra row above the settings.
+    pub fn header_rows_for_width(&self, width: u16) -> u16 {
+        if self.step == SetupStep::Identity && width < 48 { 0 } else { self.header_rows() }
+    }
+
     pub fn header_rows(&self) -> u16 {
         if self.step == SetupStep::Identity {
             1
@@ -326,8 +335,8 @@ impl SetupWizard {
             SetupStep::Settings => 28,
         };
         (
-            screen_width.saturating_sub(2).clamp(1, 96),
-            screen_height.saturating_sub(2).clamp(1, max_height),
+            screen_width.saturating_sub(if screen_width < 48 { 0 } else { 2 }).clamp(1, 96),
+            screen_height.saturating_sub(if screen_height < 16 { 0 } else { 2 }).clamp(1, max_height),
         )
     }
 
@@ -369,8 +378,8 @@ impl SetupWizard {
     }
 
     pub fn key(&mut self, key: KeyEvent) -> WizardAction {
-        // The confirmation page is read-only; Enter is handled by App to
-        // reload the newly configured account.
+        // The confirmation page is read-only; App handles Enter to open
+        // the already-loading account (or retry a failed runtime reload).
         if self.saved {
             return WizardAction::Nothing;
         }
@@ -379,17 +388,6 @@ impl SetupWizard {
         if self.authenticating {
             if key.code == KeyCode::Esc {
                 self.cancel_authentication();
-            }
-            return WizardAction::Nothing;
-        }
-        // A connection test runs off-thread. Esc cancels the UI operation;
-        // late results from the old request are ignored by request ID.
-        if self.testing {
-            if key.code == KeyCode::Esc {
-                self.testing = false;
-                self.test_request = 0;
-                self.message =
-                    "Test cancelled; background connections will close on timeout.".into();
             }
             return WizardAction::Nothing;
         }
@@ -403,9 +401,6 @@ impl SetupWizard {
         }
         if self.step == SetupStep::Authenticating {
             return WizardAction::Nothing;
-        }
-        if self.step == SetupStep::Settings && key.code == KeyCode::F(5) {
-            return WizardAction::TestConfiguration;
         }
         if self.step == SetupStep::Settings && key.code == KeyCode::F(3) {
             self.advanced = !self.advanced;
@@ -422,7 +417,9 @@ impl SetupWizard {
                 return WizardAction::Save;
             }
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        let clear_line = key.code == KeyCode::Char('w') && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !matches!(self.selected, PROVIDER | AUTH_METHOD | SMTP_SECURITY | IMAP_SECURITY | SMTP_AUTH | SECURITY);
+        if key.modifiers.contains(KeyModifiers::CONTROL) && !clear_line {
             return match key.code {
                 KeyCode::Char('s') if self.step == SetupStep::Identity => WizardAction::Discover,
                 KeyCode::Char('s') => WizardAction::Save,
@@ -443,6 +440,11 @@ impl SetupWizard {
                     WizardAction::Nothing
                 }
                 KeyCode::Down | KeyCode::Tab | KeyCode::Enter => WizardAction::Discover,
+                KeyCode::Char('w') if clear_line => {
+                    self.fields[self.selected].clear();
+                    self.edit_field(None);
+                    WizardAction::Nothing
+                }
                 KeyCode::Backspace => {
                     self.edit_field(None);
                     WizardAction::Nothing
@@ -467,7 +469,6 @@ impl SetupWizard {
             OAUTH_SCOPE,
         ]
         .map(|index| self.fields[index].clone());
-        let previous_fields = self.fields.clone();
         let action = match key.code {
             KeyCode::Esc | KeyCode::F(4) => {
                 self.discard_provisional_oauth();
@@ -622,6 +623,11 @@ impl SetupWizard {
                 self.edited[SMTP_SECURITY] = true;
                 WizardAction::Nothing
             }
+            KeyCode::Char('w') if clear_line => {
+                self.fields[self.selected].clear();
+                self.edit_field(None);
+                WizardAction::Nothing
+            }
             KeyCode::Backspace
                 if !matches!(
                     self.selected,
@@ -664,9 +670,6 @@ impl SetupWizard {
             self.error = false;
             self.message = "Account identity changed. Sign in again before saving.".into();
         }
-        if self.fields != previous_fields {
-            self.last_test_result = None;
-        }
         action
     }
 
@@ -679,7 +682,6 @@ impl SetupWizard {
             self.fields[self.selected].pop();
         }
         self.edited[self.selected] = true;
-        self.last_test_result = None;
         if self.selected == EMAIL || self.selected == NAME {
             self.authenticated = false;
             self.login_failed = false;
@@ -691,7 +693,6 @@ impl SetupWizard {
     }
 
     pub fn apply_discovery(&mut self, proposal: MailConfiguration) {
-        self.last_test_result = None;
         self.jmap_hint = proposal.jmap_host.clone();
         self.fallback_imap = Some((proposal.imap.host.clone(), proposal.imap.port));
         let microsoft = proposal
@@ -829,7 +830,6 @@ impl SetupWizard {
     /// Start a cancellable OAuth attempt. A unique request ID prevents a late
     /// callback from a cancelled attempt from changing another wizard session.
     pub fn begin_authentication(&mut self) -> (u64, Arc<AtomicBool>) {
-        self.last_test_result = None;
         self.step = SetupStep::Authenticating;
         self.authenticating = true;
         self.login_failed = false;
@@ -900,7 +900,6 @@ impl SetupWizard {
     /// a username that was edited by hand: show the suggestion for review.
     pub fn suggest_login(&mut self, login: Option<String>) {
         self.finish_oauth_request();
-        self.last_test_result = None;
         self.step = SetupStep::Settings;
         self.selected = IMAP_LOGIN;
         self.authenticated = true;
@@ -924,7 +923,6 @@ impl SetupWizard {
     }
 
     pub fn discovery_failed(&mut self, message: &str) {
-        self.last_test_result = None;
         self.discovering = false;
         self.error = true;
         // Discovery failures should remain recoverable without a hidden
@@ -1141,7 +1139,8 @@ impl SetupWizard {
                 }
             })
         );
-        if !self.is_jmap() {
+        let preset_hosts = crate::config::preset_mail_hosts(email, provider);
+        if !self.is_jmap() && !preset_hosts.is_some_and(|(imap, _)| values[IMAP_HOST].trim().eq_ignore_ascii_case(imap)) {
             text.push_str(&format!(
                 "imap_host = {}\n",
                 quoted(values[IMAP_HOST].trim())
@@ -1150,7 +1149,7 @@ impl SetupWizard {
         if !self.is_jmap() && imap_port != if values[IMAP_SECURITY] == "SSL/TLS" { 993 } else { 143 } {
             text.push_str(&format!("imap_port = {imap_port}\n"));
         }
-        if !native_only {
+        if !native_only && !preset_hosts.is_some_and(|(_, smtp)| values[SMTP_HOST].trim().eq_ignore_ascii_case(smtp)) {
             text.push_str(&format!(
                 "smtp_host = {}\n",
                 quoted(values[SMTP_HOST].trim())
@@ -1191,11 +1190,10 @@ impl SetupWizard {
             );
             return Ok(text);
         }
-        text.push_str(&format!("[accounts.oauth]\nprovider = {}\nflow = \"browser\"\ncallback_host = {}\ncallback_path = {}\n",
-            quoted(provider),
-            quoted(if provider == "open" { "127.0.0.1" } else { "localhost" }),
-            quoted(if provider == "open" { "/oauth/callback" } else { "/" }),
-        ));
+        text.push_str(&format!("[accounts.oauth]\nprovider = {}\n", quoted(provider)));
+        if provider != "open" {
+            text.push_str("callback_host = \"localhost\"\ncallback_path = \"/\"\n");
+        }
         if provider == "open" {
             let issuer = if values[OAUTH_ISSUER].trim().is_empty() {
                 format!("https://{}", values[IMAP_HOST].trim())
@@ -1230,34 +1228,6 @@ impl SetupWizard {
         crate::oauth::OAuthSettings::for_account(account)?
             .ok_or_else(|| anyhow!("an OAuth provider is required"))?;
         Ok(text)
-    }
-
-    /// Mark a new non-sending test. IDs are unique across wizard instances so
-    /// events from a closed/reopened wizard can never be mistaken as current.
-    pub fn begin_connection_test(&mut self) -> u64 {
-        let id = NEXT_TEST_REQUEST.fetch_add(1, Ordering::Relaxed);
-        self.test_request = id;
-        self.testing = true;
-        self.spinner_frame = 0;
-        self.error = false;
-        self.last_test_result = None;
-        self.message = if self.is_jmap() {
-            "Testing JMAP Mail and outgoing submission; no message will be sent…".into()
-        } else {
-            "Testing IMAP and SMTP; no message will be sent…".into()
-        };
-        id
-    }
-
-    /// A stale network result must not overwrite a newer wizard or edited fields.
-    pub fn finish_connection_test(&mut self, id: u64, report: probe::ProbeReport) {
-        if !self.testing || self.test_request != id || self.saved {
-            return;
-        }
-        self.testing = false;
-        self.error = !report.passed();
-        self.message = report.summary_for_incoming(if self.is_jmap() { "JMAP" } else { "IMAP" });
-        self.last_test_result = Some(report);
     }
 
     pub fn preview_account(&self) -> Result<AccountConfig> {
@@ -1379,9 +1349,6 @@ impl SetupWizard {
             }
         }
         let mut merged = old;
-        if merged.trim().is_empty() {
-            merged = "[global]\nsend_delay_seconds = 5\nmilitary_time = false\n".to_owned();
-        }
         if !merged.is_empty() && !merged.ends_with('\n') {
             merged.push('\n');
         }

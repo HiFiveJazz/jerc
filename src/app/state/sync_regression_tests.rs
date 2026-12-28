@@ -2407,12 +2407,13 @@ fn search_index_includes_recipients_and_attachment_names_and_invalidates() {
 }
 
 #[test]
-fn imap_capability_enables_native_search_editor() {
+fn imap_capability_keeps_local_search_editor() {
     let (_root, mut app, _rx) = fixture();
     online(&mut app);
     app.accounts[0].capabilities = Some(Capabilities::IMAP_BASIC);
-    app.begin_native_search();
-    assert!(app.accounts[0].native_search_editing);
+    app.begin_search();
+    assert!(app.accounts[0].search_editing);
+    assert!(app.accounts[0].native_view.is_none());
 }
 
 #[test]

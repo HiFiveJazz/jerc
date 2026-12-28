@@ -121,7 +121,7 @@ impl AccountState {
 
     /// Pending actions only affect the view. Keep canonical rows, pagination
     /// and the persistent cache intact until the operation is submitted.
-    fn waiting_mail_projection(&self, mailbox: &str) -> (Arc<HashSet<MessageId>>, usize) {
+    pub(super) fn waiting_mail_projection(&self, mailbox: &str) -> (Arc<HashSet<MessageId>>, usize) {
         let identity = self.cache_identities.get(mailbox);
         let mut cache = self.waiting_mail_cache.borrow_mut();
         if let Some(cached) = cache.get(mailbox) {

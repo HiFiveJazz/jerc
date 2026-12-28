@@ -42,7 +42,7 @@ impl AccountState {
             .outbox
             .iter()
             .find(|message| message.state == crate::outgoing::outbox::SendState::Queued
-                && message.remaining_delay().is_zero())
+                && (message.remaining_delay().is_zero() || message.try_server_schedule))
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
@@ -70,11 +70,15 @@ impl AccountState {
                 }
                 break;
             }
-            match self.worker.post(ActionKind::Send {
-                message: message.message,
-                sent_mailbox: message.sent_mailbox,
-                copy_to: message.copy_to,
-            }) {
+            let action = if message.try_server_schedule && !message.remaining_delay().is_zero()
+                && let Some(due_ms) = message.not_before_ms {
+                    ActionKind::ScheduleSend { message: message.message, sent_mailbox: message.sent_mailbox,
+                        copy_to: message.copy_to, due_ms }
+                } else {
+                    ActionKind::Send { message: message.message, sent_mailbox: message.sent_mailbox,
+                        copy_to: message.copy_to }
+                };
+            match self.worker.post(action) {
                 Ok(request_id) => {
                     self.inflight_outbox.insert(request_id, message.id);
                 }
@@ -639,7 +643,7 @@ impl App {
                     self.pending_compose = None;
                     self.resumed_draft_account = None;
                     self.status =
-                        StatusLine::temporary("unsent email discarded", Duration::from_secs(2));
+                        StatusLine::temporary("Unsent mail discarded", Duration::from_secs(2));
                 }
                 KeyCode::Esc | KeyCode::Char('q') => {
                     if let Some(composer) = self.composer.as_mut() {
@@ -1642,7 +1646,7 @@ impl App {
         let Some(due) = self.send_grace_deadline() else {
             anyhow::ensure!(
                 self.detached_send.is_none(),
-                "Recover your unsent email with Ctrl+n before quitting"
+                "Recover your unsent mail with Ctrl+n before quitting"
             );
             return Ok(());
         };
@@ -1759,12 +1763,14 @@ impl App {
             )
             .context("cannot queue offline email")?;
             queued.not_before_ms = scheduled_ms;
+            queued.try_server_schedule = scheduled_ms.is_some();
             self.accounts[owner]
                 .queue_outgoing(queued)
                 .context("cannot queue offline email")?;
             self.detached_send = None;
+            if scheduled_ms.is_some() { self.accounts[owner].pump_outbox(); }
             self.status = StatusLine::notify(if scheduled_ms.is_some() {
-                "Email scheduled; jerc must be running when due"
+                "Email queued for scheduling"
             } else {
                 "Email queued; will send when back online"
             });

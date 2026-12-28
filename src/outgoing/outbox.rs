@@ -21,6 +21,7 @@ pub(crate) enum SendState {
     #[default]
     Queued,
     NeedsReview,
+    ServerScheduled,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,6 +35,12 @@ pub(crate) struct QueuedSend {
     /// A send confirmed just before quit still honors its original undo deadline.
     #[serde(default)]
     pub not_before_ms: Option<u64>,
+    /// Explicit scheduled sends try the native server exactly once. A short
+    /// undo delay is never submitted early.
+    #[serde(default)]
+    pub try_server_schedule: bool,
+    #[serde(default)]
+    pub server_submission: Option<String>,
 }
 
 impl QueuedSend {
@@ -78,6 +85,8 @@ impl QueuedSend {
             draft_source,
             state: SendState::Queued,
             not_before_ms: None,
+            try_server_schedule: false,
+            server_submission: None,
         })
     }
 }

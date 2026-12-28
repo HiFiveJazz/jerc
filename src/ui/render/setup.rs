@@ -52,6 +52,10 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
         };
         progress.push(Span::styled(*stage, style));
     }
+    let full_title_width = stages.iter().map(|stage| stage.chars().count()).sum::<usize>() + (stages.len() - 1) * 5;
+    if full_title_width > usize::from(popup.width.saturating_sub(2)) {
+        progress = vec![Span::styled(stages[active.min(stages.len() - 1)], theme.accent())];
+    }
     // A single border title avoids the two titles overlapping at smaller widths.
     let block = Block::default()
         .title(Line::from(progress).centered())
@@ -60,36 +64,27 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
         .border_style(theme.accent());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
-    if inner.height < 7 || inner.width < 15 {
+    if inner.height < 4 || inner.width < 10 {
         return;
     }
     let content = inner;
     if wizard.saved {
-        let description = if wizard.authenticated {
-            "Your account is configured and signed in."
-        } else if !wizard.uses_oauth() {
-            "Account saved with a private password file. Open to connect."
+        let compact = content.width < 48 || content.height < 9;
+        let saved_regions = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).split(content);
+        let mut lines = vec![Line::styled(
+            if content.width >= 28 { "✓ Account saved successfully" } else { "✓ Account saved" },
+            setup_success_style(),
+        )];
+        if !compact { lines.push(Line::raw("")); }
+        if compact {
+            lines.push(Line::styled(wizard.fields[NAME].clone(), theme.text()));
+            lines.push(Line::styled(wizard.fields[EMAIL].clone(), theme.text()));
         } else {
-            "Your account was saved. Sign in later to access mail."
-        };
-        let saved_regions = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .split(content);
-        let lines = vec![
-            Line::styled("✓ Account saved successfully", setup_success_style()),
-            Line::raw(""),
-            Line::styled(
-                format!("{}  ·  {}", wizard.fields[NAME], wizard.fields[EMAIL]),
-                theme.text(),
-            ),
-            Line::raw(""),
-            Line::styled(description, theme.muted()),
-        ];
+            lines.push(Line::styled(format!("{}  ·  {}", wizard.fields[NAME], wizard.fields[EMAIL]), theme.text()));
+        }
+        if wizard.error {
+            lines.insert(1, Line::styled(wizard.message.as_str(), theme.error()));
+        }
         // The confirmation's success banner already conveys that the account
         // was saved. Avoid repeating an additional "Account saved" message.
         frame.render_widget(
@@ -103,7 +98,7 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
             1,
         );
         frame.render_widget(
-            Paragraph::new(" Open Account (Enter) ")
+            Paragraph::new(if button_area.width >= 20 { "Open Account (Enter)" } else { "Open (Enter)" })
                 .alignment(Alignment::Center)
                 .style(setup_button_style(&theme)),
             button_area,
@@ -132,8 +127,9 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
+    if content.height < 5 { return; }
     let identity_step = wizard.step == SetupStep::Identity;
-    let header_height = wizard.header_rows();
+    let header_height = wizard.header_rows_for_width(content.width);
     let regions = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -144,13 +140,13 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
         .split(content);
 
     if identity_step {
-        frame.render_widget(
+        if header_height > 0 { frame.render_widget(
             Paragraph::new(Line::styled(
                 "Enter your account name and email address.",
                 theme.muted(),
             )),
             regions[0],
-        );
+        ); }
     } else {
         let found = if wizard.source.is_some() {
             "Account settings found"
@@ -176,7 +172,8 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
         );
     }
 
-    let display_rows = wizard.display_rows();
+    let narrow = content.width < 48;
+    let display_rows = wizard.display_rows_for_width(content.width);
     let list_height = usize::from(regions[1].height);
     let selected_pos = display_rows
         .iter()
@@ -215,6 +212,13 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
                 let line = format!("{left}{}{right}", "─".repeat(width.saturating_sub(2)));
                 frame.render_widget(Paragraph::new(Line::styled(line, theme.border())), row_area);
             }
+            SetupDisplayRow::FieldLabel(index) => {
+                let label = setup_field_label(wizard, *index);
+                let selected = *index == wizard.selected;
+                let style = if selected { theme.current_line() } else { theme.text() };
+                frame.render_widget(Paragraph::new(format!("{} {label}:",
+                    if selected { "›" } else { " " })).style(style), row_area);
+            }
             SetupDisplayRow::Field(index) => {
                 let selected = *index == wizard.selected;
                 let style = if selected {
@@ -224,16 +228,7 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
                 };
                 // Paint full cell width, not just as many columns as the label.
                 frame.render_widget(Block::default().style(style), row_area);
-                let label = if wizard.is_jmap() {
-                    match *index {
-                        crate::setup::IMAP_HOST => "JMAP HTTPS host",
-                        crate::setup::IMAP_PORT => "JMAP HTTPS port",
-                        crate::setup::IMAP_LOGIN => "JMAP username",
-                        _ => crate::setup::LABELS[*index],
-                    }
-                } else {
-                    crate::setup::LABELS[*index]
-                };
+                let label = setup_field_label(wizard, *index);
                 if identity_step && wizard.fields[*index].is_empty() {
                     // Examples are visual placeholders, never persisted values.
                     // Keep them dim even when the selection paints the row.
@@ -242,7 +237,7 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
                     } else {
                         "name@example.com"
                     };
-                    let prefix = format!(" {} {label:<20} ", if selected { "›" } else { " " });
+                    let prefix = if narrow { "  ".to_owned() } else { format!(" {} {label:<20} ", if selected { "›" } else { " " }) };
                     let caret = if selected { "▏" } else { "" };
                     let available =
                         width.saturating_sub(prefix.chars().count() + caret.chars().count());
@@ -293,6 +288,16 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
                 } else {
                     value
                 };
+                if narrow {
+                    // Keep the end/caret visible when editing a long value.
+                    let available = width.saturating_sub(2);
+                    let mut visible = value;
+                    if selected && visible.chars().count() > available {
+                        visible = visible.chars().skip(visible.chars().count() - available).collect();
+                    }
+                    frame.render_widget(Paragraph::new(format!("  {visible}")).style(style), row_area);
+                    continue;
+                }
                 let boxed = !identity_step;
                 let maximum = width.saturating_sub(if boxed { 28 } else { 24 });
                 let visible = value.chars().take(maximum).collect::<String>();
@@ -331,18 +336,11 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
     // Discovery and authentication failures remain visible and actionable.
     if wizard.error
         || wizard.discovering
-        || wizard.testing
         || wizard.mixed_auth
-        || wizard.last_test_result.is_some()
         || (!identity_step && !wizard.message.is_empty())
     {
         let status = if wizard.discovering {
             format!("{} Looking up secure email settings…", wizard.spinner())
-        } else if wizard.testing {
-            format!(
-                "{} Testing TLS and authentication (no email sent)…",
-                wizard.spinner()
-            )
         } else {
             wizard.message.clone()
         };
@@ -357,48 +355,42 @@ pub(super) fn draw_setup_wizard(frame: &mut Frame<'_>, app: &App) {
         );
     }
     let action = if identity_step {
-        "Continue"
+        "Continue (Enter)"
     } else if wizard.authenticated || !wizard.uses_oauth() {
         "Save and open account"
     } else if wizard.login_failed {
         "Retry sign-in"
     } else {
-        "Continue to Browser Sign-In"
+        "Browser Sign-In (Enter)"
     };
-    if !wizard.authenticating && !wizard.discovering && !wizard.testing {
+    let action = if action.chars().count() > usize::from(regions[2].width) { "Continue (Enter)" } else { action };
+    if !wizard.authenticating && !wizard.discovering {
         let button_width = (action.chars().count() as u16)
             .saturating_add(6)
             .min(regions[2].width);
-        let test_label = "Test Configuration [F5]";
-        let required = (test_label.chars().count() as u16) + 4 + button_width + 2;
-        let test_width = if !identity_step && regions[2].width >= required {
-            (test_label.chars().count() as u16) + 4
-        } else {
-            0
-        };
-        let gap = if test_width == 0 { 0 } else { 2 };
-        let total = button_width.saturating_add(test_width).saturating_add(gap);
-        let start = regions[2].x + regions[2].width.saturating_sub(total) / 2;
-        if test_width > 0 {
-            frame.render_widget(
-                Paragraph::new(format!("  {test_label}  "))
-                    .alignment(Alignment::Center)
-                    .style(setup_button_style(&theme)),
-                Rect::new(start, regions[2].y + 2, test_width, 1),
-            );
-        }
         frame.render_widget(
             Paragraph::new(format!("  {action}  "))
                 .alignment(Alignment::Center)
                 .style(setup_button_style(&theme)),
             Rect::new(
-                start.saturating_add(test_width + gap),
+                regions[2].x + regions[2].width.saturating_sub(button_width) / 2,
                 regions[2].y + 2,
                 button_width,
                 1,
             ),
         );
     }
+}
+
+fn setup_field_label(wizard: &crate::setup::SetupWizard, index: usize) -> &'static str {
+    if wizard.is_jmap() {
+        match index {
+            crate::setup::IMAP_HOST => "JMAP HTTPS host",
+            crate::setup::IMAP_PORT => "JMAP HTTPS port",
+            crate::setup::IMAP_LOGIN => "JMAP username",
+            _ => crate::setup::LABELS[index],
+        }
+    } else { crate::setup::LABELS[index] }
 }
 
 /// Consistent high-contrast success treatment without changing the theme's

@@ -96,7 +96,7 @@ impl App {
             return;
         }
         let will_change = self.account().is_some_and(|account| {
-            bounded_index(account.mailbox_index, account.mailboxes.len(), delta)
+            offset_index(account.mailbox_index, account.mailboxes.len(), delta)
                 != account.mailbox_index
         });
         if !will_change {
@@ -109,7 +109,7 @@ impl App {
             return;
         };
         let previous = account.mailbox_index;
-        let next = bounded_index(previous, account.mailboxes.len(), delta);
+        let next = offset_index(previous, account.mailboxes.len(), delta);
         if next == previous {
             return;
         }
@@ -134,8 +134,6 @@ impl App {
         account.message_index = 0;
         account.search_query.clear();
         account.search_editing = false;
-        account.native_search_editing = false;
-        account.live_search_due = None;
         account.native_view = None;
         account.local_thread_view = None;
         account.reset_inline_threads();

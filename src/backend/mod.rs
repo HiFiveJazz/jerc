@@ -366,6 +366,19 @@ pub trait MailBackend: Send {
         Ok(None)
     }
 
+    /// None is a positive pre-submission finding that delayed delivery is
+    /// unsupported. Errors are never permission to send an email immediately.
+    fn submit_delayed(&mut self, _message: &crate::model::OutgoingMessage,
+        _sent_mailbox: Option<&str>, _copy_to: Option<&[String]>, _due_ms: u64) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// True only when a server proves final delivery or cancellation, or
+    /// positively acknowledges the requested cancellation.
+    fn check_delayed(&mut self, _submission: &str, _cancel: bool) -> Result<bool> {
+        Err(anyhow!("server-side scheduling unavailable"))
+    }
+
     fn capabilities(&self) -> Capabilities;
     fn connect(&mut self) -> Result<()>;
     fn list_mailboxes(&mut self) -> Result<Vec<Mailbox>>;

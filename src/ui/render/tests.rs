@@ -10,6 +10,21 @@ use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
 
 #[test]
+fn shortcut_footer_fits_complete_actions_and_preserves_escape() {
+    let theme = load_themes().into_iter().find(|theme| theme.id == "tokyo-night").unwrap();
+    let shortcuts = [("↑↓", "move"), ("Ctrl-e", "rebind"), ("Esc", "close")];
+    let footer_text = |width| {
+        super::shortcut_footer(&theme, width, &shortcuts)
+            .spans.into_iter().map(|span| span.content).collect::<Vec<_>>().join("")
+    };
+    assert_eq!(footer_text(80), "↑↓ move  Ctrl-e rebind  Esc close");
+    assert_eq!(footer_text(24), "Ctrl-e rebind  Esc close");
+    assert_eq!(footer_text(12), "Esc close");
+    assert_eq!(footer_text(5), "Esc");
+    assert_eq!(footer_text(2), "");
+}
+
+#[test]
 fn visual_ranges_are_muted_and_marks_remain_blue() {
     use crate::config::VisualSelectionStyle;
     let theme = load_themes()
@@ -1328,6 +1343,10 @@ fn mailbox_rows_keep_counts_at_the_right_edge() {
         "Sent Mail   "
     );
     assert_eq!(mailbox_row_text("Work/Trash", "", 12), "Work/Trash  ");
+    let friendly = super::common::mailbox_display_name("[Gmail]/Sent Mail");
+    let with_icon = format!("󰒊 {friendly}");
+    assert_eq!(mailbox_row_text(&with_icon, "", 12), "󰒊 Sent Mail ");
+
 }
 
 #[test]

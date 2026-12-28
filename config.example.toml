@@ -9,6 +9,8 @@
 [global]
 send_delay_seconds = 5
 military_time = false
+# Nerd Font required for optional mailbox glyphs.
+mailbox_icons = false
 
 # Account override example: send_delay_seconds = 10 (inside [[accounts]]).
 #

@@ -19,10 +19,10 @@ pub(super) fn draw_short_confirmation(
         return;
     }
     frame.render_widget(
-        Paragraph::new(truncate_display_width(message, usize::from(inner.width)))
+        Paragraph::new(message).wrap(Wrap { trim: true })
             .alignment(Alignment::Center)
             .style(theme.text()),
-        Rect::new(inner.x, inner.y.saturating_add(1), inner.width, 1),
+        Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(2)),
     );
     let (yes_style, no_style) = if destructive {
         // Reuse the same button palette as destructive mail confirmations.
@@ -56,8 +56,8 @@ pub(super) fn draw_compose_exit_prompt(frame: &mut Frame<'_>, theme: &Theme) {
         frame,
         theme,
         62,
-        " Save unsent email? ",
-        "Save this email to Drafts before closing?",
+        " Save unsent mail? ",
+        "Save to Drafts before closing?",
         theme.border(),
         false,
     );
@@ -70,7 +70,7 @@ pub(super) fn draw_draft_resume_confirmation(frame: &mut Frame<'_>, theme: &Them
         theme,
         68,
         " Continue saved draft? ",
-        "Continue composing this saved email?",
+        "Continue editing this draft?",
         theme.border(),
         false,
     );

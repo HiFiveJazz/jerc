@@ -24,7 +24,7 @@ pub use crate::app::vim::{ReaderPosition, ReaderSelection};
 use crate::app::vim::{ReaderWordMotion, reader_word_target};
 
 use crate::app::{
-    ATTACHMENT_HELP_ENTRIES, CONTACT_HELP_ENTRIES, Command, DESTINATION_HELP_ENTRIES, Focus,
+    ATTACHMENT_HELP_ENTRIES, CONTACT_HELP_ENTRIES, CONTACT_EDITOR_HELP, Command, DESTINATION_HELP_ENTRIES, Focus,
     HELP_ENTRIES, command_for_key, ranked_help_matches,
 };
 use crate::backend::MailboxSyncHint;
@@ -1004,9 +1004,6 @@ pub struct AccountState {
     unverified_mailboxes: HashSet<String>,
     pub search_query: String,
     pub search_editing: bool,
-    pub native_search_editing: bool,
-    pub(super) live_search_due: Option<Instant>,
-    pub(super) live_search_request: Option<(u64, String, String)>,
     pub native_view: Option<crate::backend::MailboxView>,
     pub(crate) local_thread_view: Option<crate::threading::LocalThreadView>,
     /// Ordinary mailbox grouping preference, independent of temporary views.
@@ -1050,6 +1047,7 @@ pub struct AccountState {
     offline_incident_active: bool,
     offline_incident_number: u64,
     inflight_outbox: HashMap<u64, String>,
+    next_server_schedule_check: Option<Instant>,
     outbox_checkpoint_error: Option<String>,
     // Correlates Seen ACKs with the original mailbox, including navigation.
     inflight_deferred_seen: HashMap<u64, cache::DeferredSeen>,
@@ -1287,6 +1285,7 @@ pub struct App {
     pub accounts: Vec<AccountState>,
     pub(crate) schedule_input: Option<ScheduleDialog>,
     pub(crate) military_time: bool,
+    pub(crate) mailbox_icons: bool,
     pub(crate) global_view: Option<GlobalView>,
     pub(crate) scheduled_view: Option<ScheduledView>,
     pub(crate) mailbox_edit_input: Option<MailboxEditor>,

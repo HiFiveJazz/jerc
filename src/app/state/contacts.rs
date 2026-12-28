@@ -331,7 +331,7 @@ impl App {
         if modal.help {
             if crate::app::help_palette::handle_help_key(
                 key,
-                CONTACT_HELP_ENTRIES,
+                if modal.edit.is_some() { CONTACT_EDITOR_HELP } else { CONTACT_HELP_ENTRIES },
                 &mut modal.help_query,
                 &mut modal.help_selected,
                 &mut modal.help_scroll,
@@ -351,6 +351,13 @@ impl App {
         }
         if let Some(editor) = modal.edit.as_mut() {
             use crate::app::ComposeMode;
+            if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('?') && editor.mode != ComposeMode::Insert) {
+                modal.help = true;
+                modal.help_query.clear();
+                modal.help_selected = 0;
+                modal.help_scroll = 0;
+                return true;
+            }
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 match key.code {
                     KeyCode::Char('w') => editor.clear_line(),
@@ -720,7 +727,7 @@ impl App {
                 modal.visual_anchor = None;
             }
             KeyCode::Char('a') => modal.edit = Some(ContactEdit::new(None)),
-            KeyCode::Char('e') => {
+            KeyCode::Char('e' | 'r') => {
                 modal.edit = modal
                     .matches
                     .get(modal.selected)

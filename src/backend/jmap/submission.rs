@@ -185,20 +185,6 @@ struct PreparedSubmission {
 }
 
 impl JmapBackend {
-    pub(crate) fn supports_submission(&self) -> Result<bool> {
-        Ok(self.session()?.submission)
-    }
-
-    pub(crate) fn probe_submission(&mut self, from: &str) -> Result<()> {
-        self.connect()?;
-        ensure!(
-            self.session()?.submission,
-            "JMAP server does not advertise submission for this mail account"
-        );
-        let from: lettre::message::Mailbox = from.parse().context("invalid From mailbox")?;
-        self.identity_for(from.email.as_ref()).map(|_| ())
-    }
-
     fn identity_for(&mut self, from: &str) -> Result<String> {
         if let Some(cached) = self
             .shared
@@ -294,6 +280,82 @@ impl JmapBackend {
             sent,
             affected,
         })
+    }
+
+    pub(super) fn submit_delayed_native(&mut self, message: &OutgoingMessage,
+        sent_mailbox: Option<&str>, copy_to: Option<&[String]>, due_ms: u64) -> Result<Option<String>> {
+        if self.native_submission.is_none() { return Ok(None); }
+        self.connect().map_err(before_submission)?;
+        let max = self.session()?.max_delayed_send;
+        let remaining = || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis().min(u128::from(u64::MAX)) as u64;
+            due_ms.saturating_sub(now).div_ceil(1000)
+        };
+        if max == 0 || remaining() == 0 || remaining() > max { return Ok(None); }
+
+        let PreparedSubmission { email, raw, identity, drafts, targets, .. } =
+            self.prepare_submission(message, sent_mailbox, copy_to).map_err(before_submission)?;
+        let mut envelope = submission_envelope(&email)?;
+        let email_id = self.import_message(&drafts, &raw, json!({"$draft": true, "$seen": true}))
+            .map_err(after_import_started)?;
+        let account = self.session()?.account_id.clone();
+        // RFC 4865 HOLDFOR is a positive number of seconds. Recalculate
+        // after uploading and round up so the server never releases early.
+        envelope["mailFrom"]["parameters"] = json!({"HOLDFOR": remaining().max(1).to_string()});
+        let request = submission_request(&account, &identity, &email_id, envelope, &drafts, &targets);
+        let reply = self.send_request(&request).map_err(after_import_started)?;
+        // Confirm the precise submission ID before recording it locally.
+        // The existing response validator distinguishes acceptance from
+        // filing errors. Never fall back after the create request.
+        let response = reply["methodResponses"].get(0)
+            .ok_or_else(|| anyhow!("missing scheduled submission response"))?;
+        let created = extract_correlated(decode_submission_invocation(response, "EmailSubmission/set")?,
+            "EmailSubmission/set", "m1")?;
+        validate_account(&created, &account)?;
+        let id = created["created"]["m1"]["id"].as_str().filter(|id| !id.is_empty())
+            .context("scheduled submission ID missing")?.to_owned();
+        let filed = submission_result(reply, &account, &email_id, !targets.is_empty())?;
+        // A successful creation alone does not prove the server honored the
+        // delay. Read the immutable server-set sendAt, but retain the ID even
+        // if validation fails so cancellation remains possible.
+        let verified = self.call("EmailSubmission/get", json!({"ids": [&id],
+            "properties": ["id", "sendAt"]})).ok().is_some_and(|response| {
+                response["list"].as_array().is_some_and(|list| list.len() == 1
+                    && list[0]["id"].as_str() == Some(id.as_str())
+                    && list[0]["sendAt"].as_str().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                        .is_some_and(|date| u64::try_from(date.timestamp_millis()).is_ok_and(|actual| actual >= due_ms)))
+            });
+        Ok(Some(json!({"accountId": account, "id": id, "verified": verified, "filed": filed}).to_string()))
+    }
+
+    pub(super) fn check_delayed_native(&mut self, submission: &str, cancel: bool) -> Result<bool> {
+        self.connect()?;
+        ensure!(self.session()?.submission, "JMAP submission unavailable");
+        let reference: Value = serde_json::from_str(submission).context("invalid saved submission reference")?;
+        ensure!(reference["accountId"].as_str() == Some(self.session()?.account_id.as_str()),
+            "JMAP submission belongs to another account");
+        let submission = reference["id"].as_str().filter(|id| !id.is_empty()).context("missing submission ID")?;
+        if cancel {
+            let mut update = serde_json::Map::new();
+            update.insert(submission.to_owned(), json!({"undoStatus": "canceled"}));
+            let response = self.call("EmailSubmission/set", json!({"update": update}))?;
+            validate_set_result(response, &HashSet::from([submission.to_owned()]), &HashSet::new())?.finish()?;
+            return Ok(true);
+        }
+        let response = self.call("EmailSubmission/get", json!({"ids": [submission], "properties": ["id", "undoStatus"]}))?;
+        let list = response["list"].as_array().context("invalid submission list")?;
+        if list.is_empty() && response["notFound"].as_array().is_some_and(|ids| ids.len() == 1 && ids[0].as_str() == Some(submission)) {
+            return Err(BackendError::new(ErrorKind::StaleState,
+                "scheduled submission no longer listed; verify on server").into());
+        }
+        ensure!(list.len() == 1 && list[0]["id"].as_str() == Some(submission)
+            && response["notFound"].as_array().is_none_or(Vec::is_empty), "invalid scheduled submission response");
+        match list[0]["undoStatus"].as_str() {
+            Some("pending") => Ok(false),
+            Some("final" | "canceled") => Ok(true),
+            _ => bail!("unknown submission status"),
+        }
     }
 
     pub(super) fn submit_native(

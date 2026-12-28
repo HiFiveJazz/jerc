@@ -14,7 +14,7 @@ use crate::app::{
     MailReviewItem, NOTICE_HELP_ENTRIES, PICKER_HELP_ENTRIES, ReaderSelection, ranked_help_matches,
 };
 use crate::config::VisualSelectionStyle;
-use crate::model::{HtmlLine, HtmlSpanStyle, MessageFlags};
+use crate::model::{HtmlLine, HtmlSpanStyle, MailboxRole, MessageFlags};
 use crate::theme::Theme;
 
 /// Reader cursor and appearance state shared by the plain-text and HTML
@@ -267,12 +267,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 vec![Line::styled(format!("Remove {}?", input.anchor), theme.text()),
                     Line::styled("Only empty, unprotected mailboxes can be removed.", theme.muted())]
             } else {
-                vec![Line::styled(format!("Current: {}", input.anchor), theme.muted()),
-                    Line::from(vec![Span::styled("Name: ", theme.accent()), Span::raw(input.name.as_str())])]
+                let cursor = input.cursor.min(input.name.chars().count());
+                let start = cursor.saturating_sub(usize::from(chunks[0].width).saturating_sub(8));
+                let before = input.name.chars().skip(start).take(cursor - start).collect::<String>();
+                let current = input.name.chars().nth(cursor).unwrap_or(' ');
+                let after = input.name.chars().skip(cursor + 1).collect::<String>();
+                vec![Line::from(vec![Span::styled("Name: ", theme.accent()), Span::raw(before),
+                        Span::styled(current.to_string(), theme.selected()), Span::raw(after)])]
             };
             frame.render_widget(Paragraph::new(lines), chunks[0]);
             let labels = if input.kind == MailboxEditorKind::Delete { (" Remove (Enter) ", " Cancel (Esc) ") }
-                else { (" Save (Enter) ", " Cancel (Esc) ") };
+                else if input.insert { (" Save (Enter) ", " Back (Esc) ") } else { (" Save (Enter) ", " Cancel (Esc) ") };
             draw_action_buttons(frame, theme, chunks[1], setup_button_style(theme), theme.current_line(), labels);
         }
     }

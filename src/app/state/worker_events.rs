@@ -126,6 +126,10 @@ impl App {
     }
 
     pub fn handle_worker_event(&mut self, event: WorkerEvent) {
+        if matches!(&event.kind, WorkerEventKind::ScheduleSubmitted(_) | WorkerEventKind::ScheduleChecked { .. }) {
+            self.handle_schedule_worker_event(event);
+            return;
+        }
         if let WorkerEventKind::MailboxEdited { edit, result } = &event.kind {
             self.finish_mailbox_edit(event.account, event.request_id, edit, result);
             return;
@@ -141,7 +145,8 @@ impl App {
             return;
         }
         let group = match &event.kind {
-            WorkerEventKind::AutocryptResult(_) | WorkerEventKind::MailboxEdited { .. } => unreachable!(),
+            WorkerEventKind::AutocryptResult(_) | WorkerEventKind::MailboxEdited { .. }
+            | WorkerEventKind::ScheduleSubmitted(_) | WorkerEventKind::ScheduleChecked { .. } => unreachable!(),
 
             WorkerEventKind::Connected { .. }
             | WorkerEventKind::Mailboxes(..)

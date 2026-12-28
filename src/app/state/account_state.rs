@@ -83,8 +83,6 @@ impl AccountState {
             }
         }
         self.capabilities = None;
-        self.live_search_due = None;
-        self.live_search_request = None;
         // Keep flag request IDs until their ACK; the durable intent survives disconnect.
         self.inline_thread_requests.clear();
         if self.native_view.is_some() {
@@ -142,7 +140,6 @@ impl AccountState {
         self.local_thread_view = fallback;
         self.search_query.clear();
         self.search_editing = false;
-        self.native_search_editing = false;
         self.normalize_search_selection();
     }
 
@@ -743,14 +740,6 @@ impl AccountState {
     /// Queue only nearby, missing preview bodies. A superseding window is
     /// coalesced by the background worker; the foreground always wins.
     pub(super) fn prefetch_near_cursor(&mut self, direction: isize) {
-        if self
-            .current_mailbox
-            .as_deref()
-            .and_then(|m| self.autocrypt_identity(m))
-            .is_some()
-        {
-            return;
-        }
         let visible = self.visible_message_indices_shared();
         let Some(position) = visible
             .iter()
@@ -864,6 +853,7 @@ impl AccountState {
             .worker
             .post(ActionKind::PrefetchBodies {
                 mailbox: mailbox.clone(),
+                autocrypt: self.autocrypt_identity(&mailbox),
                 ids,
                 html_width: self.reader_html_width.filter(|_| self.prefer_html),
             })

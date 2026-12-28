@@ -19,7 +19,7 @@ impl Keys {
 type Bindings = BTreeMap<String, Keys>;
 type Translation = Vec<(KeyEvent, KeyEvent)>;
 
-const CONTEXTS: &[&str] = &["mail", "reader", "contacts", "compose_normal", "compose_review"];
+const CONTEXTS: &[&str] = &["mail", "reader", "contacts", "compose_normal", "compose_review", "schedule_presets", "schedule_custom", "schedule_confirm", "scheduled"];
 
 #[derive(Debug, Default)]
 pub(crate) struct Keymap {
@@ -34,6 +34,10 @@ fn entries(context: &str) -> Vec<&'static HelpEntry> {
         "contacts" => super::CONTACT_HELP_ENTRIES,
         "compose_normal" => super::COMPOSE_HELP_ENTRIES,
         "compose_review" => super::SEND_PREVIEW_HELP_ENTRIES,
+        "schedule_presets" => super::ScheduleStage::Presets.help_entries(),
+        "schedule_custom" => super::ScheduleStage::Custom.help_entries(),
+        "schedule_confirm" => super::ScheduleStage::Confirm.help_entries(),
+        "scheduled" => super::SCHEDULED_HELP,
         _ => return Vec::new(),
     };
     all.iter().filter(|entry| match context {
@@ -147,30 +151,7 @@ impl Keymap {
     pub(crate) fn load(config: &Path) -> Result<Self> {
         let path = config.with_file_name("keymap.toml");
         let mut map = match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut file: BTreeMap<String, Bindings> = toml::from_str(&text)
-                    .with_context(|| format!("parsing {}", path.display()))?;
-                let mut migrated = false;
-                for section in ["mail", "reader"] {
-                    if let Some(bindings) = file.get_mut(section) {
-                        for retired in ["search cached mail across accounts", "create, rename or delete mailbox"] {
-                            migrated |= bindings.remove(retired).is_some();
-                        }
-                    }
-                }
-                for (section, values) in defaults() {
-                    let bindings = file.entry(section).or_default();
-                    for (name, keys) in values {
-                        if let std::collections::btree_map::Entry::Vacant(entry) = bindings.entry(name) {
-                            entry.insert(keys);
-                            migrated = true;
-                        }
-                    }
-                }
-                let map = Self::from_file(file)?;
-                if migrated && !cfg!(test) { Self::write(&path, &map.file, false)?; }
-                map
-            }
+            Ok(text) => Self::from_file(toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let map = Self::from_file(defaults())?;
                 if !cfg!(test) { Self::write(&path, &map.file, true)?; }
@@ -227,6 +208,11 @@ impl Keymap {
                     let target = canonical(entry).with_context(|| format!("fixed keybinding: {name}"))?;
                     for raw in keys.names() {
                         let source = parse_key(raw)?;
+                        if context == "schedule_presets" {
+                            ensure!(!matches!(source.code, KeyCode::Char('g' | '0'..='9')) || source.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL), "reserved Vim sequence or count prefix");
+                        } else if context == "scheduled" {
+                            ensure!(source.code != KeyCode::Char('g') || source.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL), "reserved Vim sequence");
+                        }
                         ensure!(!matches!(source.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?')), "reserved key {raw}");
                         ensure!(!assigned.iter().any(|&prior| same(prior, source)), "duplicate key {raw}");
                         // A rebind may take a key from another editable action,
@@ -247,13 +233,7 @@ impl Keymap {
                     }
                     removed.push(target);
                 } else {
-                    // Backward compatibility with pre-1.0 shortcut-to-shortcut aliases.
-                    let source = parse_key(name).with_context(|| format!("unknown action {name}"))?;
-                    ensure!(source.code != KeyCode::Esc && keys.names().len() == 1, "invalid legacy alias");
-                    let target = parse_key(keys.names()[0])?;
-                    ensure!(!assigned.iter().any(|&prior| same(prior, source)), "duplicate key alias");
-                    assigned.push(source);
-                    changed.push((source, target));
+                    anyhow::bail!("unknown action {name}");
                 }
             }
             for target in removed {
@@ -268,17 +248,21 @@ impl Keymap {
 
     pub(crate) fn display_key(&self, context: &str, entry: &HelpEntry) -> String {
         // The main palette documents both browser and reader-specific actions.
-        let scope = if context == "mail" && entry.category == "Message" { "reader" } else if context == "reader" &&
+        let scope = if matches!(context, "mail" | "reader") && entry.category == "Scheduled" { "scheduled" }
+            else if context == "mail" && entry.category == "Message" { "reader" } else if context == "reader" &&
             (entry.category == "Navigation" || entry.category == "Mail actions") &&
             !entries("reader").contains(&entry) { "mail" } else { context };
         self.file.get(scope).and_then(|map| map.get(entry.description)).map_or_else(|| entry.key.to_owned(), Keys::label)
     }
 
     pub(crate) fn rebind(&mut self, context: &str, entry: &HelpEntry, key: KeyEvent) -> Result<Vec<String>> {
-        let scope = if context == "mail" && entry.category == "Message" { "reader" }
+        let scope = if matches!(context, "mail" | "reader") && entry.category == "Scheduled" { "scheduled" }
+            else if context == "mail" && entry.category == "Message" { "reader" }
             else if context == "reader" && (entry.category == "Navigation" || entry.category == "Mail actions")
                 && !entries("reader").contains(&entry) { "mail" } else { context };
-        ensure!(entries(scope).contains(&entry) && canonical(entry).is_some(), "This shortcut is fixed or has multiple Vim actions");
+        let entry = entries(scope).into_iter().find(|candidate| candidate.description == entry.description && candidate.key == entry.key)
+            .context("This shortcut is fixed or has multiple Vim actions")?;
+        ensure!(canonical(entry).is_some(), "This shortcut is fixed or has multiple Vim actions");
         let path = self.path.clone().context("No writable keymap file for this session")?;
         let mut file = defaults();
         for (section, values) in &self.file {
@@ -299,12 +283,6 @@ impl Keymap {
                     section.insert(other.description.to_owned(), Keys::Many(kept));
                 }
             }
-        }
-        // A legacy alias occupies the same physical shortcut, too.
-        let legacy = section.keys().find(|raw| parse_key(raw).is_ok_and(|event| same(event, source))).cloned();
-        if let Some(legacy) = legacy {
-            section.remove(&legacy);
-            displaced.push(format!("alias {legacy} is now unbound"));
         }
         section.insert(entry.description.to_owned(), Keys::One(name));
         let mut updated = Self::from_file(file)?;

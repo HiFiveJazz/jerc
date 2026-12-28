@@ -5,18 +5,13 @@ use super::*;
 pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.theme();
     let mut spans = Vec::new();
-    if app.scheduled_view.is_some() {
-        frame.render_widget(Paragraph::new(" Scheduled Email ").style(theme.accent()), area);
-        return;
-    }
     if !app.message_open && let Some(view) = &app.global_view {
-        frame.render_widget(Paragraph::new(Line::from(vec![
-            Span::styled(if view.inbox_only { " [UNIFIED INBOX] " } else { " [GLOBAL SEARCH] " }, theme.accent()),
-            Span::styled(format!("{} cached messages", view.rows.len()), theme.muted()),
-        ])), area);
-        return;
-    }
-    if let Some(composer) = app
+        spans.push(Span::styled(format!("[{}] ", if view.inbox_only { "UNIFIED INBOX" } else { "GLOBAL SEARCH" }), theme.accent()));
+        let mode = if view.editing { "SEARCH" } else if view.visual_anchor.is_some() { "VISUAL" } else { "NORMAL" };
+        spans.push(Span::styled(format!(" {mode} "), mode_style(mode, theme)));
+        spans.push(Span::styled(format!(" {} cached messages  ", view.rows.len()), theme.muted()));
+        if !app.status.is_toast() { spans.push(Span::styled(app.status.text.as_str(), if app.status.is_error { theme.error() } else { theme.text() })); }
+    } else if let Some(composer) = app
         .composer
         .as_ref()
         .filter(|_| app.contacts_modal.is_none())
@@ -63,6 +58,8 @@ pub(super) fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
             } else {
                 "NORMAL"
             }
+        } else if app.mailbox_edit_input.as_ref().is_some_and(|input| input.insert) {
+            "INSERT"
         } else if account.search_editing {
             "SEARCH"
         } else if app.visual_anchor.is_some() {

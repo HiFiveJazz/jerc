@@ -19,7 +19,7 @@ impl App {
                 // mailbox connection is dead; preserve live LIST/SELECT work.
                 Self::pump_mailbox_status(account);
                 self.status = StatusLine::temporary_error(
-                    format!("{}: could not load email: {error}", account.name),
+                    if error.to_string().contains("OpenPGP") { format!(" {error}") } else { format!("{}: could not load email: {error}", account.name) },
                     Duration::from_secs(8),
                 );
             }
@@ -47,9 +47,6 @@ impl App {
                 Self::pump_mailbox_status(account);
             }
             WorkerEventKind::BodyPrefetched { mailbox, body } => {
-                if body.openpgp || body.signature != crate::openpgp::Signature::Unavailable {
-                    return;
-                }
                 // The background connection can finish after a folder change,
                 // UIDVALIDITY reset, expunge, or account switch. Never apply a
                 // body unless it still belongs to the verified visible folder.

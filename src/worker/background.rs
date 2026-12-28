@@ -387,6 +387,7 @@ pub(super) fn run_status_worker(
             }
             ActionKind::PrefetchBodies {
                 mailbox,
+                autocrypt,
                 ids,
                 mut html_width,
             } => {
@@ -418,7 +419,7 @@ pub(super) fn run_status_worker(
                     // An IMAP body fetch uses PEEK and must not mark mail seen.
                     let fetched_at = Instant::now();
                     let result =
-                        backend.fetch_body_sized(&mailbox, &id, (size > 0).then_some(size));
+                        fetch_selected_body(&mut *backend, &mailbox, &id, (size > 0).then_some(size), autocrypt.as_deref());
                     bodies_since_status = bodies_since_status.saturating_add(1);
                     crate::perf::record(
                         "prefetch_body",
@@ -426,9 +427,13 @@ pub(super) fn run_status_worker(
                         fetched_at.elapsed(),
                         result.is_ok(),
                     );
+                    if result.as_ref().is_err_and(|error| crate::backend::classify(error).is_connection_failure()) {
+                        // Do not repeatedly fetch from a dead speculative session.
+                        // The next interactive request gets a fresh connection.
+                        connected = false;
+                        break;
+                    }
                     if let Ok(mut body) = result
-                        && !body.openpgp
-                        && body.signature == crate::openpgp::Signature::Unavailable
                     {
                         if let Some(width) = html_width.take() {
                             crate::mail::layout_message_html(&mut body, width);
@@ -488,6 +493,7 @@ pub(super) fn run_status_worker(
                             pending.push_back(Action::new(ActionKind::PrefetchBodies {
                                 mailbox,
                                 ids: rest,
+                                autocrypt,
                                 html_width,
                             }));
                         }

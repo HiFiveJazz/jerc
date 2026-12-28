@@ -97,6 +97,7 @@ pub enum ActionKind {
     /// Read-only, opportunistic preview fetches on the background session.
     PrefetchBodies {
         mailbox: String,
+        autocrypt: Option<String>,
         ids: Vec<(MessageId, u64)>,
         /// Warm only the first fetched body, not every speculative neighbor.
         html_width: Option<usize>,
@@ -196,6 +197,13 @@ pub enum ActionKind {
         /// every explicit folder, even when the SMTP provider files Sent.
         copy_to: Option<Vec<String>>,
     },
+    ScheduleSend {
+        message: OutgoingMessage,
+        sent_mailbox: Option<String>,
+        copy_to: Option<Vec<String>>,
+        due_ms: u64,
+    },
+    CheckSchedule { submission: String, cancel: bool },
     SaveDraft {
         message: OutgoingMessage,
         mailbox: String,
@@ -408,6 +416,8 @@ pub enum WorkerEventKind {
         mailbox: String,
         error: WorkerError,
     },
+    ScheduleSubmitted(Result<Option<String>, WorkerError>),
+    ScheduleChecked { cancel: bool, result: Result<bool, WorkerError> },
     MessageSent {
         smtp_status: String,
         sent_mailbox: Option<String>,
@@ -456,10 +466,6 @@ pub enum RuntimeEvent {
     SetupLoginFinished {
         request_id: u64,
         result: Result<Option<String>, String>,
-    },
-    SetupTestFinished {
-        request_id: u64,
-        report: crate::setup::probe::ProbeReport,
     },
     InputStopped,
 }
@@ -610,6 +616,8 @@ fn is_foreground_write(kind: &ActionKind) -> bool {
             | ActionKind::UnarchiveMany { .. }
             | ActionKind::UndoMove { .. }
             | ActionKind::Send { .. }
+            | ActionKind::ScheduleSend { .. }
+            | ActionKind::CheckSchedule { .. }
             | ActionKind::SaveDraft { .. }
             | ActionKind::ExportRaw { .. }
     )

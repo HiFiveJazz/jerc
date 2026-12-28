@@ -858,6 +858,7 @@ pub struct Capabilities {
     pub server_search: bool,
     pub server_sort: bool,
     pub server_thread: bool,
+    pub max_delayed_send: u64,
 }
 
 impl Capabilities {
@@ -869,6 +870,7 @@ impl Capabilities {
         server_search: false,
         server_sort: false,
         server_thread: false,
+        max_delayed_send: 0,
     };
 
     pub const IMAP_BASIC: Self = Self {
@@ -879,6 +881,7 @@ impl Capabilities {
         server_search: true,
         server_sort: false,
         server_thread: false,
+        max_delayed_send: 0,
     };
 }
 

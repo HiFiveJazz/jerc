@@ -190,8 +190,8 @@ pub fn run_tui_with_options(config: Config, options: LaunchOptions) -> Result<()
     {
         // If detaching fails, retain the original process and drain anyway.
         // Never discard submitted writes merely because handoff failed.
-        let _ = session.detach();
-        drain_mail_work(&mut app, &runtime_rx, &active_epoch);
+        let detached = session.detach().is_ok();
+        drain_mail_work(&mut app, &runtime_rx, &active_epoch, detached);
     }
     app.retry_completed_journal_checkpoints();
     app.detach_network_workers_for_exit();
@@ -577,31 +577,48 @@ fn spawn_input_thread(runtime_tx: SyncSender<RuntimeEvent>) -> InputThread {
     }
 }
 
-/// Process the original worker's acknowledgements without rendering, polling
-/// inboxes, playing sounds, reconnecting, or accepting new terminal input.
-/// A deadline bounds the orphaned process even if a transport has stalled.
+/// Preserve the original session lease while waiting for delayed messages.
+/// No terminal input or UI redraws. Reopening jerc takes the lease back only
+/// after every submitted write is acknowledged. An ordinary drain remains
+/// bounded; a durable delayed send can wait indefinitely for its due time.
 #[cfg(unix)]
-fn drain_mail_work(app: &mut App, rx: &Receiver<RuntimeEvent>, epoch: &AtomicU64) {
-    let end = Instant::now() + Duration::from_secs(90);
+fn drain_mail_work(app: &mut App, rx: &Receiver<RuntimeEvent>, epoch: &AtomicU64, detached: bool) {
+    let mut end = Instant::now() + Duration::from_secs(90);
     let mut next_pump = Instant::now();
-    while Instant::now() < end {
-        // A new foreground session may take over durable queued work. Never
-        // yield while a server operation is submitted and unacknowledged.
+    let mut next_reconnect = Instant::now();
+    loop {
+        let waiting = detached && app.has_scheduled_background_work();
+        let now = Instant::now();
+        if waiting {
+            // Leave time for acknowledgements after the last delayed send is
+            // posted (its durable state changes from Queued to NeedsReview).
+            end = now + Duration::from_secs(90);
+        } else if now >= end {
+            break;
+        }
         if background::reopen_requested() && !app.has_unacknowledged_background_writes() {
             break;
         }
-        let now = Instant::now();
+        if waiting && now >= next_reconnect {
+            app.reconnect_offline_accounts();
+            next_reconnect = now + Duration::from_secs(10);
+        }
         app.commit_due_mail_actions(now);
         if now >= next_pump {
             app.pump_background_queues();
-            next_pump = now + Duration::from_millis(250);
+            // Avoid a rapid loop while waiting hours or days for a send.
+            next_pump = app.scheduled_outbox_deadline()
+                .unwrap_or(now + Duration::from_secs(1))
+                .min(now + Duration::from_secs(1));
         }
         if !app.has_background_mail_work() {
             break;
         }
-        let timeout = end
+        // Check the lease handoff at least once a second. The foreground
+        // launcher waits five seconds for this process to release its lock.
+        let timeout = (if waiting { next_pump.min(next_reconnect) } else { end.min(next_pump) })
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(100));
+            .clamp(Duration::from_millis(10), Duration::from_secs(1));
         match rx.recv_timeout(timeout) {
             Ok(event) => match unwrap_current_worker_event(event, epoch.load(Ordering::Acquire)) {
                 Some(RuntimeEvent::Worker(event)) => app.handle_worker_event(event),
@@ -756,7 +773,7 @@ fn event_loop(
         let setup_busy = app
             .setup
             .as_ref()
-            .is_some_and(|wizard| wizard.authenticating || wizard.discovering || wizard.testing);
+            .is_some_and(|wizard| wizard.authenticating || wizard.discovering);
         let mail_sync_busy = app.syncing_with_server();
         if setup_busy || mail_sync_busy {
             if Instant::now() >= next_spinner_frame {
@@ -880,11 +897,6 @@ fn event_loop(
             RuntimeEvent::SetupLoginFinished { request_id, result } => {
                 app.setup_login_finished(request_id, result);
             }
-            RuntimeEvent::SetupTestFinished { request_id, report } => {
-                if let Some(wizard) = app.setup.as_mut() {
-                    wizard.finish_connection_test(request_id, report);
-                }
-            }
             RuntimeEvent::AccountCleanupFailed { name, error } => {
                 app.status = crate::app::StatusLine::error(format!(
                     "Local account cleanup incomplete for {name}: {error}"
@@ -942,6 +954,15 @@ fn event_loop(
                     // Account reload must not require acknowledging the same
                     // queue notice a second time within this session.
                     fresh.acknowledged_warning_keys = app.acknowledged_warning_keys.clone();
+                    // Loading begins as soon as setup has durably saved the
+                    // account. Keep the confirmation in front of the new App;
+                    // Open Account dismisses it without restarting the workers.
+                    if let Some(mut wizard) = app.setup.take().filter(|wizard| wizard.saved) {
+                        wizard.account_loaded = true;
+                        wizard.error = false;
+                        wizard.message.clear();
+                        fresh.setup = Some(wizard);
+                    }
                     let mut old = std::mem::replace(app, fresh);
                     app.inherit_image_runtime(&mut old);
                     app.inherit_notification_sound(&old);
@@ -1022,7 +1043,11 @@ fn event_loop(
                     // Do not drain the global runtime queue: it contains
                     // input and *new* worker events too. Stale worker events
                     // are rejected by unwrap_current_worker_event instead.
-                    app.bootstrap();
+                    if offline {
+                        app.bootstrap_local_only(&config);
+                    } else {
+                        app.bootstrap();
+                    }
                     render(terminal, app)?;
                     continue;
                 }

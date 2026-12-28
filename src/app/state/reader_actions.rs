@@ -435,6 +435,14 @@ impl App {
     }
 
     pub(super) fn close_message(&mut self) {
+        if self.message_open && let Some(view) = self.global_view.as_mut()
+            && let Some(hit) = view.rows.get_mut(view.selected)
+            && let Some(account) = self.accounts.get(hit.account)
+            && account.current_mailbox.as_deref() == Some(hit.mailbox.as_str())
+            && let Some(message) = account.messages.iter().find(|message| message.id == hit.summary.id)
+        {
+            hit.summary.flags = message.flags;
+        }
         self.pending_draft = None;
         self.reader_navigation = ReaderNavigation::default();
         self.reader_pending_inner_object = false;

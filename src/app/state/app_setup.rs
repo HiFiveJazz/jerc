@@ -65,6 +65,8 @@ impl App {
                     wizard.message = format!(
                         "Signed in, but saving failed: {error:#}. Review settings and save again."
                     );
+                } else if wizard.saved {
+                    self.setup_reload_requested = true;
                 }
             }
             Err(error) => {
@@ -143,7 +145,13 @@ impl App {
     pub(super) fn handle_setup_key(&mut self, key: KeyEvent) {
         let action = if let Some(wizard) = self.setup.as_mut() {
             if wizard.saved && !wizard.authenticating && key.code == KeyCode::Enter {
-                self.setup_reload_requested = true;
+                if wizard.account_loaded {
+                    self.setup = None;
+                } else {
+                    // A previous runtime reload may have failed or still be
+                    // waiting for an acknowledged write. Retry without saving twice.
+                    self.setup_reload_requested = true;
+                }
                 return;
             }
             wizard.key(key)
@@ -186,37 +194,6 @@ impl App {
                     let _ = sender.send(RuntimeEvent::SetupDiscovered { email, result });
                 });
             }
-            WizardAction::TestConfiguration => {
-                let Some(sender) = self.setup_sender.clone() else {
-                    return;
-                };
-                let Some(wizard) = self.setup.as_mut() else {
-                    return;
-                };
-                if wizard.uses_oauth() && !wizard.authenticated {
-                    wizard.error = true;
-                    wizard.message =
-                        "Sign in with OAuth first (Ctrl-S), then press F5 to test IMAP and SMTP."
-                            .into();
-                    return;
-                }
-                match wizard.preview_account() {
-                    Ok(account) => {
-                        let password = (!wizard.uses_oauth())
-                            .then(|| wizard.fields[crate::setup::PASSWORD].clone());
-                        let request_id = wizard.begin_connection_test();
-                        std::thread::spawn(move || {
-                            let report = crate::setup::probe::test_account(account, password);
-                            let _ =
-                                sender.send(RuntimeEvent::SetupTestFinished { request_id, report });
-                        });
-                    }
-                    Err(error) => {
-                        wizard.error = true;
-                        wizard.message = format!("Check settings before testing: {error}");
-                    }
-                }
-            }
             WizardAction::SaveOffline => {
                 let Some(wizard) = self.setup.as_mut() else {
                     return;
@@ -225,6 +202,7 @@ impl App {
                     Ok(_) => {
                         wizard.saved = true;
                         wizard.error = false;
+                        self.setup_reload_requested = true;
                         // Confirmation already explains the offline account state.
                         wizard.message.clear();
                     }
@@ -253,6 +231,7 @@ impl App {
                     Ok(_) => {
                         wizard.saved = true;
                         wizard.error = false;
+                        self.setup_reload_requested = true;
                         // The confirmation page and its centered action provide
                         // the success feedback without a duplicate status line.
                         wizard.message.clear();
@@ -264,5 +243,22 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_confirmation_opens_already_loaded_account_without_reload() {
+        let (_root, mut app) = super::super::test_support::local_account_fixture();
+        let mut wizard = crate::setup::SetupWizard::new(false);
+        wizard.saved = true;
+        wizard.account_loaded = true;
+        app.setup = Some(wizard);
+        app.handle_setup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.setup.is_none());
+        assert!(!app.setup_reload_requested);
     }
 }

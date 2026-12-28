@@ -76,6 +76,12 @@ pub(super) fn parse_session(session: &Value, source: &JmapSource) -> Result<Jmap
     let submission = session["capabilities"][JMAP_SUBMISSION].is_object()
         && session["accounts"][&account_id]["accountCapabilities"][JMAP_SUBMISSION].is_object()
         && session["accounts"][&account_id]["isReadOnly"].as_bool() != Some(true);
+    let submission_capability = &session["accounts"][&account_id]["accountCapabilities"][JMAP_SUBMISSION];
+    let has_future_release = submission_capability["submissionExtensions"].as_object()
+        .is_some_and(|extensions| extensions.keys().any(|name| name.eq_ignore_ascii_case("FUTURERELEASE")));
+    let max_delayed_send = if submission && has_future_release {
+        submission_capability["maxDelayedSend"].as_u64().unwrap_or(0)
+    } else { 0 };
     Ok(JmapSession {
         account_id,
         api_url,
@@ -83,6 +89,7 @@ pub(super) fn parse_session(session: &Value, source: &JmapSource) -> Result<Jmap
         upload_url,
         event_source_url,
         submission,
+        max_delayed_send,
         max_get,
         max_set,
         max_calls,

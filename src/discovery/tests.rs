@@ -478,3 +478,18 @@ fn explicit_jmap_discovery_produces_credential_free_source() {
         &parsed.accounts[0].source
     ));
 }
+
+#[test]
+fn gmail_consumer_discovery_needs_no_network_and_preserves_tls() {
+    for domain in ["gmail.com", "GMAIL.COM", "googlemail.com"] {
+        let config = super::discover_with_provider(&format!("user@{domain}"), "auto").unwrap();
+        assert_eq!(config.imap.host, "imap.gmail.com");
+        assert_eq!(config.imap.port, 993);
+        assert_eq!(config.imap.auth, "OAuth2");
+        assert_eq!(config.smtp.host, "smtp.gmail.com");
+        assert_eq!(config.smtp.port, 465);
+        assert!(config.imap_implicit_tls());
+        assert!(config.smtp_implicit_tls());
+        assert!(config.jmap_host.is_none());
+    }
+}

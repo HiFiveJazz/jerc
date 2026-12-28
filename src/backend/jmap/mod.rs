@@ -188,6 +188,7 @@ struct JmapSession {
     upload_url: String,
     event_source_url: Option<String>,
     submission: bool,
+    max_delayed_send: u64,
     max_get: usize,
     max_set: usize,
     max_calls: usize,
@@ -402,11 +403,6 @@ impl JmapBackend {
             api_gate: Arc::clone(&self.api_gate),
             upload_gate: Arc::clone(&self.upload_gate),
         }
-    }
-
-    /// Wizard probe: credentials are passed in memory and never serialized.
-    pub(crate) fn set_probe_password(&mut self, password: &str) {
-        self.source.secret = Some(password.to_owned());
     }
 
     fn auth_header(&self) -> Result<String> {
@@ -1078,6 +1074,15 @@ impl MailBackend for JmapBackend {
         self.submit_native(message, sent_mailbox, copy_to)
     }
 
+    fn submit_delayed(&mut self, message: &crate::model::OutgoingMessage,
+        sent_mailbox: Option<&str>, copy_to: Option<&[String]>, due_ms: u64) -> Result<Option<String>> {
+        self.submit_delayed_native(message, sent_mailbox, copy_to, due_ms)
+    }
+
+    fn check_delayed(&mut self, submission: &str, cancel: bool) -> Result<bool> {
+        self.check_delayed_native(submission, cancel)
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             folders: true,
@@ -1087,6 +1092,7 @@ impl MailBackend for JmapBackend {
             server_search: true,
             server_sort: true,
             server_thread: true,
+            max_delayed_send: self.session.as_ref().map_or(0, |session| session.max_delayed_send),
         }
     }
 

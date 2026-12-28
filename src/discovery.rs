@@ -1011,6 +1011,13 @@ pub fn discover_with_provider(email: &str, provider: &str) -> Result<MailConfigu
     if provider == "jmap" {
         return jmap_suggestion(email);
     }
+    // Consumer Gmail addresses have canonical endpoints. Do not spend multiple
+    // sequential HTTPS timeouts looking for custom-domain or JMAP settings.
+    // Google Workspace and mixed-provider university domains still use discovery.
+    let (_, domain) = address_parts(email)?;
+    if provider == "auto" && (domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com")) {
+        return known_provider(email, "google", "known Gmail consumer domain (not verified)");
+    }
     let discovered = discover_imap_with_provider(email, provider);
     if provider != "auto" {
         return discovered;

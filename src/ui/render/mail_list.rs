@@ -57,7 +57,20 @@ pub(super) fn draw_mailboxes(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             {
                 if view.inbox_only { "UNIFIED INBOX" } else { "GLOBAL SEARCH" }
             } else { mailbox.name.as_str() };
-            Line::styled(mailbox_row_text(name, &count, width), style)
+            let name = super::common::mailbox_display_name(name);
+            let name = if app.mailbox_icons {
+                let icon = match mailbox.role {
+                    MailboxRole::Inbox => "󰇮",
+                    MailboxRole::Drafts => "󱞁",
+                    MailboxRole::Sent => "󰒊",
+                    MailboxRole::Archive => "󰀼",
+                    MailboxRole::Junk => "󰒃",
+                    MailboxRole::Trash => "󰩹",
+                    MailboxRole::Other => "󰉋",
+                };
+                format!("{icon} {name}")
+            } else { name.to_owned() };
+            Line::styled(mailbox_row_text(&name, &count, width), style)
         })
         .collect::<Vec<_>>();
 
@@ -255,9 +268,47 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // Resolve the visual range once; calling message_is_visual_selected() for
     // every row previously rebuilt and searched the entire filtered index list.
     let visual_range = message_list_visual_range(&visible, app.visual_anchor, selected_position);
-    let shown = &visible[start..end];
-    let number_width = relative_number_width(visible.len());
-    let message_columns = mail_columns(visible.len(), list_area.width);
+    let thread_rows = account.inline_thread_rows_shared();
+    draw_mail_rows(frame, app, list_area, visible.len(), start..end, current_position, |position| {
+        let index = visible[position];
+        let message = &account.messages[index];
+        MailRow {
+            message,
+            body: account.bodies.get(&message.id),
+            visual_selected: visual_range.is_some_and(|(first, last)| (first..=last).contains(&position)),
+            marked: app.message_marked.contains(&message.id),
+            thread: thread_rows.get(position).filter(|(i, _)| *i == index)
+                .map_or(crate::threading::ThreadRow::Plain, |(_, marker)| *marker),
+            flags: account.display_flag_colors(message),
+        }
+    });
+    if let Some(account) = app.account_mut() {
+        account.message_view_offset = start;
+    }
+}
+
+/// A row is identified by its source-specific projection, but rendered once.
+struct MailRow<'a> {
+    message: &'a crate::model::MessageSummary,
+    body: Option<&'a crate::model::MessageBody>,
+    visual_selected: bool,
+    marked: bool,
+    thread: crate::threading::ThreadRow,
+    flags: MessageFlags,
+}
+
+fn draw_mail_rows<'a>(
+    frame: &mut Frame<'_>,
+    app: &App,
+    list_area: Rect,
+    len: usize,
+    range: std::ops::Range<usize>,
+    current_position: usize,
+    row_at: impl Fn(usize) -> MailRow<'a>,
+) {
+    let theme = app.theme();
+    let number_width = relative_number_width(len);
+    let message_columns = mail_columns(len, list_area.width);
     let column_areas = Layout::horizontal(message_columns)
         .spacing(1)
         .split(list_area);
@@ -275,17 +326,11 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let subject_width = column_areas
         .get(3)
         .map_or(0, |area| usize::from(area.width));
-    let thread_rows = account.inline_thread_rows_shared();
-    // Projection order matches visible rows; search/flat mode has no markers.
-    let rows = shown.iter().enumerate().map(|(row_position, &index)| {
-        let message = &account.messages[index];
-        let absolute_position = start + row_position;
-        let number = relative_number(absolute_position, current_position);
-        let visual_selected =
-            visual_range.is_some_and(|(first, last)| (first..=last).contains(&absolute_position));
-        let marked = app.message_marked.contains(&message.id);
+    let rows = range.clone().map(|position| {
+        let MailRow { message, body, visual_selected, marked, thread, .. } = row_at(position);
+        let number = relative_number(position, current_position);
         let is_selected = visual_selected || marked;
-        let current = absolute_position == current_position;
+        let current = position == current_position;
         let unread_mark = if is_selected {
             "✓"
         } else if message.flags.contains(MessageFlags::SEEN) {
@@ -293,7 +338,7 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         } else {
             "●"
         };
-        let attachment_mark = message.has_attachment(account.bodies.get(&message.id));
+        let attachment_mark = message.has_attachment(body);
         let mark = Line::from(vec![
             Span::styled(
                 unread_mark,
@@ -331,13 +376,7 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
         // Borrow unchanged subjects and strings from the message. Own text
         // only when normalization or display-width truncation actually changes it.
-        let prefix = thread_subject_prefix(
-            thread_rows
-                .get(absolute_position)
-                .filter(|(i, _)| *i == index)
-                .map_or(crate::threading::ThreadRow::Plain, |(_, marker)| *marker),
-            subject_width,
-        );
+        let prefix = thread_subject_prefix(thread, subject_width);
         let remaining = subject_width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
         let subject = match subject_for_list_cow(&message.subject) {
             std::borrow::Cow::Borrowed(subject) => truncate_display_width_cow(subject, remaining),
@@ -352,7 +391,7 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         spans.push(Span::raw(subject));
         let subject_line = Line::from(spans);
         let subject_cell = if attachment_mark {
-            let subtitle = account.bodies.get(&message.id).map_or_else(
+            let subtitle = body.map_or_else(
                 || attachment_subtitle(&message.attachment_names_hint),
                 |body| attachment_subtitle(&body.attachment_names),
             );
@@ -399,17 +438,9 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // subtitles. Visual ranges are muted; independently marked rows use the accent.
     if app.visual_selection_style == VisualSelectionStyle::Row {
         let mut y = list_area.y;
-        for (row_position, &index) in shown.iter().enumerate() {
-            let message = &account.messages[index];
-            let position = start + row_position;
-            let visual =
-                visual_range.is_some_and(|(first, last)| (first..=last).contains(&position));
-            let marked = app.message_marked.contains(&message.id);
-            let row_height = if message.has_attachment(account.bodies.get(&message.id)) {
-                2
-            } else {
-                1
-            };
+        for position in range.clone() {
+            let MailRow { message, body, visual_selected: visual, marked, .. } = row_at(position);
+            let row_height = if message.has_attachment(body) { 2 } else { 1 };
             if (visual || marked) && y < list_area.bottom() {
                 let current = position == current_position;
                 let style = if current {
@@ -444,13 +475,13 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // The cell immediately to its right remains the original empty separator.
     if let Some(x) = flag_x {
         let mut y = list_area.y;
-        for &index in shown {
+        for position in range {
             if y >= list_area.bottom() {
                 break;
             }
-            let message = &account.messages[index];
+            let MailRow { message, body, flags, .. } = row_at(position);
             if let Some(flag) = flag_icon_span(
-                account.display_flag_colors(message),
+                flags,
                 app.flag_icon_style,
                 app.flag_palette,
                 theme,
@@ -459,16 +490,13 @@ pub(super) fn draw_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     .set_symbol(flag.content.as_ref())
                     .set_style(flag.style);
             }
-            let row_height = if message.has_attachment(account.bodies.get(&message.id)) {
+            let row_height = if message.has_attachment(body) {
                 2
             } else {
                 1
             };
             y = y.saturating_add(row_height);
         }
-    }
-    if let Some(account) = app.account_mut() {
-        account.message_view_offset = start;
     }
 }
 
@@ -481,15 +509,25 @@ pub(super) fn message_list_viewport(
     height: usize,
     mut row_height: impl FnMut(usize) -> usize,
 ) -> (usize, usize) {
-    if visible.is_empty() {
+    mail_row_viewport(visible.len(), offset, current_position, height, |position| row_height(visible[position]))
+}
+
+fn mail_row_viewport(
+    len: usize,
+    offset: usize,
+    current_position: usize,
+    height: usize,
+    mut row_height: impl FnMut(usize) -> usize,
+) -> (usize, usize) {
+    if len == 0 {
         return (0, 0);
     }
-    let current = current_position.min(visible.len() - 1);
-    let min_start = offset.min(visible.len() - 1).min(current);
+    let current = current_position.min(len - 1);
+    let min_start = offset.min(len - 1).min(current);
     let mut start = current;
-    let mut used = row_height(visible[current]);
+    let mut used = row_height(current);
     while start > min_start {
-        let previous = row_height(visible[start - 1]);
+        let previous = row_height(start - 1);
         if used.saturating_add(previous) > height {
             break;
         }
@@ -498,8 +536,8 @@ pub(super) fn message_list_viewport(
     }
     let mut end = start;
     used = 0;
-    while end < visible.len() {
-        let next = row_height(visible[end]);
+    while end < len {
+        let next = row_height(end);
         if used.saturating_add(next) > height {
             break;
         }
@@ -507,7 +545,7 @@ pub(super) fn message_list_viewport(
         end += 1;
     }
     if end == start {
-        end = (start + 1).min(visible.len());
+        end = (start + 1).min(len);
     }
     (start, end)
 }
@@ -516,32 +554,56 @@ pub(super) fn message_list_viewport(
 /// numbering and unread styling. Their protocol identities stay separate.
 pub(super) fn draw_global_messages(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     frame.render_widget(Clear, area);
-    let theme = app.theme().clone();
-    let selection_style = app.visual_selection_style;
-    let Some(view) = app.global_view.as_mut() else { return; };
-    let list_area = if view.editing {
+    let Some(view) = app.global_view.as_ref() else { return; };
+    let theme = app.theme();
+    let list_area = if view.editing && area.height > 1 {
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
-        draw_search_prompt(frame, chunks[0], &view.query, &theme);
+        draw_search_prompt(frame, chunks[0], &view.query, theme);
         chunks[1]
     } else { area };
-    view.height = usize::from(list_area.height.max(1));
-    view.scroll = crate::app::navigation::reveal_row(view.scroll, view.selected, view.height,
-        view.rows.len().saturating_sub(view.height), 3);
+    let height = usize::from(list_area.height.max(1));
     if view.rows.is_empty() {
         frame.render_widget(Paragraph::new(" No cached matches").style(theme.muted()), list_area);
+        if let Some(view) = app.global_view.as_mut() {
+            view.height = height;
+            view.scroll = 0;
+        }
         return;
     }
-    let number_width = usize::from(relative_number_width(view.rows.len()));
-    let rows = view.rows.iter().enumerate().skip(view.scroll).take(view.height).map(|(index, hit)| {
+    let row_at = |position: usize| {
+        let hit = &view.rows[position];
         let message = &hit.summary;
-        let sender = if message.from_name.is_empty() { &message.from_address } else { &message.from_name };
-        let number = relative_number(index, view.selected);
-        Row::new(vec![Cell::from(format!(" {number:>number_width$}")),
-            Cell::from(if message.unread() { "●" } else { " " }), Cell::from(sender.as_str()),
-            Cell::from(message.subject.as_str()), Cell::from(message.date_label.as_ref())])
-            .style(browser_row_style(&theme, selection_style, false, false, index == view.selected, message.unread()))
-    });
-    frame.render_widget(Table::new(rows, mail_columns(view.rows.len(), list_area.width)).column_spacing(1), list_area);
+        let account = &app.accounts[hit.account];
+        MailRow {
+            message,
+            body: account.cached_folder_body(&hit.mailbox, &message.id),
+            visual_selected: view.in_visual_range(position),
+            marked: view.marked.contains(&position),
+            thread: crate::threading::ThreadRow::Plain,
+            flags: if account.current_mailbox.as_deref() == Some(hit.mailbox.as_str()) {
+                account.display_flag_colors(message)
+            } else { message.flags },
+        }
+    };
+    let row_height = |position| {
+        let row = row_at(position);
+        if row.message.has_attachment(row.body) { 2 } else { 1 }
+    };
+    let mut offset = crate::app::navigation::reveal_row(view.scroll, view.selected, height,
+        view.rows.len().saturating_sub(height), 3);
+    let guard = 3.min(height.saturating_sub(1) / 2);
+    let last = view.selected.saturating_add(guard).min(view.rows.len() - 1);
+    let mut occupied = (offset..=last).map(&row_height).sum::<usize>();
+    while occupied > height && offset < view.selected {
+        occupied = occupied.saturating_sub(row_height(offset));
+        offset += 1;
+    }
+    let (start, end) = mail_row_viewport(view.rows.len(), offset, view.selected, height, row_height);
+    draw_mail_rows(frame, app, list_area, view.rows.len(), start..end, view.selected, row_at);
+    if let Some(view) = app.global_view.as_mut() {
+        view.height = height;
+        view.scroll = start;
+    }
 }
 
 pub(super) fn mail_columns(len: usize, width: u16) -> [Constraint; 5] {

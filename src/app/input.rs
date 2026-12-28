@@ -142,7 +142,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Global search",
         key: "Up / Down",
-        description: "select global result",
+        description: "select global result (j/k, counts)",
     },
     HelpEntry {
         category: "Mail actions",
@@ -302,7 +302,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Navigation",
         key: "/",
-        description: "search mailbox (server or cache)",
+        description: "search cached mailbox",
     },
     HelpEntry {
         category: "Navigation",
@@ -490,6 +490,11 @@ pub const CONTACT_HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         category: "Actions",
+        key: "r",
+        description: "rename or edit current contact",
+    },
+    HelpEntry {
+        category: "Actions",
         key: "Enter",
         description: "edit or insert into compose",
     },
@@ -511,7 +516,7 @@ pub const CONTACT_HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         category: "Navigation",
         key: "Ctrl-j / Ctrl-k",
-        description: "smooth scroll 22 rows",
+        description: "smooth scroll the contact list",
     },
     HelpEntry {
         category: "Navigation",
@@ -563,6 +568,18 @@ pub const CONTACT_HELP_ENTRIES: &[HelpEntry] = &[
         key: "Esc / q",
         description: "clear selection / close contacts",
     },
+];
+
+pub const CONTACT_EDITOR_HELP: &[HelpEntry] = &[
+    HelpEntry { category: "Editing", key: "? / F1", description: "help (F1 in insert mode)" },
+    HelpEntry { category: "Editing", key: "Tab", description: "switch name and email" },
+    HelpEntry { category: "Editing", key: "Enter / Ctrl-s", description: "next field or save" },
+    HelpEntry { category: "Editing", key: "Esc", description: "normal mode or cancel" },
+    HelpEntry { category: "Editing", key: "i / a / I / A", description: "insert text" },
+    HelpEntry { category: "Editing", key: "h / l / w / b / 0 / $", description: "move cursor" },
+    HelpEntry { category: "Editing", key: "v / y / d", description: "select, yank or delete" },
+    HelpEntry { category: "Editing", key: "Ctrl-w", description: "clear field" },
+    HelpEntry { category: "Editing", key: "u / Ctrl-r", description: "undo or redo" },
 ];
 
 /// Fuzzy ranking shared by the main and contacts keybinding palettes. Preserve
@@ -930,11 +947,6 @@ pub const SEND_PREVIEW_HELP_ENTRIES: &[HelpEntry] = &[
         key: "?",
         description: "search review shortcuts",
     },
-    HelpEntry { category: "Schedule", key: "j / k", description: "select preset or date/time field" },
-    HelpEntry { category: "Schedule", key: "h / l", description: "adjust day or minute" },
-    HelpEntry { category: "Schedule", key: "H / L", description: "adjust month or hour" },
-    HelpEntry { category: "Schedule", key: "Space", description: "toggle AM/PM or add 12 hours" },
-    HelpEntry { category: "Schedule", key: "Enter / Esc", description: "select/confirm or edit" },
 ];
 
 /// Compose-specific, searchable modal shortcuts. Do not clutter the editor.
